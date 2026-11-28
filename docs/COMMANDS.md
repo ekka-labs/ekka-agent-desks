@@ -79,8 +79,8 @@ Connect the keys **before** you make the desk: a desk names the keys it may use 
 
 ## Files on a desk
 
-Nothing runs in a desk outside EKKA, and a person's `ekka` copies nothing. The first two are refused, and the third is
-no longer a command. The server's administrator can copy files with the two commands under the table:
+Nothing runs in a desk outside EKKA, and nothing copies files into or out of one. The first two are refused, and the
+third is no longer a command:
 
 | Command | What it does |
 |---|---|
@@ -88,14 +88,7 @@ no longer a command. The server's administrator can copy files with the two comm
 | `ekka desk download <name> <path> [<folder>]` | Refused. |
 | `ekka desk shell <name> [-- <command>]` | Not a command since ekka 0.1.119: `ekka` answers "unrecognized subcommand". To work with a desk's agent, run a plan whose job step names the desk: `ekka plan run <plan>`. |
 
-| On the server, as its administrator | What it does |
-|---|---|
-| `sudo ./up.sh openshell sandbox upload <desk> <local path> [/sandbox/<folder>/]` | Copies a file or a folder from this machine into the desk, with NVIDIA OpenShell's own upload. The folder on the desk is under `/sandbox`. `--no-git-ignore` uploads everything; without it, a folder that is a git checkout is filtered by its `.gitignore`. |
-| `sudo ./up.sh openshell sandbox download <desk> /sandbox/<path> <empty folder>` | Copies a file or a folder out of the desk into a folder on this machine that exists, is empty, is the administrator's and that nobody else can write (`sudo install -d -m 0700 <folder>`). Afterwards every link and special file the desk sent is removed and every setuid, setgid and write-by-others bit is cleared, and the command says what it removed. |
-
-Both name the desk, take no other flag, and are written to `/var/lib/ekka-agent-desks/openshell-admin.log` with the
-person who ran sudo. They are outside EKKA's record: no receipt is written. What comes out of a desk was packed
-inside it; read it as you would read a file from a stranger ([Operations](OPERATIONS.md#copy-files-into-and-out-of-a-desk)).
+The server's administrator has no copy either ([Operations](OPERATIONS.md#copy-files-into-and-out-of-a-desk)).
 
 ## What a desk may reach
 

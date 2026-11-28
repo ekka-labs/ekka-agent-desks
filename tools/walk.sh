@@ -245,6 +245,20 @@ covers "ekka desk shell"
 no "shell is not a command any more" "unrecognized subcommand 'shell'" P desk shell "$DESK" -- true
 covers "ekka desk download"
 no "download is refused" 'Copying files into or out of a desk is not available' P desk download "$DESK" README.md "$TMP"
+# The server's own administrator sign-in (desks-setup) is refused a command in a desk BY THE GATEWAY: it holds no
+# sandbox:write (deploy/keycloak/apply_realm.py, SETUP_SCOPES), and ExecSandbox is a streaming call EKKA's
+# interceptor cannot see, so the scope is its one lock. `./up.sh openshell` refuses a command in a desk itself and so
+# proves nothing about the gateway: this leg runs up.sh's own administrator session, taken from up.sh as it is (the
+# switch-on, the lock and the switch-off every administrator call uses), and skips only the allow-list. The command is
+# `true`, so a refusal that fails to come changes nothing. The pattern is the gateway's own words (OpenShell 0.1.9
+# auth/authz.rs check_scope); the role check before it passes, as the setup sign-in is the gateway's administrator.
+setup_os() {
+  ( NAME=$(sed -n 's/^DESKS_NAME=//p' "$DESKS_STATE/up.env"); OS=$DESKS_STATE/bin/openshell
+    die() { echo "die: $*" >&2; exit 1; }; say() { echo "$*"; }; install_cli() { :; }
+    eval "$(sed -n '/^kc() {/,/^}/p; /^as_gateway_admin() {/,/^}/p' up.sh)"
+    OPENSHELL_WORKSPACE=desks as_gateway_admin timeout 60 "$OS" -g ekka-agent-desks "$@" 2>&1 ) </dev/null; }
+no "the setup sign-in cannot run a command in a desk directly (ExecSandbox)" "scope 'sandbox:write' required" \
+  setup_os sandbox exec --no-tty "$DESK" -- true
 
 section "who may use the desks"
 covers "ekka desk access list"

@@ -7,8 +7,6 @@ test_as_gateway_admin. Another session is stood in for by holding flock on the s
 import fcntl
 import json
 import os
-import re
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -176,8 +174,8 @@ class TheLegacySessionIsRecoverable(unittest.TestCase):
             self.assertIn("not confirmed off", r.stderr)
 
     def test_sigterm_during_the_call_switches_access_off_and_returns_to_the_caller(self):
-        # The caller must get control back: `up.sh openshell sandbox download` makes the downloaded folder safe after
-        # the call, whatever the call's result. A call that already ran keeps its own result.
+        # The caller must get control back: its own cleanup runs after the call, whatever the call's result. A call
+        # that already ran keeps its own result.
         with tempfile.TemporaryDirectory() as d:
             r, calls = run_session(d, action="kill -TERM $$; sleep 1; return 0")
             self.assertIn("rc=0", r.stdout, r.stderr)
@@ -199,11 +197,11 @@ class TheLegacySessionIsRecoverable(unittest.TestCase):
             self.assertIn("interrupted", r.stdout, "the signal during the switch-off was lost")
             self.assertEqual(calls[-2:], ["kc setup-client off c-setup", "kc setup-client status c-setup"], calls)
 
-    def test_a_switch_off_that_fails_still_hands_back_for_the_download_safety_pass(self):
+    def test_a_switch_off_that_fails_still_hands_back_to_the_callers_cleanup(self):
         with tempfile.TemporaryDirectory() as d:
             r, calls = run_session(d, status="enabled",
-                                   caller='rc=0; as_gateway_admin action || rc=$?; echo "safety-pass rc=$rc"')
-            self.assertIn("safety-pass rc=70", r.stdout, r.stderr)
+                                   caller='rc=0; as_gateway_admin action || rc=$?; echo "caller-cleanup rc=$rc"')
+            self.assertIn("caller-cleanup rc=70", r.stdout, r.stderr)
             self.assertFalse(os.path.exists(os.path.join(d, "openshell-admin")), "the sign-in stayed on disk")
 
     def test_no_other_session_starts_while_the_call_runs(self):
@@ -276,122 +274,6 @@ class TheSecretOnlyReachesTheSignIn(unittest.TestCase):
                 "is_remote": True, "name": "ekka-agent-desks", "oidc_audience": "ekka-desks",
                 "oidc_client_id": "desks-setup", "oidc_issuer": "https://desks.example.com/realms/ekka-desks"},
                 sort_keys=True), calls)
-
-
-def download_function():
-    """up.sh's download caller. Older versions ran it inline in the `openshell` verb; that inline code is wrapped the
-    same way here, so a run against an older up.sh measures what it did."""
-    with open(os.path.join(ROOT, "up.sh"), encoding="utf-8") as f:
-        text = f.read()
-    m = re.search(r"^download_settled\(\) \{.*?^\}\n", text, re.S | re.M)
-    if m:
-        return m.group(0)
-    inline = text[text.index('if [[ "${1:-} ${2:-}" == "sandbox download" ]]; then'):]
-    inline = inline[inline.index("\n") + 1:inline.index("\n    fi\n")]
-    inline = "\n".join(line for line in inline.splitlines() if not line.strip().startswith("#"))
-    return "download_settled() {\n" + inline.replace("exit $rc", "return $rc") + "\n}\n"
-
-
-def run_download(d, login="ok", copy_exit=0, interrupt_the_pass=False, log_traps=False, preflight=":"):
-    """`up.sh openshell sandbox download` from as_gateway_admin through the safety pass, in a session of its own so a
-    Ctrl-C reaches exactly this process group. The copy writes a plain file and a link into the destination; the
-    real tools/openshell_allow.py --settle-download makes it safe. With interrupt_the_pass, the pass's own process
-    group gets SIGINT just as the pass starts, as a Ctrl-C would. With log_traps, every change the main shell makes to
-    its signal handling is logged, in order, through a wrapper around bash's own `trap`."""
-    log = os.path.join(d, "log")
-    stubs = os.path.join(d, "bin")
-    os.makedirs(stubs, exist_ok=True)
-    dest = os.path.join(d, "downloaded")
-    real_python = shutil.which("python3")
-    with open(os.path.join(stubs, "openssl"), "w") as f:
-        f.write("#!/bin/sh\nexit 0\n")
-    with open(os.path.join(stubs, "os"), "w") as f:
-        f.write(f"""#!/bin/sh
-[ "$1" = -g ] && shift 2
-case "$1 $2" in
-  "gateway add") {META_SH} ;;
-  "gateway login") [ -e "$HOME/.config/openshell/gateways/ekka-agent-desks/metadata.json" ] && [ "{login}" = ok ] || exit 1 ;;
-  "sandbox download") mkdir -p "{dest}"; echo data > "{dest}/plain.txt"; ln -s /etc/hosts "{dest}/link"
-                      exit {copy_exit} ;;
-esac
-exit 0
-""")
-    with open(os.path.join(stubs, "python3"), "w") as f:
-        f.write(f"""#!/bin/sh
-case " $* " in *" --settle-download "*)
-  echo pass-started >> "{log}"
-  {"kill -INT 0; sleep 0.3" if interrupt_the_pass else ":"} ;;
-esac
-exec "{real_python}" "$@"
-""")
-    for name in ("openssl", "os", "python3"):
-        os.chmod(os.path.join(stubs, name), 0o755)
-    open(log, "a").close()
-    script = f"""
-set -euo pipefail
-cd {ROOT}
-DESKS_STATE={d}; OS={stubs}/os; NAME=desks.example.com
-die() {{ echo "die: $*" >&2; exit 1; }}
-getent() {{ return 0; }}
-say() {{ echo "say: $*"; }}
-kc() {{ echo "kc $*" >> {log}; case "$1 $2" in "setup-client on") printf 'c-setup\nthe-secret' ;;
-  "setup-client status") echo disabled ;; esac; }}
-install_cli() {{ {preflight}; }}
-{'trap() { [ "$BASH_SUBSHELL" = 0 ] && [ "${1:-}" != -p ] && echo "trap [$1] ${*:2}" >> ' + log + '; builtin trap "$@"; }' if log_traps else ""}
-{function()}
-{download_function()}
-rc=0; download_settled sandbox download code-desk /sandbox/out "{dest}" || rc=$?
-echo "rc=$rc"
-"""
-    env = dict(os.environ, PATH=stubs + os.pathsep + os.environ["PATH"])
-    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60,
-                       start_new_session=True)
-    with open(log) as f:
-        return r, f.read().splitlines(), dest
-
-
-class TheDownloadIsAlwaysMadeSafe(unittest.TestCase):
-    def test_a_ctrl_c_during_the_safety_pass_does_not_stop_it(self):
-        with tempfile.TemporaryDirectory() as d:
-            r, calls, dest = run_download(d, interrupt_the_pass=True)
-            self.assertIn("pass-started", calls)
-            self.assertTrue(os.path.exists(os.path.join(dest, "plain.txt")))
-            self.assertFalse(os.path.lexists(os.path.join(dest, "link")), "the pass was stopped: a link is still there")
-            # The copy had finished before the Ctrl-C: like any call that already ran, its result stands.
-            self.assertIn("rc=0", r.stdout, r.stderr)
-
-    def test_a_ctrl_c_before_the_session_starts_copies_nothing(self):
-        # Before the session takes signals over, an interruption ends the command: no client switched on, no copy.
-        with tempfile.TemporaryDirectory() as d:
-            r, calls, dest = run_download(d, preflight="kill -INT $$; sleep 0.2")
-            self.assertNotIn("kc setup-client on", calls, "the session went on after the Ctrl-C")
-            self.assertFalse(os.path.exists(dest), "the copy ran after the Ctrl-C")
-
-    def test_signals_are_never_at_their_default_from_the_copy_until_the_pass_ends(self):
-        # At the default, a Ctrl-C ends the shell and the pass never runs. The handoff from the session back to the
-        # download caller goes straight from one handler to the next, and the pass starts with signals ignored.
-        with tempfile.TemporaryDirectory() as d:
-            r, calls, dest = run_download(d, log_traps=True)
-            self.assertIn("rc=0", r.stdout, r.stderr)
-            changes = [c for c in calls[:calls.index("pass-started")] if c.startswith("trap ")]
-            self.assertFalse([c for c in changes if c.startswith("trap [-]")], f"a signal went back to its default: {changes}")
-            # The session's handler, then the download caller's own for each signal, then ignored for the pass.
-            self.assertEqual(changes, ["trap [interrupted=1] INT TERM HUP", "trap [noted=1] INT", "trap [noted=1] TERM",
-                                       "trap [noted=1] HUP", "trap [] INT TERM HUP"])
-
-    def test_a_failed_sign_in_still_hands_back_to_the_pass(self):
-        with tempfile.TemporaryDirectory() as d:
-            r, calls, dest = run_download(d, login="fails")
-            self.assertIn("pass-started", calls, "the safety pass was skipped")
-            self.assertNotIn("rc=0", r.stdout)
-
-    def test_a_copy_that_exits_like_a_failed_sign_in_is_still_its_own_result(self):
-        with tempfile.TemporaryDirectory() as d:
-            r, calls, dest = run_download(d, copy_exit=97)
-            self.assertNotIn("could not sign in", r.stderr, "the copy's own exit was read as a failed sign-in")
-            self.assertIn("pass-started", calls)
-            self.assertFalse(os.path.lexists(os.path.join(dest, "link")))
-            self.assertIn("rc=97", r.stdout)
 
 
 if __name__ == "__main__":

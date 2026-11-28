@@ -576,13 +576,11 @@ except BlockingIOError:
   # never reports as undone what was done. Either way access is switched off first, and the caller's own cleanup runs.
   # The caller's own signal handling is put back afterwards, each signal straight from this session's handler to the
   # caller's, never through the default, and the result is decided only after that, so a late signal cannot change
-  # it. Each signal's handler is read on its own. The download caller's handler is fixed here, by the caller's name:
-  # bash 3.2 does not always show a caller's handlers inside a command substitution, and nothing from the environment
-  # is ever taken as a handler.
+  # it. Each signal's handler is read on its own, and nothing from the environment is ever taken as a handler.
   local called=0 client_off=1 home_gone=1 signin=0 on_rc=0 id="" out="" s h put_back=""
   admin_called=0 admin_open=0   # for the caller: whether the call ran, and whether the session was left open
   for s in INT TERM HUP; do
-    if [[ ${FUNCNAME[1]:-} == download_settled ]]; then h="trap 'noted=1' $s"; else h=$(trap -p "$s"); fi
+    h=$(trap -p "$s")
     put_back+="${h:-trap - $s}"$'\n'
   done
   trap 'interrupted=1' INT TERM HUP
@@ -678,24 +676,6 @@ session_left_open() {  # session_left_open <what the call may have done>: as_gat
   local done_=$1
   (( ${admin_called:-0} == 1 )) || done_="nothing was changed on the gateway"
   die "$done_, but the gateway's administrator session did not close cleanly (see the lines above). Check desks-setup in Keycloak, then run this again"
-}
-
-download_settled() {  # download_settled sandbox download <desk> ... <folder>: the copy, then the folder made safe
-  # What a download brings was packed inside the desk. Whatever the copy's result, and whatever signal arrives, the
-  # folder is made safe before anybody reads it: links and special files removed, setuid and write-by-others bits
-  # cleared (tools/openshell_allow.py says why). Before the session takes signals over, an interruption ends this
-  # command with nothing copied. The session hands them back to this function's own handler (it knows this caller by
-  # name) with no moment at their default, and they are ignored from just before the pass starts until it has
-  # finished, so neither an interruption nor the session's own result can skip it.
-  local rc=0 pass=0 noted=0
-  OPENSHELL_WORKSPACE=${OPENSHELL_WORKSPACE:-desks} as_gateway_admin "$OS" -g ekka-agent-desks "$@" || rc=$?
-  trap '' INT TERM HUP
-  python3 tools/openshell_allow.py --settle-download "${@: -1}" || pass=1
-  trap - INT TERM HUP
-  (( pass == 0 )) || { printf 'up: %s\n' "the downloaded folder was not made safe; do not use what is in it" >&2; return 1; }
-  # As with any call that already ran, an interruption does not undo it: the copy's own result stands.
-  (( noted == 0 )) || say "interrupted: the folder was made safe; the copy's own result stands"
-  return $rc
 }
 
 # An install's own profile wins over the shipped one of the same name, and `up.sh profiles` never replaces it:
@@ -1634,9 +1614,6 @@ case "${1:-}" in
     [[ $(id -u) == 0 ]] || die "run with sudo"
     NAME=$(sed -n 's/^DESKS_NAME=//p' "$DESKS_STATE/up.env" 2>/dev/null); [[ -n $NAME ]] || die "not installed yet"
     shift; python3 tools/openshell_allow.py "$DESKS_STATE/openshell-admin.log" "$@" || exit 1   # an allow-list, logged
-    if [[ "${1:-} ${2:-}" == "sandbox download" ]]; then
-      download_settled "$@"; exit $?
-    fi
     OPENSHELL_WORKSPACE=${OPENSHELL_WORKSPACE:-desks} as_gateway_admin "$OS" -g ekka-agent-desks "$@"; exit $? ;;   # the desks' workspace unless told otherwise
   *) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d'; exit 2 ;;
 esac

@@ -409,9 +409,9 @@ It runs only these commands, and refuses every other one by name with "desk chan
 | Kind | Commands |
 |---|---|
 | Reads | `status`, `sandbox list`, `sandbox get`, `provider list`, `provider get`, `provider list-profiles`, `provider refresh status` |
-| The kill switch | `sandbox stop <desk>`, always with the desk's name ([When EKKA's cloud is unreachable](#when-ekkas-cloud-is-unreachable)) |
 | Provider setup | `provider create`, `provider update`, `provider delete`, `provider refresh configure`, `provider refresh rotate`, `provider refresh delete` |
-| A file copy | `sandbox upload <desk> <local path> [/sandbox/<folder>/]`, `sandbox download <desk> /sandbox/<path> <empty folder>` ([below](#copy-files-into-and-out-of-a-desk)) |
+
+Nothing here acts on a desk: the sign-in these commands use holds no `sandbox:write`, the scope a sign-in needs to run a command in a desk, open a session into one, or stop or start one, so the gateway itself refuses it that. `sandbox stop`, `sandbox start`, `sandbox upload` and `sandbox download` are refused here, each naming what works instead.
 
 A secret is never an argument: name the key and pass its value in the environment (`--credential KEY`, `--secret-material-env`). `--credential KEY=VALUE`, `--secret-material-key` and `--from-oidc-token` are refused. Each allowed call is logged before it runs, with the command and the person who ran sudo, in `/var/lib/ekka-agent-desks/openshell-admin.log` (mode 0600).
 
@@ -427,30 +427,9 @@ sudo --preserve-env=SOURCE_SECRET ./up.sh openshell provider refresh configure a
 
 ## Copy files into and out of a desk
 
-EKKA has no governed copy yet, so the server's administrator copies with NVIDIA OpenShell's own commands, through the
-same door as above. Use it for what a repository cannot carry: a design document in, a `git bundle` of the work out.
-
-```sh
-sudo ./up.sh openshell sandbox upload code-desk /srv/in/design.md /sandbox/ekka-workspace/reference/
-sudo install -d -m 0700 /srv/out/2026-11-14
-sudo ./up.sh openshell sandbox download code-desk /sandbox/ekka-workspace/out/work.bundle /srv/out/2026-11-14
-```
-
-What keeps it safe:
-
-- **The desk is named, and both paths on the desk are under `/sandbox`.** OpenShell checks the desk's side again and
-  refuses a path that leaves the desk's work folder, also through a link.
-- **A download is the direction to be careful with.** It runs as root, and the archive was made by a `tar` inside the
-  desk, so the desk decides every byte. It lands only in a folder that exists, is empty, belongs to the administrator
-  and that nobody else can write. Right after, every link and special file is removed and every setuid, setgid and
-  write-by-others bit is cleared, whatever the copy's result, so root never reads through a link a desk made. The
-  command prints what it removed.
-- **Prefer one file to a folder.** A `git bundle` is one file, and `git bundle verify` plus the commit IDs say what it
-  holds.
-- **Each call is logged** with the command and the person who ran sudo. It is outside EKKA's record: no receipt.
-
-An upload sends what the administrator names. Check that it holds no key and no `.env` before it goes in: a desk's
-agent reads everything in its work folder, and what it reads can reach the AI provider.
+There is no copy into or out of a desk, for a person or for the server's administrator. NVIDIA's CLI copies over an SSH
+session, which EKKA refuses for every caller, and the administrator's sign-in holds no `sandbox:write`. Put what a desk
+needs in the repository it clones.
 
 ## Certificates
 
@@ -521,13 +500,9 @@ Receipts and exports may include a requester's name or email when supplied at di
 
 Every desk change normally goes through EKKA: `ekka desk stop`, `ekka desk start` and the rest. If EKKA's cloud cannot be reached and a desk must stop now, stop it on the server. Nothing below needs EKKA.
 
-**One desk.** The sign-in service and the gateway on the server must be running.
-
-```sh
-sudo ./up.sh openshell sandbox stop <desk>    # always name the desk: with no name it stops the last one used
-```
-
-The desk stays stopped until someone starts it again.
+**One desk.** Stop it through EKKA with `ekka desk stop <desk>` while EKKA answers. When it does not, stop that desk's
+containers on the server, with the `docker stop` below and `--filter label=openshell.ai/sandbox-name=<desk>` added.
+The server's own administrator sign-in cannot stop a desk: it holds no `sandbox:write`.
 
 **Every desk at once.** Stop the stack's unit and keep it stopped. The gateway stops each running desk before it exits; the
 stack (sign-in included) stays down, even after a reboot or an Enclave restart, until you unmask it. Stopping the gateway
@@ -546,7 +521,7 @@ sudo docker stop $(sudo docker ps -q --filter label=openshell.ai/managed-by=open
 
 To stop only one desk's containers this way, add `--filter label=openshell.ai/sandbox-name=<desk>`.
 
-When EKKA is back: `sudo systemctl unmask ekka-desks && sudo systemctl enable --now ekka-desks`. The gateway starts again every desk that was running when you stopped it. A desk you stopped with `sandbox stop` stays stopped.
+When EKKA is back: `sudo systemctl unmask ekka-desks && sudo systemctl enable --now ekka-desks`. The gateway starts again every desk that was running when you stopped it. A desk you stopped with `ekka desk stop` stays stopped.
 
 ## Remove the server's desks
 
