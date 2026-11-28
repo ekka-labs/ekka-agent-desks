@@ -57,7 +57,7 @@ const HELP: &str = "ekka-desk-host: installs and checks one EKKA desk host (this
 
   <one-time setup authorization> | ekka-desk-host gateway-setup [--json]
       The gateway's one-time setup, as yourself: the authorization (ekds_...) comes on stdin only, from
-      ekka desk setup --local. Exit 0 set up, 4 waiting (run again), 3 refused, 1 failed.
+      ekka desk setup --this-mac. Exit 0 set up, 4 waiting (run again), 3 refused, 1 failed.
 
   ekka-desk-host status [--json]     what this host observes, with a reason for each failure
   ekka-desk-host doctor [--json]     status, and live probes that change nothing

@@ -102,7 +102,7 @@ pub fn read_authorization(
     }
     if terminal {
         return Err(refused(
-            "the setup authorization comes on stdin from a pipe, never typed at a terminal: ekka desk setup --local \
+            "the setup authorization comes on stdin from a pipe, never typed at a terminal: ekka desk setup --this-mac \
              passes it",
         ));
     }
@@ -150,7 +150,7 @@ impl Context {
         let d = d_dir(l, owners)?;
         let not_registered = || {
             refused(
-                "the gateway is not registered for this installation: register it (ekka desk setup --local), put \
+                "the gateway is not registered for this installation: register it (ekka desk setup --this-mac), put \
                  Govern's answer in the identity profile, and run install again",
             )
         };
@@ -162,7 +162,7 @@ impl Context {
         }
         crate::identity::gateway_class(&record.gateway_id)?;
         let enclave = adapter::read_enclave_values(&adapter::enclave_env_path(l, &binding.env))?.ok_or_else(|| {
-            refused("the Enclave is not enrolled yet: enroll it (ekka desk setup --local), then run install again")
+            refused("the Enclave is not enrolled yet: enroll it (ekka desk setup --this-mac), then run install again")
         })?;
         if enclave.tenant_id != binding.org {
             return Err(refused("the Enclave is enrolled in another organization than this host is bound to"));
@@ -220,7 +220,7 @@ struct TokenAnswer {
 pub fn pass_from(status: u16, body: &[u8], sent_at: SystemTime) -> std::result::Result<Pass, Stop> {
     // Only a refusal's body is read for its code: an answer holding a pass is read once, into the pass.
     let code = if status == 200 { String::new() } else { code_of(body) };
-    let fresh = "open a new setup authorization (ekka desk setup --local)";
+    let fresh = "open a new setup authorization (ekka desk setup --this-mac)";
     match status {
         200 => {}
         400 => {
@@ -284,7 +284,7 @@ impl SetupPass for GovernExchange<'_> {
         let (status, body) = answer.map_err(|e| {
             Stop::Pending(format!(
                 "Govern's token endpoint did not answer ({}); nothing was changed at the gateway. The authorization \
-                 may have been used: open a new one (ekka desk setup --local)",
+                 may have been used: open a new one (ekka desk setup --this-mac)",
                 e.reason
             ))
         })?;
@@ -431,7 +431,7 @@ pub fn setup(
                 Stop::Expired => (
                     State::Waiting,
                     "the setup pass ended part way; what was done stays done. Run setup again with a fresh \
-                     authorization (ekka desk setup --local) to finish it"
+                     authorization (ekka desk setup --this-mac) to finish it"
                         .to_string(),
                 ),
                 Stop::Pending(why) => (State::Waiting, why),
@@ -483,10 +483,10 @@ pub fn keep_record(l: &Layout, owners: Owners, r: &SetupRecord) -> Result<()> {
 /// setup read back; why not when it was not.
 pub fn check(l: &Layout, owners: Owners) -> std::result::Result<(), String> {
     let ctx = Context::load(l, owners).map_err(|e| format!("not done: {}", e.reason))?;
-    let again = "run it again (ekka desk setup --local)";
+    let again = "run it again (ekka desk setup --this-mac)";
     let bytes = fsx::read_at(&gateway_dir(l, owners).map_err(|e| e.reason)?, RECORD, 256 * 1024)
         .map_err(|e| e.reason)?
-        .ok_or("not done: the gateway's one-time setup has not run; ekka desk setup --local runs it")?;
+        .ok_or("not done: the gateway's one-time setup has not run; ekka desk setup --this-mac runs it")?;
     let r: SetupRecord =
         serde_json::from_slice(&bytes).map_err(|_| format!("{} is not a setup record; {again}", RECORD))?;
     if r.schema != RECORD_SCHEMA || r.gateway_id != ctx.gateway_id || r.installation_id != ctx.binding.installation_id {
