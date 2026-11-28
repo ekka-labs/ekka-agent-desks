@@ -394,7 +394,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
         }
         None => {
             out.pending.push(
-                "the gateway: not registered yet. Register it (ekka desk setup --local), put Govern's answer in \
+                "the gateway: not registered yet. Register it (ekka desk setup --this-mac), put Govern's answer in \
                  the identity profile's registration, then run install again"
                     .into(),
             );
@@ -479,7 +479,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
     );
     if enclave.is_none() {
         out.pending.push(format!(
-            "the Enclave: not enrolled in {} yet. Enroll it (ekka desk setup --local), then run install again",
+            "the Enclave: not enrolled in {} yet. Enroll it (ekka desk setup --this-mac), then run install again",
             l.enclave_home().display()
         ));
     } else {
@@ -550,7 +550,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
     match crate::gateway_setup::check(&l, owners) {
         Ok(()) => say("done: the gateway read back the desks workspace, its two members and every profile"),
         Err(why) => out.pending.push(format!(
-            "the gateway's one-time setup: {why}. ekka desk setup --local opens a one-time authorization at Govern \
+            "the gateway's one-time setup: {why}. ekka desk setup --this-mac opens a one-time authorization at Govern \
              and passes it to ekka-desk-host gateway-setup on stdin"
         )),
     }

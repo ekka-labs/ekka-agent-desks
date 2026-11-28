@@ -77,7 +77,7 @@ release reads it yet, so this release never writes it, and `status` says why (`a
 <one-time setup authorization> | /usr/local/libexec/ekka-desk-host/ekka-desk-host gateway-setup --json
 ```
 
-`ekka desk setup --local` opens the authorization (`ekds_...`) at Govern and passes it on stdin, the only place it is
+`ekka desk setup --this-mac` opens the authorization (`ekds_...`) at Govern and passes it on stdin, the only place it is
 read: an argument, an environment variable or a terminal is refused. The command checks the gateway answers before
 it redeems the authorization once for a two-minute setup pass, then makes the `desks` workspace, adds the Enclave and
 the adapter as members and imports the provider profiles, reading each back. A second run changes nothing; a run the

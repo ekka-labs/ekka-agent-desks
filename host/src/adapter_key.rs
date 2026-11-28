@@ -178,7 +178,7 @@ pub fn ensure(l: &Layout, owners: Owners, rotate: bool, registered_kid: Option<&
         .ok_or_else(|| failed(format!("{} is not there; install's root step makes it", l.backend_dir().display())))?;
     let path = l.backend_dir().join(KEY_FILE);
     let now = read_key(&dir, &path, owners.dev.uid);
-    let register = "register it with Govern (ekka desk setup --local), then run install again";
+    let register = "register it with Govern (ekka desk setup --this-mac), then run install again";
     if rotate || now == KeyState::Absent {
         let (pem, jwk) = generate()?;
         let kid = jwk.thumbprint();
@@ -299,7 +299,7 @@ mod tests {
         let rotated = ensure(&r.layout, owners(), true, Some(other)).unwrap();
         assert!(rotated.changed.as_deref().unwrap().starts_with("replaced the adapter's signing key"));
         assert!(
-            rotated.problem.as_deref().unwrap().contains("ekka desk setup --local"),
+            rotated.problem.as_deref().unwrap().contains("ekka desk setup --this-mac"),
             "the new key needs registering"
         );
         assert_ne!(rotated.state.kid(), Some(kid.as_str()));
