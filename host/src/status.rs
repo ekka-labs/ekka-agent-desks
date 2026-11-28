@@ -212,17 +212,18 @@ fn check_records(l: &Layout, pins: &Pins, local: Option<&LocalBuild>) -> Check {
             if c != records::ceiling(c.resources).map_err(|e| e.reason)? {
                 return Err("provider-ceiling.json does not name exactly this release's profiles".into());
             }
-            // The desk image only by a published, pinned digest (or a dev local build's id); without one, desks wait.
-            let want = records::expected_image(pins.desk_image.as_ref(), local).map_err(|e| e.reason)?;
-            match (fsx::read_at(&dir, records::IMAGE, 4096).map_err(|e| e.reason)?, want) {
-                (None, None) => {
+            // The desk image only by a published, pinned digest, under either id Docker reports for it (or a dev
+            // local build's id); without one, desks wait.
+            let allowed = records::allowed_images(pins.desk_image.as_ref(), local).map_err(|e| e.reason)?;
+            match (fsx::read_at(&dir, records::IMAGE, 4096).map_err(|e| e.reason)?, allowed.is_empty()) {
+                (None, true) => {
                     return Err("waiting: no published desk image is pinned for a Mac yet; desks wait, closed".into())
                 }
-                (Some(_), None) => return Err("desk-image.json names an image this release did not pin".into()),
-                (None, Some(_)) => return Err("desk-image.json is missing: run install again".into()),
-                (Some(have), Some(want)) => {
+                (Some(_), true) => return Err("desk-image.json names an image this release did not pin".into()),
+                (None, false) => return Err("desk-image.json is missing: run install again".into()),
+                (Some(have), false) => {
                     expect(&l.records().join(records::IMAGE), 0, 0o644)?;
-                    if have != want {
+                    if !allowed.contains(&have) {
                         return Err(
                             "desk-image.json is not the pinned published desk image, nor the local build's".into()
                         );

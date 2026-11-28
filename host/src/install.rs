@@ -302,7 +302,8 @@ pub fn run(args: &Args) -> Result<Outcome> {
     docker.verify_image(&pins.supervisor)?;
     docker.verify_image(&pins.sandbox)?;
     say("the supervisor and sandbox runtime hold their pinned programs");
-    match (local.as_ref().and_then(|lb| lb.desk_image.as_ref()), &pins.desk_image) {
+    // The id Docker reported for the pulled, pinned desk image: what root records, since the runner sends exactly it.
+    let desk_image_id = match (local.as_ref().and_then(|lb| lb.desk_image.as_ref()), &pins.desk_image) {
         (Some(want), _) => {
             let img = docker
                 .image(local_build::LOCAL_IMAGE)?
@@ -315,21 +316,25 @@ pub fn run(args: &Args) -> Result<Outcome> {
                 )));
             }
             say(format!("the desk image {} ({}): {}", local_build::LOCAL_IMAGE, want.image_id, local_build::LOUD));
+            None
         }
         (None, Some(pin)) => {
             docker.pull(&pin.image)?;
             let img = docker.image(&pin.image)?.ok_or_else(|| failed(format!("Docker does not have {}", pin.image)))?;
-            if img["Id"].as_str() != Some(pin.image_id.as_str()) {
-                return Err(refused(format!("{} is not the pinned desk image {}", pin.image, pin.image_id)));
-            }
-            say(format!("the desk image {} is the pinned one", pin.image));
+            // Its id (the index digest or the pinned config digest), its RepoDigests and its platform.
+            let id = pin.check_pulled(&img)?;
+            say(format!("the desk image {} is the pinned one, {id} to Docker on this Mac", pin.image));
+            Some(id)
         }
-        (None, None) => out.pending.push(
-            "desks: no published desk image is pinned for a Mac yet, so no desk-image record is written and desks \
+        (None, None) => {
+            out.pending.push(
+                "desks: no published desk image is pinned for a Mac yet, so no desk-image record is written and desks \
              wait (closed). An image built on this Mac is never recorded"
-                .into(),
-        ),
-    }
+                    .into(),
+            );
+            None
+        }
+    };
 
     let adapter_inputs = match (&adapter_staged, &enclave) {
         (Some(_), Some(e)) => {
@@ -365,6 +370,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
         raise_ceiling: args.raise_ceiling,
         rotate_adapter_key: args.rotate_adapter_key,
         local_build: local.clone(),
+        desk_image_id,
     };
     let roots = std::fs::read(crate::net::system_roots_path())
         .map_err(|e| failed(format!("reading the system's public roots: {e}")))?;

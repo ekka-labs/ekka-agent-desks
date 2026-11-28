@@ -276,6 +276,11 @@ pub struct RootPlan {
     /// local adapter itself and records `"source": "local-build"`.
     #[serde(default)]
     pub local_build: Option<LocalBuild>,
+    /// The id Docker on this Mac reported for the pulled, pinned desk image: the pinned index digest (Docker's
+    /// containerd image store) or the pinned linux/arm64 config digest (the classic store). Root records exactly it,
+    /// since the runner sends it to the gateway, and refuses any other value: the plan cannot name an image.
+    #[serde(default)]
+    pub desk_image_id: Option<String>,
 }
 
 pub const PLAN_SCHEMA: &str = "ekka-desk-host.root-plan/v2";
@@ -305,6 +310,21 @@ impl RootPlan {
             adapter::check_keys(&a.govern_keys)?;
             if pins.adapter.is_none() || self.adapter_staged.is_none() {
                 return Err(refused("the adapter is configured but not pinned or not staged"));
+            }
+        }
+        let local_image = self.local_build.as_ref().and_then(|l| l.desk_image.as_ref());
+        match (&self.desk_image_id, &pins.desk_image, local_image) {
+            (None, _, _) => {}
+            (Some(_), _, Some(_)) => {
+                return Err(refused("the plan names a pulled desk image beside the local build's own"));
+            }
+            (Some(_), None, None) => return Err(refused("the plan names a desk image id but none is pinned")),
+            (Some(id), Some(pin), None) => {
+                if id != pin.index_digest() && id != &pin.image_id {
+                    return Err(refused(
+                        "the plan's desk image id is neither the pinned index digest nor its linux/arm64 config digest",
+                    ));
+                }
             }
         }
         for p in [Some(&self.gateway_staged), self.adapter_staged.as_ref()].into_iter().flatten() {
@@ -798,7 +818,8 @@ pub fn root_apply(
         log.extend_from_slice(&line);
         ctx.file(ekka_dev.as_ref(), &l.ekka_dev(), CEILING_RAISES, &log, 0o644, root)?;
     }
-    let image = records::expected_image(pins.desk_image.as_ref(), plan.local_build.as_ref())?;
+    let image =
+        records::expected_image(pins.desk_image.as_ref(), plan.local_build.as_ref(), plan.desk_image_id.as_deref())?;
     records::write(ctx, top, &records_dir, root, image.as_deref(), plan.resources)?;
     // A local build is said beside the records, root's, so nothing reads them as a release's; gone with it.
     let rfd = ctx.trusted_dir(top, &records_dir, root.uid, 0o755)?;
@@ -891,6 +912,7 @@ pub(crate) mod tests {
             raise_ceiling: false,
             rotate_adapter_key: false,
             local_build: None,
+            desk_image_id: None,
         };
         let roots = std::fs::read(crate::net::system_roots_path()).unwrap();
         Rig { dir, layout, pins, plan, roots }
@@ -1613,20 +1635,69 @@ pub(crate) mod tests {
             assert!(root_apply(&wide, &r.layout, owners(), &r.pins, &r.roots, &mut ctx).is_err());
         }
         assert_eq!(std::fs::read(r.layout.records().join(records::CEILING)).unwrap(), ceiling);
-        // The plan has no way to name a desk image: only a pinned, published one is ever recorded.
-        let mut forged = serde_json::to_value(&r.plan).unwrap();
-        forged["desk_image_id"] = format!("sha256:{}", "e".repeat(64)).into();
-        assert!(serde_json::from_value::<RootPlan>(forged).is_err());
+        // The plan cannot name a desk image: with none pinned, any id it names is refused and nothing is recorded.
+        let mut forged = r.plan.clone();
+        forged.desk_image_id = Some(format!("sha256:{}", "e".repeat(64)));
+        for mut ctx in [Ctx::check(), Ctx::apply()] {
+            assert!(root_apply(&forged, &r.layout, owners(), &r.pins, &r.roots, &mut ctx).is_err());
+        }
         assert!(!r.layout.records().join(records::IMAGE).exists());
+    }
+
+    /// A pinned desk image, with an index digest and a linux/arm64 config digest.
+    fn pinned_desk_image(r: &Rig) -> (crate::release::Pins, String, String) {
+        let (index, config) = (format!("sha256:{}", "1".repeat(64)), format!("sha256:{}", "2".repeat(64)));
         let mut pins = r.pins.clone();
         pins.desk_image = Some(crate::release::DeskImagePin {
-            image: format!("ghcr.io/example/desk@sha256:{}", "1".repeat(64)),
-            image_id: format!("sha256:{}", "2".repeat(64)),
+            image: format!("ghcr.io/ekka-labs/ekka-desk@{index}"),
+            image_id: config.clone(),
         });
-        root_apply(&r.plan, &r.layout, owners(), &pins, &r.roots, &mut Ctx::apply()).unwrap();
-        let rec: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(r.layout.records().join(records::IMAGE)).unwrap()).unwrap();
-        assert_eq!(rec["id"], format!("sha256:{}", "2".repeat(64)), "the pinned content id, and only that");
+        (pins, index, config)
+    }
+
+    fn desk_image_record(r: &Rig) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(r.layout.records().join(records::IMAGE)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_desk_image_is_recorded_by_the_id_docker_reported_under_each_image_store() {
+        let r = rig();
+        let (pins, index, config) = pinned_desk_image(&r);
+        // Docker's containerd image store reports the image pulled by the index as the index digest: recorded so.
+        let mut plan = r.plan.clone();
+        plan.desk_image_id = Some(index.clone());
+        root_apply(&plan, &r.layout, owners(), &pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let rec = desk_image_record(&r);
+        assert_eq!(rec["image"], format!("ghcr.io/ekka-labs/ekka-desk@{index}"));
+        assert_eq!(rec["id"], index);
+        // The classic store reports its config digest: recorded so.
+        plan.desk_image_id = Some(config.clone());
+        root_apply(&plan, &r.layout, owners(), &pins, &r.roots, &mut Ctx::apply()).unwrap();
+        assert_eq!(desk_image_record(&r)["id"], config);
+    }
+
+    #[test]
+    fn any_other_desk_image_id_is_refused_before_the_record_is_written() {
+        let r = rig();
+        let (pins, index, _) = pinned_desk_image(&r);
+        let mut plan = r.plan.clone();
+        // An id Docker could report for another image (a swapped one, or one built on this Mac), and no id at all.
+        for id in [Some(format!("sha256:{}", "3".repeat(64))), Some("ekka-desk:local".into()), None] {
+            plan.desk_image_id = id.clone();
+            for mut ctx in [Ctx::check(), Ctx::apply()] {
+                assert!(root_apply(&plan, &r.layout, owners(), &pins, &r.roots, &mut ctx).is_err(), "{id:?}");
+            }
+            assert!(!r.layout.records().join(records::IMAGE).exists(), "{id:?}");
+        }
+        // A pulled id beside a local build's own desk image is refused too.
+        plan.desk_image_id = Some(index);
+        plan.want.env = "dev".into();
+        plan.local_build = Some(LocalBuild {
+            ekka: None,
+            ekka_backend: None,
+            desk_image: Some(local_build::Image { image_id: format!("sha256:{}", "c".repeat(64)) }),
+        });
+        assert!(root_apply(&plan, &r.layout, owners(), &pins, &r.roots, &mut Ctx::check()).is_err());
     }
 
     #[test]
