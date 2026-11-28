@@ -52,11 +52,45 @@ pub struct Pins {
     pub openshell_version: String,
 }
 
-/// A published desk image: pulled by `image` (repository@digest), and recorded by its content id.
+/// A published desk image: pulled by `image` (repository@digest of the kit release's multi-platform index), and
+/// recorded by its content id (`image_id`, the sha256 of the linux/arm64 image's config).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeskImagePin {
     pub image: String,
     pub image_id: String,
+}
+
+impl DeskImagePin {
+    /// The digest of the pinned index, from `image`.
+    pub fn index_digest(&self) -> &str {
+        self.image.rsplit_once('@').map_or("", |(_, d)| d)
+    }
+
+    /// What Docker says about the image it pulled by `image` (its `/images/{name}/json` answer) is the pinned one:
+    /// a linux/arm64 image whose Id is the index digest (Docker's containerd image store names an image pulled by
+    /// an index that way) or the pinned config digest (the classic store names it by its config), and which Docker
+    /// holds under exactly `image` among its RepoDigests. Anything else is refused.
+    pub fn check_pulled(&self, inspect: &Value) -> Result<()> {
+        let id = inspect["Id"].as_str().unwrap_or("");
+        if id.is_empty() || (id != self.index_digest() && id != self.image_id) {
+            return Err(refused(format!(
+                "{} is not the pinned desk image: Docker names it {}, not {} or {}",
+                self.image,
+                if id.is_empty() { "nothing" } else { id },
+                self.index_digest(),
+                self.image_id
+            )));
+        }
+        let held = inspect["RepoDigests"].as_array().is_some_and(|a| a.iter().any(|d| d.as_str() == Some(&self.image)));
+        if !held {
+            return Err(refused(format!("Docker does not hold {} by its pinned digest", self.image)));
+        }
+        let platform = (inspect["Os"].as_str().unwrap_or(""), inspect["Architecture"].as_str().unwrap_or(""));
+        if platform != ("linux", "arm64") {
+            return Err(refused(format!("{} is {}/{}, not linux/arm64", self.image, platform.0, platform.1)));
+        }
+        Ok(())
+    }
 }
 
 /// An image pinned by digest, and the program inside it with its own sha256 for linux/arm64.
@@ -153,7 +187,16 @@ impl Pins {
                 p["macos"]["desk_image"]["image_id"].as_str(),
             ) {
                 (Some(image), Some(id)) if crate::util::is_digest(id) => {
-                    Some(DeskImagePin { image: image_ref(image, "macos.desk_image.image")?, image_id: id.to_string() })
+                    let pin =
+                        DeskImagePin { image: image_ref(image, "macos.desk_image.image")?, image_id: id.to_string() };
+                    // The index and the linux/arm64 config are different objects: one digest cannot be both.
+                    if pin.index_digest() == pin.image_id {
+                        return Err(failed(
+                            "deploy/pins.json: macos.desk_image.image_id is the index digest, not the linux/arm64 \
+                             image's config digest",
+                        ));
+                    }
+                    Some(pin)
                 }
                 (None, None) => None,
                 _ => return Err(failed("deploy/pins.json: macos.desk_image is half pinned or not a content id")),
@@ -512,6 +555,57 @@ mod tests {
             "https://github.com/ekka-labs/ekka-backend/releases/download/v0.2.0/ekka-backend-aarch64-apple-darwin.tar.gz"
         );
         assert_ne!(pins.release_id(), Pins::embedded().unwrap().release_id(), "a new pin makes a new release");
+    }
+
+    const INDEX: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const CONFIG: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn desk_pin() -> DeskImagePin {
+        DeskImagePin { image: format!("ghcr.io/ekka-labs/ekka-desk@{INDEX}"), image_id: CONFIG.into() }
+    }
+
+    /// Docker's answer for the pulled desk image, as Docker Desktop gives it.
+    fn inspect(id: &str, repo_digests: &[&str], os: &str, arch: &str) -> Value {
+        serde_json::json!({"Id": id, "RepoDigests": repo_digests, "Os": os, "Architecture": arch})
+    }
+
+    #[test]
+    fn a_pinned_desk_image_is_parsed_and_its_index_and_config_are_never_one_digest() {
+        let mut p: Value = serde_json::from_str(kit::PINS_JSON).unwrap();
+        p["macos"]["desk_image"]["image"] = format!("ghcr.io/ekka-labs/ekka-desk:v1.2.3@{INDEX}").into();
+        assert!(Pins::parse(&p.to_string()).is_err(), "half pinned");
+        p["macos"]["desk_image"]["image_id"] = CONFIG.into();
+        let pin = Pins::parse(&p.to_string()).unwrap().desk_image.unwrap();
+        assert_eq!(pin, desk_pin(), "the tag beside the digest is dropped");
+        assert_eq!(pin.index_digest(), INDEX);
+        p["macos"]["desk_image"]["image_id"] = INDEX.into();
+        assert!(Pins::parse(&p.to_string()).is_err(), "the index digest is not the config's");
+        p["macos"]["desk_image"]["image_id"] = "ekka-desk:local".into();
+        assert!(Pins::parse(&p.to_string()).is_err(), "a name is not a content id");
+    }
+
+    #[test]
+    fn the_pulled_desk_image_is_accepted_by_either_store_and_only_as_the_pinned_one() {
+        let pin = desk_pin();
+        let held = [pin.image.as_str()];
+        // Docker's containerd store names an image pulled by an index by the index; the classic store by its config.
+        pin.check_pulled(&inspect(INDEX, &held, "linux", "arm64")).unwrap();
+        pin.check_pulled(&inspect(CONFIG, &held, "linux", "arm64")).unwrap();
+        // Any other id: a swapped image, or one built on this Mac.
+        let other = format!("sha256:{}", "3".repeat(64));
+        assert!(pin.check_pulled(&inspect(&other, &held, "linux", "arm64")).is_err());
+        assert!(pin.check_pulled(&inspect("", &held, "linux", "arm64")).is_err());
+        assert!(pin
+            .check_pulled(&serde_json::json!({"RepoDigests": held, "Os": "linux", "Architecture": "arm64"}))
+            .is_err());
+        // Not held under the pinned repository and index digest.
+        let elsewhere = format!("ghcr.io/example/desk@{INDEX}");
+        assert!(pin.check_pulled(&inspect(INDEX, &[elsewhere.as_str()], "linux", "arm64")).is_err());
+        assert!(pin.check_pulled(&inspect(INDEX, &[], "linux", "arm64")).is_err());
+        assert!(pin.check_pulled(&serde_json::json!({"Id": INDEX, "Os": "linux", "Architecture": "arm64"})).is_err());
+        // Another platform.
+        assert!(pin.check_pulled(&inspect(CONFIG, &held, "linux", "amd64")).is_err());
+        assert!(pin.check_pulled(&inspect(CONFIG, &held, "", "")).is_err());
     }
 
     #[test]

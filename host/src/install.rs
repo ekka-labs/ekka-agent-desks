@@ -319,9 +319,8 @@ pub fn run(args: &Args) -> Result<Outcome> {
         (None, Some(pin)) => {
             docker.pull(&pin.image)?;
             let img = docker.image(&pin.image)?.ok_or_else(|| failed(format!("Docker does not have {}", pin.image)))?;
-            if img["Id"].as_str() != Some(pin.image_id.as_str()) {
-                return Err(refused(format!("{} is not the pinned desk image {}", pin.image, pin.image_id)));
-            }
+            // Its id (the index digest or the pinned config digest), its RepoDigests and its platform.
+            pin.check_pulled(&img)?;
             say(format!("the desk image {} is the pinned one", pin.image));
         }
         (None, None) => out.pending.push(

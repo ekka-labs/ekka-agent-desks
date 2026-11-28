@@ -119,6 +119,48 @@ jobs:
             --certificate-identity-regexp "$(python3 tools/backend_image.py identity)" \
             --certificate-oidc-issuer "$(python3 tools/backend_image.py issuer)" \
             "$(python3 tools/backend_image.py image)" >/dev/null
+      - name: Is a desk image pinned for the native Mac host
+        # ekka-desk-host pulls macos.desk_image by digest and checks only what Docker reports; the signature is
+        # checked here, when the pin is made. Until a kit release is pinned, the next step is skipped.
+        id: desk
+        run: |
+          set -euo pipefail
+          image=$(jq -r '.macos.desk_image.image // ""' deploy/pins.json)
+          id=$(jq -r '.macos.desk_image.image_id // ""' deploy/pins.json)
+          if [[ -z $image && -z $id ]]; then
+            echo "pinned=false" >> "$GITHUB_OUTPUT"
+            echo "no desk image is pinned for the Mac host yet: its signature check is skipped"
+            exit 0
+          fi
+          [[ $image =~ ^ghcr\.io/ekka-labs/ekka-desk@sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::macos.desk_image.image is not ghcr.io/ekka-labs/ekka-desk@sha256:<64 hex>"; exit 1; }
+          [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::macos.desk_image.image_id is not sha256:<64 hex>"; exit 1; }
+          { echo "pinned=true"; echo "image=$image"; echo "image_id=$id"; } >> "$GITHUB_OUTPUT"
+      - name: The pinned desk image is a signed kit release, and image_id is its linux/arm64 config
+        if: steps.desk.outputs.pinned == 'true'
+        env:
+          IMAGE: ${{ steps.desk.outputs.image }}
+          IMAGE_ID: ${{ steps.desk.outputs.image_id }}
+          # A release of this kit, from its desk-image.yml on a version tag (docs/OPERATIONS.md).
+          IDENTITY: ^https://github\.com/ekka-labs/ekka-agent-desks/\.github/workflows/desk-image\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$
+          ISSUER: https://token.actions.githubusercontent.com
+        run: |
+          set -euo pipefail
+          docker run --rm "$(jq -r .ekka_backend.cosign_image deploy/pins.json)" verify \
+            --certificate-identity-regexp "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$IMAGE" > /dev/null
+          # The index the signature covers holds one linux/arm64 image, and image_id is that image's config.
+          docker buildx imagetools inspect --raw "$IMAGE" > "$RUNNER_TEMP/index.json"
+          [[ "sha256:$(sha256sum < "$RUNNER_TEMP/index.json" | cut -c1-64)" == "${IMAGE#*@}" ]] \
+            || { echo "::error::the registry answered other bytes for $IMAGE"; exit 1; }
+          arm64=$(jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")]
+                          | if length == 1 then .[0].digest else error("not one linux/arm64 image") end' "$RUNNER_TEMP/index.json")
+          docker buildx imagetools inspect --raw "${IMAGE%@*}@$arm64" > "$RUNNER_TEMP/arm64.json"
+          [[ "sha256:$(sha256sum < "$RUNNER_TEMP/arm64.json" | cut -c1-64)" == "$arm64" ]] \
+            || { echo "::error::the registry answered other bytes for $arm64"; exit 1; }
+          config=$(jq -r .config.digest "$RUNNER_TEMP/arm64.json")
+          [[ "$config" == "$IMAGE_ID" ]] \
+            || { echo "::error::macos.desk_image.image_id is $IMAGE_ID, not the linux/arm64 config $config"; exit 1; }
+          echo "signed kit release, linux/arm64 config $config: $IMAGE"
   install:
     # The installer on a fresh GitHub-hosted machine, x86_64 and aarch64, as far as such a machine allows. It has
     # root, systemd and Docker, and no public name, no EKKA sign-in and no API key: the install stops for the EKKA
