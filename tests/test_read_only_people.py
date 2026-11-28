@@ -353,6 +353,10 @@ class TheUpgradeOfAnInstalledBoxMigrates(unittest.TestCase):
             with self.subTest(keycloak_up=keycloak_up):
                 self.assertEqual(r.returncode, want_rc, r.stderr)
                 self.assertIn(want, r.stdout + r.stderr)
+                if keycloak_up:
+                    # The setup sign-in an earlier release made with openshell:all is narrowed on the same run:
+                    # with it, it could run a command in a desk directly at the gateway.
+                    self.assertIn("python3-call: keycloak/apply_realm.py setup-client narrow", r.stdout)
                 if not keycloak_up:
                     self.assertNotIn("python3-call", r.stdout, "never a migration against a sign-in service that is down")
 

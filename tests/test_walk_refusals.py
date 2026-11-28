@@ -7,6 +7,7 @@ is refused AND the refusal says what to do instead.
 """
 import os
 import re
+import sys
 import unittest
 
 SCOPE = "scope 'sandbox:write' required"   # the gateway's refusal, measured on the box
@@ -89,8 +90,10 @@ class NothingReachesIntoADeskOutsideEKKA(unittest.TestCase):
     # hold a $, a backtick or a backslash, or a call hidden in them would be erased with it.
     # And the call itself is exactly one of the two knocks, whole, with nothing after it: a `$(...)` placed among its
     # arguments would run before the refused call and be erased with the line (Regression review).
+    # The setup sign-in's knock (setup_os) is the same shape: a `no` leg, refused by the gateway's scope check.
     KNOCK = re.compile(r'^\s*no "[^"\n$`\\]*"(?: \\\n\s*|\s)"[^"\n$`\\]*" \\\n\s*'
-                       r'wp_os sandbox (?:exec --no-tty "\$DESK" -- true|connect "\$DESK")$', re.M)
+                       r'(?:wp_os sandbox (?:exec --no-tty "\$DESK" -- true|connect "\$DESK")'
+                       r'|setup_os sandbox exec --no-tty "\$DESK" -- true)$', re.M)
 
     def back_doors(self, text):
         return self.FORBIDDEN.findall(self.KNOCK.sub("", text))
@@ -234,6 +237,106 @@ class TheReadOnlyLegKeepsThePersonsTokenInside(unittest.TestCase):
         # UpdateConfig (policy set) needs workspace role admin, refused BEFORE any scope, and the CLI rejected the
         # setup's policy file locally: neither proves the missing scope. StartSandbox needs role user + sandbox:write.
         self.assertNotIn("policy set", leg, "a role refusal or a local parse error is not the missing scope")
+
+
+class TheSetupSignInCannotRunACommandInADesk(unittest.TestCase):
+    """The server's own administrator sign-in (desks-setup) holds no sandbox:write, so the GATEWAY refuses it a command
+    in a desk (ExecSandbox, which EKKA's interceptor cannot see). The walk proves it with up.sh's own administrator
+    session, run from up.sh as it is, and never through the allow-list, which would refuse on its own."""
+
+    LEG = re.compile(r'^no "([^"\n]*)" "([^"\n]*)" \\\n\s*(setup_os [^\n]*)$', re.M)
+
+    def setup_os(self):
+        return re.search(r"^setup_os\(\) \{.*?</dev/null; \}$", walk(), re.S | re.M).group(0)
+
+    def test_the_leg_knocks_with_exec_and_passes_only_on_the_scope(self):
+        legs = self.LEG.findall(walk())
+        self.assertEqual(len(legs), 1, legs)
+        label, want, command = legs[0]
+        self.assertEqual(want, SCOPE, "the gateway's scope refusal alone: no other refusal stands in for it")
+        self.assertEqual(command, 'setup_os sandbox exec --no-tty "$DESK" -- true')
+        text = walk()
+        self.assertLess(text.index('E desk create "$DESK"'), text.index(command), "a desk that exists")
+
+    def test_it_is_up_shs_own_session_and_never_the_allow_list(self):
+        fn = self.setup_os()
+        self.assertIn("/^as_gateway_admin() {/,/^}/p' up.sh", fn, "the session is taken from up.sh, not copied")
+        self.assertIn("/^kc() {/,/^}/p;", fn)
+        self.assertNotIn("openshell_allow", fn)
+        self.assertNotIn("./up.sh openshell", fn)
+        self.assertIn("timeout 60", fn)
+        self.assertIn("</dev/null", fn)
+
+    def run_setup_os(self, refusal="Error: status: PermissionDenied, message: \"scope 'sandbox:write' required\"\n"):
+        """walk.sh's setup_os, which runs up.sh's real as_gateway_admin and kc, with Keycloak's script, NVIDIA's CLI,
+        the port probe and `timeout` stubbed. Every python3 call is logged, so a call to the allow-list shows."""
+        import subprocess
+        import tempfile
+        d = tempfile.mkdtemp()
+        log, stubs = os.path.join(d, "log"), os.path.join(d, "stubs")
+        os.makedirs(stubs)
+        os.makedirs(os.path.join(d, "state", "bin"))
+        with open(os.path.join(d, "state", "up.env"), "w") as f:
+            f.write("DESKS_NAME=desks.example.com\n")
+        real_python = sys.executable
+        with open(os.path.join(d, "refusal"), "w") as f:
+            f.write(refusal)
+        files = {
+            os.path.join(stubs, "openssl"): "#!/bin/sh\nexit 0\n",
+            os.path.join(stubs, "getent"): "#!/bin/sh\nexit 0\n",
+            os.path.join(stubs, "timeout"): "#!/bin/sh\nshift\nexec \"$@\"\n",
+            os.path.join(stubs, "python3"): f"""#!/bin/sh
+echo "python3 $*" >> "{log}"
+case "$1 $2 $3" in
+  "keycloak/apply_realm.py setup-client on") printf 'c-setup\\nthe-secret'; exit 0 ;;
+  "keycloak/apply_realm.py setup-client off") exit 0 ;;
+  "keycloak/apply_realm.py setup-client status") echo disabled; exit 0 ;;
+esac
+exec "{real_python}" "$@"
+""",
+            os.path.join(d, "state", "bin", "openshell"): f"""#!/bin/sh
+echo "os $* workspace=$OPENSHELL_WORKSPACE" >> "{log}"
+case "$1 $2" in "gateway login")
+  [ -e "$HOME/.config/openshell/gateways/ekka-agent-desks/metadata.json" ] || exit 1; exit 0 ;; esac
+[ "$3 $4" = "sandbox exec" ] && [ -s "{d}/refusal" ] && {{ cat "{d}/refusal" >&2; exit 1; }}
+exit 0
+""",
+        }
+        for path, body in files.items():
+            with open(path, "w") as f:
+                f.write(body)
+            os.chmod(path, 0o755)
+        script = f"""set -uo pipefail
+cd "{ROOT}"
+DESKS_STATE="{d}/state"; DESK=walk-desk
+{self.setup_os()}
+out=$(setup_os sandbox exec --no-tty "$DESK" -- true); echo "rc=$?"; printf '%s\n' "$out"
+"""
+        env = dict(os.environ, PATH=stubs + os.pathsep + os.environ["PATH"])
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
+        with open(log) as f:
+            return r, f.read().splitlines()
+
+    def test_the_knock_reaches_the_gateway_signed_in_as_the_setup_client_and_is_switched_off(self):
+        r, calls = self.run_setup_os()
+        self.assertIn("rc=1", r.stdout, r.stdout + r.stderr)
+        self.assertIn(SCOPE, r.stdout, "the gateway's refusal reaches the walk's pattern")
+        self.assertIn("os -g ekka-agent-desks sandbox exec --no-tty walk-desk -- true workspace=desks", calls)
+        self.assertIn("python3 keycloak/apply_realm.py setup-client on", calls)
+        self.assertEqual(calls[-2:], ["python3 keycloak/apply_realm.py setup-client off c-setup",
+                                      "python3 keycloak/apply_realm.py setup-client status c-setup"], calls)
+        self.assertFalse([c for c in calls if "openshell_allow" in c], "the allow-list refuses on its own")
+        signed_in = [i for i, c in enumerate(calls) if c.startswith("os gateway login ekka-agent-desks ")]
+        self.assertTrue(signed_in, calls)
+        knock = "os -g ekka-agent-desks sandbox exec --no-tty walk-desk -- true workspace=desks"
+        self.assertLess(signed_in[0], calls.index(knock))
+
+    def test_planted_a_gateway_that_lets_the_command_run_fails_the_leg(self):
+        # The command is `true`: a gateway that runs it exits 0 with no refusal, and `no`, which needs a non-zero
+        # exit AND the gateway's words, then fails the leg.
+        r, calls = self.run_setup_os(refusal="")
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn(SCOPE, r.stdout)
 
 
 class APersonCannotReachIntoADeskDirectly(unittest.TestCase):

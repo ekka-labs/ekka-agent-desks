@@ -5,7 +5,7 @@
 #   setup.sh init <public-name>              certificates, secrets, gateway.toml, supervisor, Keycloak + realm,
 #                                            and the customer's first administrator (password typed, no echo)
 #   setup.sh enroll                          PRINTS the enrollment steps: they need a person's EKKA sign-in
-#   setup.sh people-scopes                   people's desk sign-ins read-only on a running install (up.sh, every run)
+#   setup.sh people-scopes                   people's sign-ins read-only, setup sign-in narrowed (up.sh, every run)
 #   setup.sh enclave-config <env> <workspace>  the Enclave's OpenShell keys, issuer mode, in its enclave.env (native home)
 #   setup.sh enclave-secret <env>            the Enclave client's secret, piped from Keycloak into the vault
 #   setup.sh enclave-backend <env>           the backend adapter's subject and the discovery permits folder, in
@@ -120,6 +120,9 @@ stage_people_scopes() {
   for _ in $(seq 1 60); do curl -sf -o /dev/null --cacert "$T/ca.crt" https://127.0.0.1:8443/realms/master && { up=1; break; }; sleep 5; done
   [[ -n $up ]] || die "Keycloak did not answer in 5 minutes; people's sign-ins were not checked"
   python3 keycloak/apply_realm.py scopes ekka-cli
+  # up.sh's own gateway administrator, made by an earlier release with openshell:all: its own scopes only, never
+  # sandbox:write, on the first run after an upgrade (and unchanged after). It stays switched off.
+  python3 keycloak/apply_realm.py setup-client narrow
 }
 
 stage_init() {

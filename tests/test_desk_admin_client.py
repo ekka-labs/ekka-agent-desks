@@ -316,15 +316,21 @@ connect_desk_admin
         self.assertIn("did not connect again", r.stderr)
 
 
+def scope_id(name):
+    return "s-" + name.replace(":", "-")
+
+
 class SetupKeycloak:
     """The admin API calls `setup-client` makes, as Keycloak answers them. `listed` False is a client the list leaves
     out (the list returns only clients the reader may see), while a read by its id still finds it. `answer` replaces
     the list's answer outright; `sticky` ignores writes, as a client that will not change does. `scope_read_id` and
-    `role_read_id` give the assignments back under another id, as a record that only shares the name would."""
+    `role_read_id` give the assignments back under another id, as a record that only shares the name would. `scope`
+    False is a realm with none of OpenShell's scopes yet. `holding` and `optional` are the scopes the client holds
+    already, as a client an earlier release made held openshell:all."""
 
     def __init__(self, client=None, listed=True, answer=None, scope=True, sticky=False, scope_read_id=None,
-                 role_read_id=None):
-        self.scopes = [{"id": "s-all", "name": "openshell:all"}] if scope else []
+                 role_read_id=None, holding=(), optional=()):
+        self.scopes = [{"id": scope_id(n), "name": n} for n in sorted(apply_realm.OPENSHELL_SCOPES)] if scope else []
         self.scope_read_id = scope_read_id
         self.role_read_id = role_read_id
         self.reads = []
@@ -332,11 +338,15 @@ class SetupKeycloak:
         self.listed = listed
         self.answer = answer
         self.sticky = sticky
-        self.defaults = set()
+        self.defaults = {scope_id(n) for n in holding}
+        self.optional = {scope_id(n) for n in optional}
         self.roles = []
         self.created = None
         self.writes = []
         self.calls = 0
+
+    def names(self, ids):
+        return {s["name"] for s in self.scopes if s["id"] in ids}
 
     def get(self, path):
         self.calls += 1
@@ -349,8 +359,9 @@ class SetupKeycloak:
             return [copy.deepcopy(self.client)] if self.client and self.listed else []
         if path == REALM + "/clients/c-setup":
             return copy.deepcopy(self.client) if self.client else None    # 404: no such client
-        if path == REALM + "/clients/c-setup/default-client-scopes":
-            return [{**s, "id": self.scope_read_id or s["id"]} for s in self.scopes if s["id"] in self.defaults]
+        for kind, held in (("default", self.defaults), ("optional", self.optional)):
+            if path == REALM + f"/clients/c-setup/{kind}-client-scopes":
+                return [{**s, "id": self.scope_read_id or s["id"]} for s in self.scopes if s["id"] in held]
         if path == REALM + "/clients/c-setup/service-account-user":
             return {"id": "u-setup"}
         if path == REALM + "/roles/openshell-admin":
@@ -365,13 +376,21 @@ class SetupKeycloak:
         self.writes.append((method, path, body))
         if self.sticky:
             return None
+        default = REALM + "/clients/c-setup/default-client-scopes/"
+        optional = REALM + "/clients/c-setup/optional-client-scopes/"
         if path == REALM + "/clients" and method == "POST":
             self.created = dict(body)
             self.client = {"id": "c-setup", **body}
+        elif path == REALM + "/client-scopes" and method == "POST":
+            self.scopes.append({"id": scope_id(body["name"]), "name": body["name"]})
         elif path == REALM + "/clients/c-setup" and method == "PUT":
             self.client = {**self.client, **body}
-        elif path == REALM + "/clients/c-setup/default-client-scopes/s-all" and method == "PUT":
-            self.defaults.add("s-all")
+        elif path.startswith(default) and method == "PUT":
+            self.defaults.add(path[len(default):])
+        elif path.startswith(default) and method == "DELETE":
+            self.defaults.discard(path[len(default):])
+        elif path.startswith(optional) and method == "DELETE":
+            self.optional.discard(path[len(optional):])
         elif path == REALM + "/users/u-setup/role-mappings/realm" and method == "POST":
             self.roles += [r["name"] for r in body]
         else:
@@ -452,7 +471,7 @@ class TheSetupClientIsWholeBeforeItIsEnabled(unittest.TestCase):
         code, _ = run(["setup-client", "on"], kc)
         self.assertEqual(code, 0)
         self.assertEqual(kc.roles, ["openshell-admin"], "enabled without the administrator role")
-        self.assertEqual(kc.defaults, {"s-all"})
+        self.assertEqual(kc.names(kc.defaults), set(apply_realm.SETUP_SCOPES))
         self.assertIs(kc.client["enabled"], True)
 
     def test_a_new_client_is_created_disabled_and_enabled_once_whole(self):
@@ -464,8 +483,15 @@ class TheSetupClientIsWholeBeforeItIsEnabled(unittest.TestCase):
         run(["setup-client", "on"], kc)
         self.assertEqual(kc.roles, ["openshell-admin"], "the role was assigned twice")
 
-    def test_a_realm_without_its_scope_never_enables_it(self):
+    def test_a_realm_without_its_scopes_gets_them_made_as_apply_would(self):
         kc = SetupKeycloak({**RECORD, "enabled": False}, scope=False)
+        self.assertEqual(run(["setup-client", "on"], kc)[0], 0)
+        made = [b for m, p, b in kc.writes if m == "POST" and p == REALM + "/client-scopes"]
+        self.assertEqual(sorted(b["name"] for b in made), sorted(apply_realm.SETUP_SCOPES))
+        self.assertTrue(all(b["attributes"]["include.in.token.scope"] == "true" for b in made))
+
+    def test_a_realm_whose_scopes_cannot_be_made_never_enables_it(self):
+        kc = SetupKeycloak({**RECORD, "enabled": False}, scope=False, sticky=True)
         with self.assertRaises(SystemExit):
             run(["setup-client", "on"], kc)
         self.assertIs(kc.client["enabled"], False)
@@ -511,6 +537,87 @@ class TheSetupClientIsWholeBeforeItIsEnabled(unittest.TestCase):
             apply_realm.Api = real
         self.assertEqual(kc.writes, [])
         self.assertIs(kc.client["enabled"], False)
+
+
+
+# The scopes that let a sign-in run a command in a desk (ExecSandbox, ExecSandboxInteractive, ForwardTcp), open a
+# session into one, or create, stop or delete one: OpenShell 0.1.9 annotates every one of those with sandbox:write, and
+# openshell:all passes every scope check (auth/authz.rs check_scope). Written here, not read from the code under test.
+WRITE = {"sandbox:write", "openshell:all"}
+# EKKA's own two sign-ins: the Enclave runs jobs in desks, the backend adapter creates and deletes them.
+EKKA_WRITERS = {"ekka-enclave", "ekka-desk-admin"}
+
+
+def clients_the_kit_makes():
+    """{clientId: its default OpenShell scopes} for every client the realm script makes: realm.json's, the backend
+    adapter's (`admin-client on`), and up.sh's setup sign-in (`setup-client on`), each made the way the script makes
+    it, against the fakes. The setup client starts as an earlier release left it, with openshell:all and
+    sandbox:write, so an upgrade is measured, not only a new install."""
+    made = {c["clientId"]: set(c["defaultScopes"]) & apply_realm.OPENSHELL_SCOPES for c in SPEC["clients"]}
+    kc = FakeKeycloak()
+    run(["admin-client", "on"], kc)
+    made[apply_realm.ADMIN_CLIENT] = set(kc.defaults)
+    kc = SetupKeycloak({**RECORD, "enabled": False}, holding=("openshell:all", "sandbox:write"),
+                       optional=("sandbox:write",))
+    run(["setup-client", "on"], kc)
+    made["desks-setup"] = kc.names(kc.defaults) | kc.names(kc.optional)
+    return made
+
+
+class OnlyEkkasOwnSignInsCanWriteToADesk(unittest.TestCase):
+    """The hole measured on a box (28 Nov 2026): the kit's setup sign-in, with openshell:all, ran a command in a desk
+    directly at the gateway, and EKKA's interceptor never saw it (a streaming call). No client but the Enclave's and
+    the backend adapter's may hold sandbox:write or openshell:all."""
+
+    def test_no_client_but_the_enclave_and_the_backend_adapter_holds_a_desk_write_scope(self):
+        made = clients_the_kit_makes()
+        self.assertEqual(set(made), {"ekka-cli", "ekka-enclave", "ekka-desk-admin", "desks-setup"})
+        holders = {c for c, scopes in made.items() if scopes & WRITE}
+        self.assertEqual(holders - EKKA_WRITERS, set(), {c: sorted(made[c] & WRITE) for c in holders - EKKA_WRITERS})
+        for c in EKKA_WRITERS:
+            self.assertNotIn("openshell:all", made[c], c)
+
+    def test_the_realm_script_makes_no_other_client(self):
+        with open(os.path.join(ROOT, "deploy", "keycloak", "apply_realm.py"), encoding="utf-8") as f:
+            source = f.read()
+        made = set(re.findall(r'"clientId": ("[^"]+"|[A-Z_]+)(?=[,}])', source))
+        self.assertEqual(made, {'"desks-setup"', "ADMIN_CLIENT"})
+
+    def test_the_setup_sign_in_keeps_what_its_own_calls_need(self):
+        # up.sh's own steps (workspace, members, providers, profiles) and its allow-list's reads, by OpenShell 0.1.9's
+        # annotations: losing one of these would break the install, not only the exec door.
+        self.assertEqual(sorted(clients_the_kit_makes()["desks-setup"]),
+                         ["config:read", "provider:read", "provider:write", "sandbox:read", "workspace:read",
+                          "workspace:write"])
+
+
+class AnUpgradedBoxNarrowsTheSetupSignIn(unittest.TestCase):
+    """setup.sh people-scopes runs `setup-client narrow` on every run of up.sh: a setup client an earlier release made
+    loses openshell:all and sandbox:write on the first run after an upgrade, and is left switched off."""
+
+    def test_an_old_client_gets_exactly_its_own_scopes_and_stays_off(self):
+        kc = SetupKeycloak({**RECORD, "enabled": False}, holding=("openshell:all",), optional=("sandbox:write",))
+        code, out = run(["setup-client", "narrow"], kc)
+        self.assertEqual(code, 0)
+        self.assertEqual(kc.names(kc.defaults), set(apply_realm.SETUP_SCOPES))
+        self.assertEqual(kc.optional, set())
+        self.assertIs(kc.client["enabled"], False, "narrow never switches it on")
+        self.assertEqual(out, "keycloak: desks-setup default scopes before openshell:all, after "
+                         + " ".join(apply_realm.SETUP_SCOPES) + "\n")
+        self.assertNotIn(SECRET, out)
+        code, out = run(["setup-client", "narrow"], kc)
+        self.assertTrue(out.rstrip().endswith("(unchanged)"), out)
+
+    def test_a_box_without_the_client_changes_nothing(self):
+        kc = SetupKeycloak()
+        self.assertEqual(run(["setup-client", "narrow"], kc),
+                         (0, "keycloak: desks-setup does not exist yet; nothing to change\n"))
+        self.assertEqual(kc.writes, [])
+
+    def test_a_narrowing_that_does_not_read_back_stops_the_run(self):
+        kc = SetupKeycloak({**RECORD, "enabled": False}, holding=("openshell:all",), sticky=True)
+        with self.assertRaises(SystemExit):
+            run(["setup-client", "narrow"], kc)
 
 
 if __name__ == "__main__":

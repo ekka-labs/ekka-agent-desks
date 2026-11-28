@@ -21,10 +21,12 @@
                                                  finish; reads only. Never an administrator; never a revoked person
     apply_realm.py revoke <username>            that person taken off (ekka desk revoke): sign-in disabled, every
                                                  session ended. Never an administrator; never a name not here
-    apply_realm.py setup-client on | off [<id>] | status [<id>]
+    apply_realm.py setup-client on | off [<id>] | status [<id>] | narrow
                                                  up.sh's temporary gateway administrator: `on` writes its id and
                                                  secret into a pipe, `off <id>` disables it and reads it back by
-                                                 its id, `status <id>` prints only enabled or disabled.
+                                                 its id, `status <id>` prints only enabled or disabled. `narrow`
+                                                 sets its scopes to exactly SETUP_SCOPES (never sandbox:write or
+                                                 openshell:all) without enabling it; `on` does the same first.
 
 Environment: KC_URL (the admin listener, default https://127.0.0.1:8443), KC_CA (CA file for KC_URL),
 KC_ADMIN_USER and KC_ADMIN_PASSWORD_FILE (the bootstrap admin, written by setup, mode 0600).
@@ -111,6 +113,22 @@ SETUP_ID = re.compile(r"[0-9A-Za-z-]{1,64}")
 # these, and an existing client must still have them before it is given its scope and role.
 SETUP_SETTINGS = {"publicClient": False, "serviceAccountsEnabled": True, "standardFlowEnabled": False,
                   "implicitFlowEnabled": False, "directAccessGrantsEnabled": False, "protocol": "openid-connect"}
+# The setup client's OpenShell scopes: exactly what up.sh's own calls and its `openshell` allow-list
+# (tools/openshell_allow.py) use, read from OpenShell 0.1.9's annotations (vendor/openshell/proto/openshell.proto).
+#   workspace:write  workspace create, member add and remove;   workspace:read  member list, the workspace by name
+#   provider:write   provider create, update and delete, profile import and update, refresh configure, rotate, delete
+#   provider:read    provider get and list, profile export and list, refresh status
+#   sandbox:read     sandbox list and get
+#   config:read      status, and the policy `sandbox get` shows
+# NEVER sandbox:write or openshell:all: either one lets this login run a command in a desk (ExecSandbox), open a
+# session into one, or create, stop or delete one, none of which EKKA's interceptor can see for a streaming call.
+# Only the Enclave (ekka-enclave) and the backend adapter (ekka-desk-admin) hold sandbox:write; no client holds
+# openshell:all. Never config:write: a desk's policy changes through EKKA.
+SETUP_SCOPES = ["config:read", "provider:read", "provider:write", "sandbox:read", "workspace:read", "workspace:write"]
+SETUP_SCOPE_DESCRIPTIONS = {
+    "provider:write": "Create, update and delete providers and their profiles (OpenShell provider:write).",
+    "workspace:write": "Create the desk workspace and add or remove its members (OpenShell workspace:write).",
+}
 
 
 def setup_client_by_id(api, spec, client_id):
@@ -138,6 +156,58 @@ def setup_client(api, spec):
             or not isinstance(c.get("id"), str) or not c["id"] or not isinstance(c.get("enabled"), bool):
         raise SystemExit("keycloak: the client list did not return one exact desks-setup record; its state is unknown")
     return c
+
+
+def setup_scope_ids(api, spec):
+    """{name: id} of SETUP_SCOPES, each one exact client scope, created as `apply` would when the realm lacks it."""
+    def named():
+        found = read_list(api, realm_path(spec, "/client-scopes"), "the realm's client scopes")
+        return {n: [s["id"] for s in found if s.get("name") == n] for n in SETUP_SCOPES}
+    ids = named()
+    declared = {s["name"]: s["description"] for s in spec["clientScopes"]}
+    declared.update({k: v for k, v in SETUP_SCOPE_DESCRIPTIONS.items() if k not in declared})
+    for name in SETUP_SCOPES:
+        if not ids[name]:
+            api.write("POST", realm_path(spec, "/client-scopes"), {
+                "name": name, "description": declared[name], "protocol": "openid-connect",
+                "attributes": {"include.in.token.scope": "true", "display.on.consent.screen": "false"}})
+    ids = named()
+    if any(len(v) != 1 or not SETUP_ID.fullmatch(v[0]) for v in ids.values()):
+        raise SystemExit("keycloak: the realm does not have exactly one record of each of the setup client's scopes; "
+                         "the setup client was not changed")
+    return {n: v[0] for n, v in ids.items()}
+
+
+def setup_scopes_read(api, spec, client_id):
+    """(default, optional): the setup client's OpenShell scopes, each a set of (id, name), read by its id."""
+    out = []
+    for kind in ("default", "optional"):
+        found = read_list(api, realm_path(spec, f"/clients/{client_id}/{kind}-client-scopes"),
+                          f"the setup client's {kind} scopes")
+        out.append({(s["id"], s.get("name")) for s in found if s.get("name") in OPENSHELL_SCOPES})
+    return out[0], out[1]
+
+
+def setup_scopes(api, spec, client_id):
+    """Make the setup client's OpenShell scopes EXACTLY SETUP_SCOPES, as default scopes, with none optional (an optional
+    scope is granted to whoever asks for it), and read them back by id and name. Returns (before, after), the default
+    scopes' names. A client made by an earlier release held openshell:all: this is where it loses it."""
+    ids = setup_scope_ids(api, spec)
+    want = {(ids[n], n) for n in SETUP_SCOPES}
+    default, optional = setup_scopes_read(api, spec, client_id)
+    before = sorted(n for _, n in default)
+    base = realm_path(spec, f"/clients/{client_id}")
+    for sid, name in sorted(want - default):
+        api.write("PUT", f"{base}/default-client-scopes/{sid}", {})
+    for sid, name in sorted(default - want):
+        api.write("DELETE", f"{base}/default-client-scopes/{sid}", None)
+    for sid, name in sorted(optional):
+        api.write("DELETE", f"{base}/optional-client-scopes/{sid}", None)
+    default, optional = setup_scopes_read(api, spec, client_id)
+    if default != want or optional:
+        raise SystemExit("keycloak: the setup client's scopes did not read back as exactly "
+                         + " ".join(SETUP_SCOPES) + "; it was not switched on")
+    return before, sorted(SETUP_SCOPES)
 
 
 def plan(api, spec):
@@ -442,7 +512,7 @@ def main(argv):
             raise SystemExit("keycloak: the ekka-enclave client does not exist; run apply first")
         sys.stdout.write(api.get(realm_path(spec, f"/clients/{c['id']}/client-secret"))["value"])
         return 0
-    if cmd == "setup-client" and (len(argv) == 2 and argv[1] in ("on", "off", "status")
+    if cmd == "setup-client" and (len(argv) == 2 and argv[1] in ("on", "off", "status", "narrow")
                                   or len(argv) == 3 and argv[1] in ("off", "status")):
         # up.sh's own administrator for its one-time gateway steps: a confidential client whose service account holds
         # openshell-admin. `on` enables it and writes, into a pipe, its internal id on one line and its secret after;
@@ -476,6 +546,20 @@ def main(argv):
                 raise SystemExit("keycloak: the setup client is still enabled after it was switched off")
             print("keycloak: desks-setup disabled")
             return 0
+        if argv[1] == "narrow":
+            # Every run of up.sh (setup.sh people-scopes): a setup client an earlier release made, with openshell:all,
+            # gets exactly its own scopes now, switched on or not. Its enabled state is left as it is.
+            c = setup_client(api, spec)
+            if c is None:
+                print("keycloak: desks-setup does not exist yet; nothing to change")
+                return 0
+            if not SETUP_ID.fullmatch(str(c.get("id", ""))):
+                raise SystemExit("keycloak: the setup client's id is not one up.sh can read back; check desks-setup in "
+                                 "Keycloak")
+            before, after = setup_scopes(api, spec, c["id"])
+            print(f"keycloak: desks-setup default scopes before {' '.join(before) or '(none)'}, after {' '.join(after)}"
+                  + (" (unchanged)" if before == after else ""))
+            return 0
         # on. The client list serves only to find the client, or to learn it must be created.
         c = setup_client(api, spec)
         if c is None:
@@ -502,20 +586,15 @@ def main(argv):
         if drifted:
             raise SystemExit("keycloak: the setup client's sign-in settings are not the ones up.sh creates ("
                              + ", ".join(drifted) + "); it was not switched on")
-        # Its scope and its role, checked on every `on` and read back before it is enabled: an `on` stopped between
-        # creating the client and assigning them left a client that signs in but cannot do the setup.
-        # Each is matched by its id as well as its name: a record that only shares the name is not the one meant.
-        named = [s for s in api.get(realm_path(spec, "/client-scopes")) or []
-                 if isinstance(s, dict) and s.get("name") == "openshell:all"]
-        scope_id = named[0].get("id") if len(named) == 1 else None
-        if not isinstance(scope_id, str) or not SETUP_ID.fullmatch(scope_id):
-            raise SystemExit("keycloak: the realm has no single openshell:all scope; the setup client was not switched on")
+        # Its scopes and its role, set on every `on` and read back before it is enabled: an `on` stopped between
+        # creating the client and assigning them left a client that signs in but cannot do the setup, and a client an
+        # earlier release made still held openshell:all. Each is matched by its id as well as its name: a record that
+        # only shares the name is not the one meant.
+        setup_scopes(api, spec, c["id"])
+        want = {(i, n) for n, i in setup_scope_ids(api, spec).items()}
 
-        def defaults():
-            return any(isinstance(s, dict) and s.get("id") == scope_id and s.get("name") == "openshell:all"
-                       for s in api.get(realm_path(spec, f"/clients/{c['id']}/default-client-scopes")) or [])
-        if not defaults():
-            api.write("PUT", realm_path(spec, f"/clients/{c['id']}/default-client-scopes/{scope_id}"), {})
+        def scoped():
+            return setup_scopes_read(api, spec, c["id"]) == (want, set())
         user = api.get(realm_path(spec, f"/clients/{c['id']}/service-account-user"))
         role = api.get(realm_path(spec, "/roles/openshell-admin"))
         if not isinstance(user, dict) or not isinstance(user.get("id"), str) or not SETUP_ID.fullmatch(user["id"]) \
@@ -529,8 +608,8 @@ def main(argv):
                        for r in api.get(realm_path(spec, f"/users/{user['id']}/role-mappings/realm")) or [])
         if not held():
             api.write("POST", realm_path(spec, f"/users/{user['id']}/role-mappings/realm"), [role])
-        if not defaults() or not held():
-            raise SystemExit("keycloak: the setup client's scope or role did not read back; it was not switched on")
+        if not scoped() or not held():
+            raise SystemExit("keycloak: the setup client's scopes or role did not read back; it was not switched on")
         c["enabled"] = True
         api.write("PUT", realm_path(spec, f"/clients/{c['id']}"), c)
         sys.stdout.write(api.get(realm_path(spec, f"/clients/{c['id']}/client-secret"))["value"])

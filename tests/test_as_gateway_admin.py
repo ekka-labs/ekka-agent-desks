@@ -119,7 +119,7 @@ class EachStepIsChecked(unittest.TestCase):
         self.assertIn("kc setup-client status c-setup", calls)
 
     def test_a_failed_switch_on_hands_control_back_to_its_caller(self):
-        # A caller's own cleanup (the download safety pass) still runs: 70 while the client may still be on, 69 when
+        # A caller's own cleanup still runs: 70 while the client may still be on, 69 when
         # it is read back off.
         r, calls = run(on="fails", off="fails")
         self.assertIn("rc=70", r.stdout, r.stderr)
