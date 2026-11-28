@@ -137,17 +137,25 @@ pub fn baseline_bytes() -> Result<Vec<u8>> {
     }
 }
 
-/// The desk image record, from a published image pinned by digest: never from an image built on this Mac.
-pub fn image_bytes(pin: &DeskImagePin) -> Result<Vec<u8>> {
-    if !is_digest(&pin.image_id) || !pin.image.rsplit_once('@').is_some_and(|(_, d)| is_digest(d)) {
+/// The desk image record, from a published image pinned by digest: never from an image built on this Mac. `id` is
+/// the id Docker on this Mac reported for the image it pulled: the pinned index digest (Docker's containerd image
+/// store) or the pinned linux/arm64 config digest (the classic store). The runner sends exactly this id to the
+/// gateway when a desk is created, so it must be the id Docker here resolves; any other is refused.
+pub fn image_bytes(pin: &DeskImagePin, id: &str) -> Result<Vec<u8>> {
+    if !is_digest(&pin.image_id) || !is_digest(pin.index_digest()) {
         return Err(refused("the desk image pin is not an image pinned by digest with its content id"));
+    }
+    if id != pin.index_digest() && id != pin.image_id {
+        return Err(refused(
+            "the desk image id Docker reported is neither the pinned index digest nor its linux/arm64 config digest",
+        ));
     }
     #[derive(Serialize)]
     struct Image<'a> {
         image: &'a str,
         id: &'a str,
     }
-    pretty(&Image { image: &pin.image, id: &pin.image_id })
+    pretty(&Image { image: &pin.image, id })
 }
 
 /// The desk image record for a developer's local build (`--local-build`, dev only): `ekka-desk:local` by its
@@ -166,15 +174,35 @@ pub fn local_image_bytes(image_id: &str) -> Result<Vec<u8>> {
 }
 
 /// The desk image record this installation should hold: a local build's image when it names one, otherwise the
-/// published pinned image, otherwise none (desks wait, closed).
+/// published pinned image by the id Docker reported for it (`pulled`, from the root plan), otherwise none (desks
+/// wait, closed).
 pub fn expected_image(
     pin: Option<&DeskImagePin>,
     local: Option<&crate::local_build::LocalBuild>,
+    pulled: Option<&str>,
 ) -> Result<Option<Vec<u8>>> {
     match (local.and_then(|l| l.desk_image.as_ref()), pin) {
         (Some(i), _) => local_image_bytes(&i.image_id).map(Some),
-        (None, Some(pin)) => image_bytes(pin).map(Some),
+        (None, Some(pin)) => match pulled {
+            Some(id) => image_bytes(pin, id).map(Some),
+            None => {
+                Err(refused("a desk image is pinned but no id Docker reported for it was given; run install again"))
+            }
+        },
         (None, None) => Ok(None),
+    }
+}
+
+/// Every desk image record this installation may hold, for `status`, which does not ask Docker: a local build's
+/// image, or the pinned image under either id Docker can report for it. Empty: none is pinned (desks wait, closed).
+pub fn allowed_images(
+    pin: Option<&DeskImagePin>,
+    local: Option<&crate::local_build::LocalBuild>,
+) -> Result<Vec<Vec<u8>>> {
+    match (local.and_then(|l| l.desk_image.as_ref()), pin) {
+        (Some(i), _) => Ok(vec![local_image_bytes(&i.image_id)?]),
+        (None, Some(pin)) => Ok(vec![image_bytes(pin, pin.index_digest())?, image_bytes(pin, &pin.image_id)?]),
+        (None, None) => Ok(Vec::new()),
     }
 }
 
@@ -352,11 +380,24 @@ mod tests {
     }
 
     #[test]
-    fn the_image_record_holds_only_a_pinned_image_and_its_content_id() {
-        assert!(image_bytes(&DeskImagePin { image: "ekka-desk:local".into(), image_id: ID.into() }).is_err());
-        assert!(image_bytes(&DeskImagePin { image: pin().image, image_id: format!("{ID}\n") }).is_err());
-        let v: serde_json::Value = serde_json::from_slice(&image_bytes(&pin()).unwrap()).unwrap();
+    fn the_image_record_holds_the_pinned_image_by_the_id_docker_reported_for_it() {
+        let index = pin().index_digest().to_string();
+        assert!(image_bytes(&DeskImagePin { image: "ekka-desk:local".into(), image_id: ID.into() }, ID).is_err());
+        assert!(image_bytes(&DeskImagePin { image: pin().image, image_id: format!("{ID}\n") }, ID).is_err());
+        // Docker's containerd image store: the pulled image's id is the index digest, and that is what is recorded.
+        let v: serde_json::Value = serde_json::from_slice(&image_bytes(&pin(), &index).unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"image": pin().image, "id": index}));
+        // The classic store: its id is the linux/arm64 config digest, and that is what is recorded.
+        let v: serde_json::Value = serde_json::from_slice(&image_bytes(&pin(), ID).unwrap()).unwrap();
         assert_eq!(v, serde_json::json!({"image": pin().image, "id": ID}));
+        // Any other id is refused, so no record names it.
+        assert!(image_bytes(&pin(), &format!("sha256:{}", "3".repeat(64))).is_err());
+        assert!(image_bytes(&pin(), "").is_err());
+        // A pin without the id Docker reported is no record either; status accepts exactly the two.
+        assert!(expected_image(Some(&pin()), None, None).is_err());
+        let allowed = allowed_images(Some(&pin()), None).unwrap();
+        assert_eq!(allowed, [image_bytes(&pin(), &index).unwrap(), image_bytes(&pin(), ID).unwrap()]);
+        assert!(allowed_images(None, None).unwrap().is_empty());
     }
 
     #[test]
@@ -364,7 +405,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("private/var/lib/ekka-agent-desks/backend");
         let mut ctx = Ctx::apply();
-        write(&mut ctx, t.path(), &dir, me(), Some(&image_bytes(&pin()).unwrap()), Some(RES)).unwrap();
+        write(&mut ctx, t.path(), &dir, me(), Some(&image_bytes(&pin(), ID).unwrap()), Some(RES)).unwrap();
         assert_eq!(ctx.changes.len(), 8, "{:?}", ctx.changes); // five folders made, three records
         for name in [BASELINE, IMAGE, CEILING] {
             let m = std::fs::metadata(dir.join(name)).unwrap();
@@ -376,7 +417,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(BASELINE)).unwrap(), kit::BASELINE_POLICY);
 
         let mut again = Ctx::apply();
-        write(&mut again, t.path(), &dir, me(), Some(&image_bytes(&pin()).unwrap()), Some(RES)).unwrap();
+        write(&mut again, t.path(), &dir, me(), Some(&image_bytes(&pin(), ID).unwrap()), Some(RES)).unwrap();
         assert!(again.changes.is_empty(), "{:?}", again.changes);
         let mut check = Ctx::check();
         write(
@@ -384,7 +425,7 @@ mod tests {
             t.path(),
             &dir,
             me(),
-            Some(&image_bytes(&pin()).unwrap()),
+            Some(&image_bytes(&pin(), ID).unwrap()),
             Some(Resources { max_cpu_millicores: 2000, ..RES }),
         )
         .unwrap();
@@ -405,7 +446,7 @@ mod tests {
         std::fs::write(t.path().join("wide-open.json"), b"{}").unwrap();
         std::os::unix::fs::symlink(t.path().join("wide-open.json"), dir.join(CEILING)).unwrap();
         let mut ctx = Ctx::apply();
-        let e = write(&mut ctx, t.path(), &dir, me(), Some(&image_bytes(&pin()).unwrap()), Some(RES)).unwrap_err();
+        let e = write(&mut ctx, t.path(), &dir, me(), Some(&image_bytes(&pin(), ID).unwrap()), Some(RES)).unwrap_err();
         assert!(e.reason.contains("provider-ceiling.json is a link"), "{e}");
         assert_eq!(std::fs::read(t.path().join("wide-open.json")).unwrap(), b"{}");
     }
@@ -418,10 +459,15 @@ mod tests {
             desk_image: Some(crate::local_build::Image { image_id: ID.into() }),
         };
         let v: serde_json::Value =
-            serde_json::from_slice(&expected_image(Some(&pin()), Some(&lb)).unwrap().unwrap()).unwrap();
+            serde_json::from_slice(&expected_image(Some(&pin()), Some(&lb), None).unwrap().unwrap()).unwrap();
         assert_eq!(v, serde_json::json!({"image": "ekka-desk:local", "id": ID}), "only the two fields, no source");
-        assert_eq!(expected_image(Some(&pin()), None).unwrap().unwrap(), image_bytes(&pin()).unwrap());
-        assert_eq!(expected_image(None, None).unwrap(), None);
+        assert_eq!(
+            expected_image(Some(&pin()), Some(&lb), Some(ID)).unwrap(),
+            expected_image(Some(&pin()), Some(&lb), None).unwrap()
+        );
+        assert_eq!(expected_image(Some(&pin()), None, Some(ID)).unwrap().unwrap(), image_bytes(&pin(), ID).unwrap());
+        assert_eq!(expected_image(None, None, None).unwrap(), None);
+        assert_eq!(allowed_images(Some(&pin()), Some(&lb)).unwrap(), [local_image_bytes(ID).unwrap()]);
         assert!(local_image_bytes("ekka-desk:local").is_err());
     }
 
@@ -437,7 +483,7 @@ mod tests {
             t.path(),
             &t.path().join("var/lib/ekka-agent-desks/backend"),
             me(),
-            Some(&image_bytes(&pin()).unwrap()),
+            Some(&image_bytes(&pin(), ID).unwrap()),
             Some(RES),
         )
         .unwrap_err();

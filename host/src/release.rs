@@ -69,8 +69,9 @@ impl DeskImagePin {
     /// What Docker says about the image it pulled by `image` (its `/images/{name}/json` answer) is the pinned one:
     /// a linux/arm64 image whose Id is the index digest (Docker's containerd image store names an image pulled by
     /// an index that way) or the pinned config digest (the classic store names it by its config), and which Docker
-    /// holds under exactly `image` among its RepoDigests. Anything else is refused.
-    pub fn check_pulled(&self, inspect: &Value) -> Result<()> {
+    /// holds under exactly `image` among its RepoDigests. Anything else is refused. Returns that Id: the desk image
+    /// record must name the id Docker here resolves, because the runner sends exactly it to the gateway.
+    pub fn check_pulled(&self, inspect: &Value) -> Result<String> {
         let id = inspect["Id"].as_str().unwrap_or("");
         if id.is_empty() || (id != self.index_digest() && id != self.image_id) {
             return Err(refused(format!(
@@ -89,7 +90,7 @@ impl DeskImagePin {
         if platform != ("linux", "arm64") {
             return Err(refused(format!("{} is {}/{}, not linux/arm64", self.image, platform.0, platform.1)));
         }
-        Ok(())
+        Ok(id.to_string())
     }
 }
 
@@ -589,8 +590,8 @@ mod tests {
         let pin = desk_pin();
         let held = [pin.image.as_str()];
         // Docker's containerd store names an image pulled by an index by the index; the classic store by its config.
-        pin.check_pulled(&inspect(INDEX, &held, "linux", "arm64")).unwrap();
-        pin.check_pulled(&inspect(CONFIG, &held, "linux", "arm64")).unwrap();
+        assert_eq!(pin.check_pulled(&inspect(INDEX, &held, "linux", "arm64")).unwrap(), INDEX);
+        assert_eq!(pin.check_pulled(&inspect(CONFIG, &held, "linux", "arm64")).unwrap(), CONFIG);
         // Any other id: a swapped image, or one built on this Mac.
         let other = format!("sha256:{}", "3".repeat(64));
         assert!(pin.check_pulled(&inspect(&other, &held, "linux", "arm64")).is_err());
