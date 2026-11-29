@@ -109,7 +109,9 @@ sudo ekka-desk-host doctor     # status, plus live checks that change nothing
 systemctl status ekka-enclave ekka-gateway ekka-backend
 ```
 
-Any user may run `status` and `doctor`. Add `--json` for a machine-readable answer.
+Run `status` and `doctor` as root: the server's keys and the Enclave's files are root's and the service user's
+alone, so another user is told to use `sudo` instead of seeing checks it cannot read. Add `--json` for a
+machine-readable answer.
 
 ## 7. Use the desks as yourself
 
