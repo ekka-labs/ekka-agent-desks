@@ -400,6 +400,16 @@ fn check_docker(docker: &Docker) -> Check {
     from(
         "docker",
         (|| {
+            // On a server only root and the gateway's own user may reach Docker. The Enclave's user (the only other
+            // one status runs as there) cannot, by design: say so, rather than tell it to start a running Docker.
+            #[cfg(target_os = "linux")]
+            if rustix::process::geteuid().as_raw() != 0 {
+                return Err(
+                    "not checked: only root and the gateway's user may reach Docker on this server; sudo ekka-desk-host \
+                     status checks it"
+                        .to_string(),
+                );
+            }
             let i = docker.info().map_err(|e| e.reason)?;
             let arch = crate::runtime::docker::ENGINE_ARCH;
             if i.os_type != "linux" || i.arch != arch {

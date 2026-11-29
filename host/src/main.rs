@@ -64,8 +64,10 @@ programs an EKKA server runs: no shell script, no Python, no Compose.
   any machine, and the next `sudo ekka-desk-host install` makes the gateway's members exactly the Enclave, the
   adapter and the people granted. A revoked person gets no new desk pass from Govern even before that.
 
-  ekka-desk-host status [--json]     what this server observes, with a reason for each failure (any user)
-  ekka-desk-host doctor [--json]     status, and live probes that change nothing
+  sudo ekka-desk-host status [--json]   what this server observes, with a reason for each failure
+  sudo ekka-desk-host doctor [--json]   status, and live probes that change nothing
+      Root (or the ekka service user): the server's keys and the Enclave's files are theirs alone, so anyone else
+      is told to use sudo rather than shown checks it cannot read.
   sudo ekka-desk-host uninstall [--purge]
       Stops and removes the services and programs, keeping the Enclave, keys, gateway state and desks; --purge
       removes those too, and the service users.
@@ -163,6 +165,27 @@ fn json_flag(args: &[String], cmd: &str) -> Result<bool> {
         [x, ..] if x == "--exercise" => Err(refused("doctor --exercise comes with the next release")),
         _ => Err(usage(format!("{cmd} takes only --json"))),
     }
+}
+
+/// On a server, `status` and `doctor` read state that is root's and the `ekka` service user's alone (the adapter's
+/// key, the Enclave's files, the gateway's setup record). Anyone else could only report those checks as failed,
+/// with a remedy that would do harm (rotating a key that is fine), so they are told to use sudo instead.
+#[cfg(target_os = "linux")]
+fn may_read_server_state(cmd: &str) -> Result<()> {
+    let euid = rustix::process::geteuid().as_raw();
+    if euid == 0 || platform::os::user_by_name(platform::os::SERVICE_USER)?.is_some_and(|u| u.uid == euid) {
+        return Ok(());
+    }
+    Err(usage(format!(
+        "run it as root: sudo ekka-desk-host {cmd}. This server's keys and the Enclave's files are root's and the \
+         ekka service user's alone, so nothing about them can be checked as another user"
+    )))
+}
+
+/// On a Mac, the developer owns the installation's state and reads it as themselves.
+#[cfg(target_os = "macos")]
+fn may_read_server_state(_cmd: &str) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -295,6 +318,7 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
         }
         "status" => {
             let json = json_flag(rest, "status")?;
+            may_read_server_state("status")?;
             let s = status::status(&developer_layout()?, &release::Pins::embedded()?, None);
             if json {
                 println!("{}", serde_json::to_string_pretty(&s).map_err(|e| refused(e.to_string()))?);
@@ -311,6 +335,7 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
         }
         "doctor" => {
             let json = json_flag(rest, "doctor")?;
+            may_read_server_state("doctor")?;
             let d = status::doctor(&developer_layout()?, &release::Pins::embedded()?);
             if json {
                 println!("{}", serde_json::to_string_pretty(&d).map_err(|e| refused(e.to_string()))?);
