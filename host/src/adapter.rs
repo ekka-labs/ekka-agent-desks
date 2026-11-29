@@ -45,16 +45,19 @@ pub fn enclave_env_path(l: &Layout, env: &str) -> PathBuf {
     }
 }
 
+/// One `KEY=VALUE` line's value from `enclave.env` text: the last one wins, as the Enclave reads it; empty is none.
+fn env_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim() == key)
+        .map(|(_, v)| v.trim().to_string())
+        .next_back()
+        .filter(|v| !v.is_empty())
+}
+
 /// The three values from `enclave.env` lines; nothing else is read.
 pub fn enclave_values(text: &str) -> Result<EnclaveValues> {
-    let get = |k: &str| {
-        text.lines()
-            .filter_map(|l| l.split_once('='))
-            .filter(|(key, _)| key.trim() == k)
-            .map(|(_, v)| v.trim().to_string())
-            .next_back()
-            .filter(|v| !v.is_empty())
-    };
+    let get = |k: &str| env_value(text, k);
     let (Some(tenant_id), Some(node_id), Some(govern_url)) =
         (get("EKKA_TENANT_ID"), get("EKKA_NODE_ID"), get("EKKA_GOVERN_URL"))
     else {
@@ -82,6 +85,43 @@ pub fn read_enclave_values(path: &Path) -> Result<Option<EnclaveValues>> {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             Err(refused(format!("{} cannot be read by this user", path.display())))
         }
+        Err(e) => Err(refused(format!("reading {}: {e}", path.display()))),
+    }
+}
+
+/// The Enclave's executor settings in `enclave.env`, which `ekka desk setup --this-mac` writes and the Enclave reads
+/// only when it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutorSettings {
+    /// The gateway its EKKA desk pass is for (`EKKA_OPENSHELL_EXECUTOR_GATEWAY_ID`). `None` while setup has not
+    /// written it: the executor is then off, and the Enclave runs no desk jobs.
+    pub gateway: Option<String>,
+    /// SHA-256 over every `EKKA_OPENSHELL_EXECUTOR_*` key and `EKKA_DESKS_AUTO`, each with the value the Enclave
+    /// reads (the last line), in key order. Install restarts a running Enclave when this changes.
+    pub digest: String,
+}
+
+/// The executor settings in `enclave.env` text.
+pub fn executor_settings(text: &str) -> ExecutorSettings {
+    let mut keys = std::collections::BTreeMap::new();
+    for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
+        let k = k.trim();
+        if k.starts_with("EKKA_OPENSHELL_EXECUTOR_") || k == "EKKA_DESKS_AUTO" {
+            keys.insert(k, v.trim());
+        }
+    }
+    let basis: String = keys.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    ExecutorSettings {
+        gateway: env_value(text, "EKKA_OPENSHELL_EXECUTOR_GATEWAY_ID"),
+        digest: crate::util::sha256_hex(basis.as_bytes()),
+    }
+}
+
+/// The Enclave's executor settings, or `None` when it has no `enclave.env`.
+pub fn read_executor_settings(path: &Path) -> Result<Option<ExecutorSettings>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(executor_settings(&text))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(refused(format!("reading {}: {e}", path.display()))),
     }
 }

@@ -78,6 +78,11 @@ impl Layout {
     pub fn run_dir(&self) -> PathBuf {
         self.d().join("run")
     }
+    /// The digest of the executor settings the Enclave was last started with (`adapter::ExecutorSettings`), the
+    /// developer's own file in the developer's own run folder.
+    pub fn enclave_executor_record(&self) -> PathBuf {
+        self.run_dir().join("enclave-executor.sha256")
+    }
     pub fn backend_socket_dir(&self) -> PathBuf {
         self.run_dir().join("backend")
     }
@@ -232,9 +237,8 @@ pub fn enclave_agent(l: &Layout, i: &ServiceInputs) -> Agent {
     // The one caller the interceptor lets create a desk: the adapter, by the subject Govern gives this
     // installation's adapter. Derived, never configured.
     env.push(("EKKA_OPENSHELL_BACKEND_SUBJECT".into(), format!("user:oidc:adapter/{}", i.installation_id)));
-    // No executor keys, and so no EKKA_DESKS_AUTO (it needs the executor): the gateway's issuer is Govern's, which
-    // issues the Enclave's own pass only in exchange for its runner session, and the shipped Enclave cannot make
-    // that exchange yet. Install says so; the keys come with the ekka release that can.
+    // No executor keys here, and so no EKKA_DESKS_AUTO: `ekka desk setup --this-mac` writes them into the Enclave's
+    // own enclave.env (its EKKA desk pass for the registered gateway), and install reads them back from there.
     Agent {
         label: LABEL_ENCLAVE,
         program: vec![s(i.ekka), "enclave".into(), "start".into()],
