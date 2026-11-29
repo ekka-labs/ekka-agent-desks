@@ -1,5 +1,7 @@
-# The offline tests on every push and pull request: Python 3's standard library only, nothing installed.
-# They check this repository's own files (provider profiles, pins), not OpenShell, EKKA or a model.
+# The checks on every push and pull request. ekka-desk-host (host/) is built, linted and tested on macOS and on
+# Linux (x86_64 and aarch64). The Python suite in tests/ checks this repository's own files (provider profiles,
+# pins, the desk image recipe, the example plans) and runs in CI only: nothing in this repository runs Python, a
+# shell script or Compose on a customer's machine.
 name: tests
 on:
   push:
@@ -69,6 +71,43 @@ jobs:
             | jq -r 'select(.profile.test == true and .target.name == "ekka-desk-host") | .executable' | head -1)
           [[ -n $bin && -x $bin ]] || { echo "::error::the test program was not built"; exit 1; }
           sudo "$bin" --ignored --exact apply::tests::root_a_developer_cannot_replace_a_record_nor_read_the_ca_key
+  host-linux:
+    # ekka-desk-host on Linux, x86_64 and aarch64: formatting, lints with warnings as errors, and its unit tests.
+    # No test downloads anything (only cargo fetches the locked crates), and no test runs the real install.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    name: host-linux (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: host
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: The pinned Rust toolchain (host/rust-toolchain.toml)
+        run: rustup toolchain install 1.92.0 --profile minimal --component clippy,rustfmt
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Lints, warnings as errors
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked
+      - name: The release build is one static program (as release-host.yml makes it)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+          t="$(uname -m)-unknown-linux-musl"
+          rustup target add --toolchain 1.92.0 "$t"
+          cargo build --locked --release --target "$t"
+          file "target/$t/release/ekka-desk-host" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
+          "target/$t/release/ekka-desk-host" --version
   host-deny:
     # ekka-desk-host's crates (host/Cargo.lock): allowed licenses, crates.io only, no banned crate, and no RustSec
     # advisory, by host/deny.toml, the shape EKKA's backend adapter checks its own crates with.
@@ -82,23 +121,6 @@ jobs:
         with:
           manifest-path: host/Cargo.toml
           command: check bans licenses sources advisories
-  unittest-python39:
-    # The same suite on Amazon Linux 2023's own python3, which is 3.9 (a supported server, README). The gateway
-    # preflight once imported tomllib (3.11+) and so could not start a gateway there at all.
-    # openssl, because the minimal image lacks it while every server has it (certs.sh makes the CA with it), and
-    # the people bundle's trust-ca.sh prints the CA's fingerprint with it (tests/test_trust_ca.py).
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: The offline suite on Amazon Linux 2023's Python 3.9
-        run: |
-          docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD":/repo:ro -w /repo \
-            public.ecr.aws/amazonlinux/amazonlinux@sha256:c07ab0773eddf9449c0994a87d8148300db98bdf8d8dad672a9dc26321c104fc \
-            sh -c 'dnf install -q -y git-core openssl findutils tar gzip && git config --global --add safe.directory /repo \
-                   && python3 --version && python3 -m unittest discover -s tests'
   pins:
     # NVIDIA signs neither the gateway nor the supervisor image, so this setup pins the binary: the committed
     # sha256 in deploy/pins.json must equal the binary in NVIDIA's checksummed release tarball AND the
@@ -111,14 +133,6 @@ jobs:
           persist-credentials: false
       - name: The committed pins match NVIDIA's release and the pinned images
         run: python3 tools/verify_pins.py --online --images
-      - name: The pinned backend adapter is signed by its release workflow, as up.sh checks it at install
-        # The same check as up.sh's step_backend_image, from the same values (tools/backend_image.py), with no
-        # registry login: a pin that is not a signed ekka-labs release fails here, not on a customer's machine.
-        run: |
-          docker run --rm "$(python3 tools/backend_image.py cosign-image)" verify \
-            --certificate-identity-regexp "$(python3 tools/backend_image.py identity)" \
-            --certificate-oidc-issuer "$(python3 tools/backend_image.py issuer)" \
-            "$(python3 tools/backend_image.py image)" >/dev/null
       - name: Is a desk image pinned for the native Mac host
         # ekka-desk-host pulls macos.desk_image by digest and checks only what Docker reports; the signature is
         # checked here, when the pin is made. Until a kit release is pinned, the next step is skipped.
@@ -161,74 +175,34 @@ jobs:
           [[ "$config" == "$IMAGE_ID" ]] \
             || { echo "::error::macos.desk_image.image_id is $IMAGE_ID, not the linux/arm64 config $config"; exit 1; }
           echo "signed kit release, linux/arm64 config $config: $IMAGE"
-  install:
-    # The installer on a fresh GitHub-hosted machine, x86_64 and aarch64, as far as such a machine allows. It has
-    # root, systemd and Docker, and no public name, no EKKA sign-in and no API key: the install stops for the EKKA
-    # sign-in at best (step_enroll prints ACTION NEEDED), so no desk is made through EKKA here. What each run reached
-    # is in its log and its step summary. Online on purpose: it downloads every pinned file for its processor type.
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-    name: install (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    env:
-      NAME: desks-ci.example.invalid
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: This machine
+      - name: Each Linux desk image pin is a signed kit release, and image_id is that platform's config
+        # ekka-desk-host on a Linux server pulls linux.<arch>.desk_image by digest and checks only what Docker
+        # reports; the signature is checked here, when the pin is made. An architecture with no pin is skipped.
+        env:
+          IDENTITY: ^https://github\.com/ekka-labs/ekka-agent-desks/\.github/workflows/desk-image\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$
+          ISSUER: https://token.actions.githubusercontent.com
         run: |
           set -euo pipefail
-          echo "uname -m: $(uname -m)   kernel: $(uname -r)"
-          echo "Landlock ABI: $(python3 -c 'import ctypes; print(ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1))')"
-          echo "LSMs: $(cat /sys/kernel/security/lsm 2>/dev/null || echo unreadable)"
-          echo "systemd: $([[ -d /run/systemd/system ]] && echo running || echo absent)"
-          echo "Docker: $(docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}')"
-      - name: Every pinned download, for this processor type (sha256 and ELF type checked)
-        run: EKKA_ONLINE_DOWNLOADS=1 python3 -m unittest tests.test_downloads_online -v
-      - name: cosign, pinned (sha256 from sigstore's cosign_checksums.txt for v2.6.5)
-        run: |
-          set -euo pipefail
-          case $(uname -m) in
-            x86_64)  f=cosign-linux-amd64; sha=c3b4f5410e608af03a5eb0aaac84a4313d8da131248e08ff1759ac70c79d1644 ;;
-            aarch64) f=cosign-linux-arm64; sha=426193b4c5da4d4d643e822f48fe0cc8a476ca1782a272704831f5a0cef716d7 ;;
-          esac
-          curl -fsSL -o "$RUNNER_TEMP/cosign" "https://github.com/sigstore/cosign/releases/download/v2.6.5/$f"
-          echo "$sha  $RUNNER_TEMP/cosign" | sha256sum -c -
-          sudo install -m 0755 "$RUNNER_TEMP/cosign" /usr/local/bin/cosign
-          cosign version | grep GitVersion
-      - name: The installer, as far as this machine goes
-        run: |
-          # Actions runs this with `bash -e`; the install's own exit status is read below, so -e is off here.
-          set +e -uo pipefail
-          sudo ADMIN_EMAIL=ci@example.com ./up.sh server "$NAME" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | tee "$RUNNER_TEMP/up.log"
-          rc=${PIPESTATUS[0]}
-          { echo "### up.sh on $(uname -m): exit $rc"; echo '```'; grep -E '^(== |   ok: |up: |-- )' "$RUNNER_TEMP/up.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          if (( rc == 0 )) && grep -q -- '-- ACTION NEEDED --' "$RUNNER_TEMP/up.log" && grep -q 'Sign in to EKKA' "$RUNNER_TEMP/up.log"; then
-            echo "reached the EKKA sign-in, the furthest a machine with no EKKA account goes"
-          else
-            echo "::error::the install stopped before the EKKA sign-in (exit $rc); see the log above"; exit 1
-          fi
-      - name: What the install put on this machine is built for this machine
-        run: |
-          set -euo pipefail
-          case $(uname -m) in x86_64) elf='x86-64' ;; aarch64) elf='ARM aarch64' ;; esac
-          arch=$(docker version --format '{{.Server.Arch}}')
-          file -L /usr/local/bin/ekka | tee /dev/stderr | grep -q "$elf"
-          sudo file /var/lib/ekka-agent-desks/supervisor/openshell-supervisor | tee /dev/stderr | grep -q "$elf"
-          image=$(python3 tools/backend_image.py image)
-          [[ $(docker image inspect --format '{{.Architecture}}' "$image") == "$arch" ]]
-          docker run --rm --network none "$image" --version
-          (cd deploy && sudo bash setup.sh compose ps --format '{{.Service}} {{.Status}}')
-      - name: The desk image, built on this machine, is this machine's and runs its tools
-        run: |
-          set -euo pipefail
-          [[ $(docker image inspect --format '{{.Architecture}}' ekka-desk:local) == "$(docker version --format '{{.Server.Arch}}')" ]]
-          docker run --rm --network none --entrypoint sh ekka-desk:local -c \
-            'echo "dpkg: $(dpkg --print-architecture)"; claude --version; git --version; gh --version | head -1'
-      - name: Which services run
-        if: always()
-        run: sudo docker ps --format '{{.Names}} {{.Image}} {{.Status}}' || true
+          for arch in x86_64 aarch64; do
+            image=$(jq -r --arg a "$arch" '.linux[$a].desk_image.image // ""' deploy/pins.json)
+            id=$(jq -r --arg a "$arch" '.linux[$a].desk_image.image_id // ""' deploy/pins.json)
+            if [[ -z $image && -z $id ]]; then echo "linux.$arch: no desk image pinned, skipped"; continue; fi
+            [[ $image =~ ^ghcr\.io/ekka-labs/ekka-desk@sha256:[0-9a-f]{64}$ ]] \
+              || { echo "::error::linux.$arch.desk_image.image is not ghcr.io/ekka-labs/ekka-desk@sha256:<64 hex>"; exit 1; }
+            [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::linux.$arch.desk_image.image_id is not sha256:<64 hex>"; exit 1; }
+            case $arch in x86_64) plat=amd64 ;; aarch64) plat=arm64 ;; esac
+            docker run --rm "$(jq -r .ekka_backend.cosign_image deploy/pins.json)" verify \
+              --certificate-identity-regexp "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$image" > /dev/null
+            docker buildx imagetools inspect --raw "$image" > "$RUNNER_TEMP/index-$arch.json"
+            [[ "sha256:$(sha256sum < "$RUNNER_TEMP/index-$arch.json" | cut -c1-64)" == "${image#*@}" ]] \
+              || { echo "::error::the registry answered other bytes for $image"; exit 1; }
+            m=$(jq -er --arg p "$plat" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $p)]
+                         | if length == 1 then .[0].digest else error("not one linux image for the platform") end' "$RUNNER_TEMP/index-$arch.json")
+            docker buildx imagetools inspect --raw "${image%@*}@$m" > "$RUNNER_TEMP/m-$arch.json"
+            [[ "sha256:$(sha256sum < "$RUNNER_TEMP/m-$arch.json" | cut -c1-64)" == "$m" ]] \
+              || { echo "::error::the registry answered other bytes for $m"; exit 1; }
+            config=$(jq -r .config.digest "$RUNNER_TEMP/m-$arch.json")
+            [[ "$config" == "$id" ]] \
+              || { echo "::error::linux.$arch.desk_image.image_id is $id, not the linux/$plat config $config"; exit 1; }
+            echo "linux.$arch: signed kit release, linux/$plat config $config"
+          done

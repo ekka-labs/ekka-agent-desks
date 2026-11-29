@@ -1,8 +1,8 @@
-# The desk image (desk/image), built in CI and published for a host that records a desk image only from a signed,
-# published digest. A server does not use it: up.sh still builds the same recipe on the server (ekka-desk:local).
+# The desk image (desk/image), built in CI and published for every desk host: ekka-desk-host records a desk image
+# only from a signed, published digest (deploy/pins.json), and never builds one on a customer's machine.
 #
-# Each platform is built from the recipe exactly as up.sh builds it (no build arguments, the same ekka.desk.source
-# label), on a runner of its own processor type: nothing is emulated. The build writes an OCI layout and nothing
+# Each platform is built from the recipe with no build arguments and the ekka.desk.source label, on a runner of its
+# own processor type: nothing is emulated. The build writes an OCI layout and nothing
 # else; it can push nowhere. The image is then copied by digest into a registry that lives only inside the job,
 # pulled back by that digest, and checked: its platform, its desk user, and the tools a desk runs.
 #
@@ -96,7 +96,7 @@ jobs:
           [[ "$(docker version --format '{{.Server.Arch}}')" == "$ARCH" ]] \
             || { echo "::error::runner is $(docker version --format '{{.Server.Arch}}'), not $ARCH"; exit 1; }
 
-      - name: Docker buildx, pinned (sha256 from Docker's checksums.txt for v0.38.0, the version up.sh pins)
+      - name: Docker buildx, pinned (sha256 from Docker's checksums.txt for v0.38.0)
         run: |
           set -euo pipefail
           case $(uname -m) in
@@ -116,7 +116,7 @@ jobs:
           docker buildx create --use --name desk --driver docker-container --driver-opt "image=$BUILDKIT"
           docker buildx inspect --bootstrap desk
 
-      - name: Build the recipe as up.sh does, into an OCI layout
+      - name: Build the recipe, into an OCI layout
         id: build
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -125,7 +125,7 @@ jobs:
           VERSION: ${{ github.event_name == 'push' && github.ref_name || '' }}
         run: |
           set -euo pipefail
-          # The label up.sh puts on the image it builds (step_images): the recipe's files, in order, hashed.
+          # The source label: the recipe's files, in order, hashed.
           src=$( { find desk/image -type f | LC_ALL=C sort | xargs cat; } | sha256sum | cut -c1-16)
           labels=(--label "ekka.desk.source=$src"
                   --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
@@ -233,7 +233,7 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/cosign" /usr/local/bin/cosign
           cosign version | grep GitVersion
 
-      - name: Docker buildx, pinned (sha256 from Docker's checksums.txt for v0.38.0, the version up.sh pins)
+      - name: Docker buildx, pinned (sha256 from Docker's checksums.txt for v0.38.0)
         run: |
           set -euo pipefail
           case $(uname -m) in
@@ -363,7 +363,7 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/cosign" /usr/local/bin/cosign
           cosign version | grep GitVersion
 
-      - name: Docker buildx, pinned (sha256 from Docker's checksums.txt for v0.38.0, the version up.sh pins)
+      - name: Docker buildx, pinned (sha256 from Docker's checksums.txt for v0.38.0)
         run: |
           set -euo pipefail
           case $(uname -m) in

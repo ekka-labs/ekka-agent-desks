@@ -2,51 +2,56 @@
 
 [Back to the README](../README.md)
 
-Use this setup to connect EKKA governed execution to NVIDIA OpenShell, prepare a repository, and ask Claude Code a question about it.
+EKKA desks on your own Linux server, installed with two programs: `ekka-desk-host` for the machine, and `ekka` for
+everything else.
 
 ## Start here
 
-1. [Install the server](SERVER.md). Set up the services, model connection, and first desk.
-2. [Set up repositories](SET-UP-YOUR-DESK.md). Add public repositories or connect private repository access.
-3. [Ask your code](ASK-YOUR-CODE.md). Run a question, check its citations, and inspect the execution record.
+1. [Install a server](SERVER.md). Prepare the machine, install, check it, and use the desks as yourself.
+2. [Set up repositories](SET-UP-YOUR-DESK.md). What the example setup plan does on a desk.
+3. [Ask your code](ASK-YOUR-CODE.md). What the example ask plan does, and what it keeps.
 
-Run the example workflow on the server. Team members can sign in from their computers to read desk information. The [server guide](SERVER.md#6-each-person-connects-to-the-server) explains the separate sign-ins.
+What this release does not do yet is listed in [Not in this release](SERVER.md#not-in-this-release).
 
 ## Understand the integration
 
 | Guide | Purpose |
 |---|---|
 | [How it works](HOW-IT-WORKS.md) | Components, authorization checks, and the execution flow. |
-| [Security and data](SECURITY.md) | Credential handling, permissions, and trust boundaries. |
-| [Provider profiles](../providers/README.md) | Credential references and authorized destinations. |
+| [Security and data](SECURITY.md) | Users, confinement, keys, permissions, and trust boundaries. |
+| [Provider profiles](../providers/README.md) | Which programs may use a key, and where it may be sent. |
 
 ## Run and maintain it
 
 | Guide | Purpose |
 |---|---|
-| [Commands](COMMANDS.md) | Sign-in, desk administration, and credential commands. |
-| [Operations](OPERATIONS.md) | Updates, backups, certificates, recovery, and troubleshooting. |
+| [Commands](COMMANDS.md) | `ekka-desk-host`, sign-in, desk and record commands. |
+| [Operations](OPERATIONS.md) | What runs, where things are, upgrades, and troubleshooting. |
 
 ## Where data goes
 
-Repository copies stay on your server. The model provider receives the code context sent by the agent. EKKA receives workflow inputs, including questions, and execution records. See [security and data](SECURITY.md) before connecting private repositories.
+Repository copies stay on your server. The model provider receives the code context sent by the agent. EKKA receives
+plan inputs, including questions, and execution records. See [security and data](SECURITY.md) before connecting
+private repositories.
 
 ## Source and licenses
 
 | Component | Source | License |
 |---|---|---|
-| This repository | Installation, configuration and examples | [Apache-2.0](../LICENSE) |
-| EKKA Enclave | EKKA's signed release; checksum and signature verified before installing it as a native systemd service | EKKA terms |
-| NVIDIA OpenShell gateway and supervisor | NVIDIA's v0.1.4 images, pulled by digest | [Apache-2.0 and notices](https://github.com/NVIDIA/OpenShell/blob/v0.1.4/THIRD-PARTY-NOTICES) |
-| Desk image | [Separate EKKA image source](https://github.com/ekka-labs/ekka-agent-desks/tree/main/desk/image): Node, git and Claude Code | Per component |
-| Keycloak, Postgres and nginx | Official images, pulled by digest | Apache-2.0, PostgreSQL and BSD-2 |
+| This repository, including `ekka-desk-host` | Installation, desk image recipe, policy and provider profiles | [Apache-2.0](../LICENSE) |
+| EKKA Enclave (`ekka`) | EKKA's signed release; checked byte for byte by `ekka-desk-host`, then run as a native systemd service | EKKA terms |
+| EKKA backend adapter | EKKA's release, checked by sha256, run as a native systemd service | EKKA terms |
+| NVIDIA OpenShell gateway | NVIDIA's v0.1.9 release program, checked by sha256, run as a native systemd service | [Apache-2.0 and notices](https://github.com/NVIDIA/OpenShell/blob/v0.1.9/THIRD-PARTY-NOTICES) |
+| Desk image | [This repository's recipe](https://github.com/ekka-labs/ekka-agent-desks/tree/main/desk/image), published and signed by its release workflow: Node, git and Claude Code | Per component |
 
-NVIDIA's provider files retain their attribution and license. See [third-party notices](../THIRD-PARTY-NOTICES.md). OpenShell usage reporting is off unless you set `OPENSHELL_TELEMETRY=on`.
+NVIDIA's provider files retain their attribution and license. See [third-party notices](../THIRD-PARTY-NOTICES.md).
 
 ## Help and feedback
 
-Start with [troubleshooting](OPERATIONS.md#when-something-fails). When reporting a problem, include the command, expected result, actual result, and run ID. Remove API keys, passwords, and tokens from shared output.
+Start with [troubleshooting](OPERATIONS.md#when-something-fails). When reporting a problem, include the command,
+expected result, actual result, and run ID. Remove API keys, passwords, and tokens from shared output.
 
 ---
 
-NVIDIA and OpenShell are trademarks of NVIDIA Corporation in the U.S. and other countries. Claude and Claude Code are trademarks of Anthropic, PBC. EKKA is not affiliated with, sponsored or endorsed by NVIDIA or Anthropic.
+NVIDIA and OpenShell are trademarks of NVIDIA Corporation in the U.S. and other countries. Claude and Claude Code are
+trademarks of Anthropic, PBC. EKKA is not affiliated with, sponsored or endorsed by NVIDIA or Anthropic.

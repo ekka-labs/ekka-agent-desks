@@ -1,6 +1,6 @@
 """No shipped file teaches a personal Claude subscription sign-in.
 
-The owner's ruling of 2026-10-11: "The agent's model is connected by API key ONLY in docs and up.sh; never show a
+The owner's ruling of 2026-10-11: "The agent's model is connected by API key ONLY in docs and the installer; never show a
 personal Claude subscription login." The Mac path taught one until it moved to the API key. This reads every file
 git tracks, so a doc, a profile, a script or a test that brings it back fails here, by file and line.
 
@@ -58,7 +58,7 @@ class NoSubscriptionLogin(unittest.TestCase):
         files = tracked()
         self.assertIn("docs/SERVER.md", files)
         self.assertIn("tools/desk_plans.py", files)
-        self.assertIn("up.sh", files)
+        self.assertIn("host/src/install.rs", files)
 
 
 if __name__ == "__main__":
