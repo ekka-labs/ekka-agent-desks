@@ -295,24 +295,30 @@ pub fn ensure_service_users() -> Result<Vec<String>> {
         ));
     }
     let d = "/var/lib/ekka-desk-host";
-    for (name, home) in [(SERVICE_USER, format!("{d}/enclave")), (GATEWAY_USER, format!("{d}/gateway"))] {
+    // Every missing user is decided before any is made, so a refusal changes nothing.
+    let mut make = Vec::new();
+    for (name, home, may_hold) in
+        [(SERVICE_USER, format!("{d}/enclave"), &[][..]), (GATEWAY_USER, format!("{d}/gateway"), &[SERVICE_USER][..])]
+    {
         if user_by_name(name)?.is_none() {
-            run_root(
-                "useradd",
-                &[
-                    "--system",
-                    "--user-group",
-                    "--no-create-home",
-                    "--home-dir",
-                    &home,
-                    "--shell",
-                    "/usr/sbin/nologin",
-                    name,
-                ],
-                &format!("making the service user {name}"),
-            )?;
-            changes.push(format!("made the service user {name}"));
+            match group_for(name, group_by_name(name)?, may_hold) {
+                GroupFor::Refuse(why) => return Err(refused(why)),
+                g => make.push((name, home, g)),
+            }
         }
+    }
+    for (name, home, g) in make {
+        let mut args = vec!["--system", "--no-create-home", "--home-dir", &home, "--shell", "/usr/sbin/nologin"];
+        match g {
+            GroupFor::Reuse => args.extend(["--gid", name]),
+            _ => args.push("--user-group"),
+        }
+        args.push(name);
+        run_root("useradd", &args, &format!("making the service user {name}"))?;
+        changes.push(match g {
+            GroupFor::Reuse => format!("made the service user {name}, in the group {name} an earlier install left"),
+            _ => format!("made the service user {name}"),
+        });
     }
     let member = |group: &str, user: &str| -> Result<bool> {
         Ok(group_by_name(group)?.is_some_and(|(_, m)| m.iter().any(|u| u == user)))
@@ -330,6 +336,45 @@ pub fn ensure_service_users() -> Result<Vec<String>> {
         changes.push(format!("{SERVICE_USER} may no longer use Docker: only the gateway may"));
     }
     Ok(changes)
+}
+
+/// How a missing service user gets its group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupFor {
+    /// No group of that name: `useradd --user-group` makes it.
+    New,
+    /// A group of that name an earlier install left (a purge removes the user; the group outlived it while the
+    /// other service user was still in it): a system group holding nobody but who may hold it, used again.
+    Reuse,
+    /// A group of that name nobody may trust: refused, nothing changed.
+    Refuse(String),
+}
+
+/// Whether a missing service user `name` may use an existing group of the same name. It is the group that may
+/// reach the Enclave's interceptor socket (`ekka-gateway`) or own the Enclave's files (`ekka`), so it is used again
+/// only when it is a system group (gid below 1000) whose members are all in `may_hold`. A person or account added
+/// to it would gain that access silently. An account whose PRIMARY group it is is not seen here; making one takes
+/// root, which this host trusts.
+pub fn group_for(name: &str, existing: Option<(u32, Vec<String>)>, may_hold: &[&str]) -> GroupFor {
+    let Some((gid, members)) = existing else {
+        return GroupFor::New;
+    };
+    if gid >= 1000 {
+        return GroupFor::Refuse(format!(
+            "a group {name} exists with gid {gid}, which is not a system group, so it is not this host's; rename or \
+             remove it (groupdel {name}), then run install again; nothing was changed"
+        ));
+    }
+    let strangers: Vec<&str> = members.iter().map(String::as_str).filter(|m| !may_hold.contains(m)).collect();
+    if !strangers.is_empty() {
+        return GroupFor::Refuse(format!(
+            "the group {name} exists and holds {}, who may not: it gives the desk services' access. Remove them \
+             (gpasswd --delete <user> {name}) or the group (groupdel {name}), then run install again; nothing was \
+             changed",
+            strangers.join(", ")
+        ));
+    }
+    GroupFor::Reuse
 }
 
 /// The `ekka` service user: the "developer" of the Mac's design, whose services these are. Root runs install; the
@@ -696,6 +741,28 @@ pub fn trusted_self(exe: &Path, fixed: &Path, top: &Path, owner: u32) -> Result<
 
 #[cfg(test)]
 mod tests {
+
+    /// A purge used to leave `ekka-gateway` behind (measured on a server: `useradd: group ekka-gateway exists`).
+    /// The leftover is used again only as a system group holding nobody but the Enclave's user.
+    #[test]
+    fn a_service_group_is_used_again_only_when_it_is_the_hosts_own() {
+        assert_eq!(group_for("ekka-gateway", None, &["ekka"]), GroupFor::New);
+        assert_eq!(group_for("ekka-gateway", Some((987, vec![])), &["ekka"]), GroupFor::Reuse);
+        assert_eq!(group_for("ekka-gateway", Some((987, vec!["ekka".into()])), &["ekka"]), GroupFor::Reuse);
+        let GroupFor::Refuse(why) =
+            group_for("ekka-gateway", Some((987, vec!["ekka".into(), "mallory".into()])), &["ekka"])
+        else {
+            panic!("a stranger in the group is refused")
+        };
+        assert!(why.contains("mallory") && why.contains("nothing was changed"), "{why}");
+        assert!(!why.contains("ekka,"), "only the stranger is named: {why}");
+        let GroupFor::Refuse(why) = group_for("ekka", Some((1001, vec![])), &[]) else {
+            panic!("a person's group is refused")
+        };
+        assert!(why.contains("gid 1001") && why.contains("not a system group"), "{why}");
+        assert!(matches!(group_for("ekka", Some((986, vec!["ekka-gateway".into()])), &[]), GroupFor::Refuse(_)));
+    }
+
     use super::*;
 
     pub(crate) fn sample_layout() -> Layout {

@@ -336,6 +336,28 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
             done.push(format!("removed the service user {user}"));
         }
     }
+    // A user's own group outlives it while another user is still in it: `ekka` is in `ekka-gateway`, so removing
+    // `ekka-gateway` first left that group behind, and the next install could not make the user again. Each service
+    // group goes once nobody is in it.
+    for group in [os::GATEWAY_USER, os::SERVICE_USER] {
+        if let Some((_, members)) = os::group_by_name(group)? {
+            if !members.is_empty() {
+                done.push(format!("the group {group} was kept: it still holds {}", members.join(", ")));
+                continue;
+            }
+            let o = Command::new("groupdel")
+                .arg(group)
+                .env_clear()
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| failed(format!("groupdel {group}: {e}")))?;
+            if !o.status.success() {
+                return Err(failed(format!("groupdel {group}: {}", String::from_utf8_lossy(&o.stderr).trim())));
+            }
+            done.push(format!("removed the group {group}"));
+        }
+    }
     Ok(done)
 }
 
