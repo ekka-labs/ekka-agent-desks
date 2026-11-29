@@ -312,7 +312,7 @@ impl RootPlan {
         }
         self.want.check()?;
         if let Some(r) = &self.resources {
-            if self.want.profile == crate::binding::PROFILE {
+            if self.want.profile == crate::binding::DEVELOPER_PROFILE {
                 return Err(refused(
                     "a developer's Mac gives a desk no CPU or memory limit of its own in this release; the plan names one",
                 ));
@@ -1549,6 +1549,26 @@ pub(crate) mod tests {
         bytes
     }
 
+    /// A server's plan names its desks' limit, and root writes it into the ceiling the runner reads; a limit
+    /// outside the compiled-in range is refused before any write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_plan_writes_its_desk_limit_into_the_ceiling() {
+        let r = rig();
+        let mut limited = r.plan.clone();
+        limited.resources = Some(Resources { max_cpu_millicores: 2000, max_memory_mib: 4096 });
+        root_apply(&limited, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let c: records::Ceiling =
+            serde_json::from_slice(&std::fs::read(r.layout.records().join(records::CEILING)).unwrap()).unwrap();
+        assert_eq!(c.resources, limited.resources);
+        let before = snapshot(r.dir.path());
+        let mut huge = r.plan.clone();
+        huge.resources = Some(Resources { max_cpu_millicores: 64_000, max_memory_mib: 4096 });
+        assert!(root_apply(&huge, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).is_err());
+        assert_eq!(snapshot(r.dir.path()), before);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_developer_mac_plan_naming_a_desk_limit_is_refused_before_any_write() {
         let r = rig();

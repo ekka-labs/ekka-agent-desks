@@ -14,6 +14,10 @@ use crate::util::{is_uuid, new_uuid};
 pub const SCHEMA: &str = "ekka-desk-host.binding/v1";
 pub use crate::platform::os::{PROFILE, RUNTIME};
 
+/// A developer's Mac: the one profile whose desks have no CPU or memory limit of their own in this release. Every
+/// other profile (a server's) has one. Named here once, so no check reads "this platform's profile" as "no limit".
+pub const DEVELOPER_PROFILE: &str = "developer-native";
+
 /// What the binding must say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

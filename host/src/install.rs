@@ -147,16 +147,13 @@ pub fn no_desk_limits(vm: Option<(u64, u64)>) -> String {
 /// The per-desk CPU and memory ceiling for `profile`. The developer-native profile has none in this release: the
 /// adapter and the runner cannot apply one on a Mac yet (no cgroup files to read limits back from), so a limit would
 /// only make every desk refuse. Asking for one there is refused, saying so; a later release adds it.
-/// The profile with no desk limit in this release: a developer's Mac. A server's profile always has one.
-const DEVELOPER_PROFILE: &str = "developer-native";
-
 pub fn desk_limits(
     profile: &str,
     cpu_millicores: Option<u64>,
     memory_mib: Option<u64>,
     info: &crate::runtime::docker::Info,
 ) -> Result<Option<Resources>> {
-    if profile == DEVELOPER_PROFILE {
+    if profile == crate::binding::DEVELOPER_PROFILE {
         if cpu_millicores.is_some() || memory_mib.is_some() {
             return Err(usage(format!(
                 "{}. --desk-cpu-millicores and --desk-memory-mib are not taken on a developer's Mac; a later release \
@@ -191,14 +188,17 @@ fn identity_profile_path(args: &Args, user: &os::User) -> Result<PathBuf> {
     let path = l.run_dir().join("identity-profile.json");
     if std::fs::symlink_metadata(&path).is_err() {
         let run = l.run_dir();
-        std::fs::create_dir_all(&run).map_err(|e| failed(format!("making {}: {e}", run.display())))?;
+        // Only D here, root's: `run` itself is made by `ensure_dir` with its owner, which refuses a folder someone
+        // else already owns (a `run` made here first would be root's, and refused).
+        std::fs::create_dir_all(l.d()).map_err(|e| failed(format!("making {}: {e}", l.d().display())))?;
         let owner = Owner { uid: user.uid, gid: user.gid };
         let dir = crate::fsx::open_trusted_dir(&l.d(), &l.top, 0, Some(0o755))?;
         crate::fsx::ensure_dir(&dir, "run", 0o700, owner, &run.display().to_string())?;
         let body = serde_json::json!({"schema": identity::SCHEMA, "org": args.org});
         let mut bytes = serde_json::to_vec_pretty(&body).map_err(|e| failed(e.to_string()))?;
         bytes.push(b'\n');
-        let rfd = crate::fsx::open_trusted_dir(&run, &l.top, user.uid, None)?;
+        let rfd = crate::fsx::private_dir(&dir, "run", &run, user.uid)?
+            .ok_or_else(|| failed(format!("{} is not there", run.display())))?;
         crate::fsx::create_at(&rfd, "identity-profile.json", &bytes, 0o600, owner)?;
         say(format!("made {} for organization {}", path.display(), args.org));
     }

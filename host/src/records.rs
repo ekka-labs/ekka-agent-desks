@@ -292,6 +292,11 @@ pub fn write(
     for (name, data) in files {
         ctx.file(fd.as_ref(), dir, name, &data, 0o644, root)?;
     }
+    // The adapter digests the baseline at the one path its contract names (contracts 0.83.0: where the installer
+    // puts it, read-only); no request or setting names another. The same bytes as the record above.
+    let adapter_dir = top.join(crate::platform::os::ADAPTER_BASELINE_DIR);
+    let afd = ctx.trusted_dir(top, &adapter_dir, root.uid, 0o755)?;
+    ctx.file(afd.as_ref(), &adapter_dir, BASELINE, &baseline_bytes()?, 0o644, root)?;
     Ok(())
 }
 
@@ -405,7 +410,11 @@ mod tests {
         let dir = t.path().join("private/var/lib/ekka-agent-desks/backend");
         let mut ctx = Ctx::apply();
         write(&mut ctx, t.path(), &dir, me(), Some(&image_bytes(&pin(), ID).unwrap()), Some(RES)).unwrap();
-        assert_eq!(ctx.changes.len(), 8, "{:?}", ctx.changes); // five folders made, three records
+        // Five folders and three records, then the adapter's two folders and its copy of the baseline.
+        assert_eq!(ctx.changes.len(), 11, "{:?}", ctx.changes);
+        let adapter = t.path().join(crate::platform::os::ADAPTER_BASELINE_DIR).join(BASELINE);
+        assert_eq!(std::fs::read(&adapter).unwrap(), kit::BASELINE_POLICY, "where ekka-backend reads it");
+        assert_eq!(std::fs::metadata(&adapter).unwrap().permissions().mode() & 0o7777, 0o644);
         for name in [BASELINE, IMAGE, CEILING] {
             let m = std::fs::metadata(dir.join(name)).unwrap();
             assert_eq!(m.permissions().mode() & 0o7777, 0o644, "{name}: only its owner may write it");

@@ -49,6 +49,9 @@ pub const SERVICE_USER: &str = "ekka";
 pub const GATEWAY_USER: &str = "ekka-gateway";
 /// Where `ekka` is for everyone on this machine: a root-owned link to the current release's program.
 pub const EKKA_LINK: &str = "/usr/local/bin/ekka";
+/// Where the adapter reads the installation's baseline policy (`/etc/ekka-backend/baseline-policy.json`, compiled
+/// into ekka-backend), relative to `/` and without a link on the way.
+pub const ADAPTER_BASELINE_DIR: &str = "etc/ekka-backend";
 /// `ekka-desk-host` on root's PATH (`sudo ekka-desk-host ...`): a root-owned link to the placed program.
 pub const HOST_LINK: &str = "/usr/local/sbin/ekka-desk-host";
 
@@ -473,7 +476,9 @@ pub fn render_plist(a: &Agent) -> String {
     }
     let exec: Vec<String> = a.program.iter().map(|p| quote(p)).collect();
     u.push_str(&format!("ExecStart={}\n", exec.join(" ")));
-    u.push_str(&format!("WorkingDirectory={}\n", quote(&s(&a.working_dir))));
+    // A path setting takes the path itself: systemd reads quotes only on ExecStart= and Environment= lines, and a
+    // quoted WorkingDirectory= is "a bad unit file setting". Every path here is the host's own constant.
+    u.push_str(&format!("WorkingDirectory={}\n", s(&a.working_dir)));
     for (k, v) in &a.env {
         u.push_str(&format!("Environment={}\n", quote(&format!("{k}={v}"))));
     }
@@ -742,6 +747,14 @@ mod tests {
         assert!(u.contains("NoNewPrivileges=yes") && u.contains("ProtectSystem=strict"), "{u}");
         assert!(u.contains("CapabilityBoundingSet=\n"), "no capability at all: {u}");
         assert!(u.contains("ReadWritePaths=/var/lib/ekka-desk-host/gateway\n"), "{u}");
+        // Quotes only where systemd reads them: ExecStart= and Environment=. A path setting is the bare path.
+        for line in u.lines().filter(|l| l.contains('"')) {
+            assert!(line.starts_with("ExecStart=") || line.starts_with("Environment="), "{line}");
+        }
+        for line in u.lines().filter(|l| l.starts_with("WorkingDirectory=") || l.starts_with("ReadWritePaths=")) {
+            let path = line.split_once('=').unwrap().1;
+            assert!(path.starts_with('/') && !path.contains([' ', '"', '%', '$']), "{line}");
+        }
         assert!(u.contains("Requires=docker.service"), "{u}");
         let e = render_plist(&enclave_agent(&l, &inputs()));
         assert!(!e.contains("Requires=docker.service") && !e.contains("docker"), "{e}");
