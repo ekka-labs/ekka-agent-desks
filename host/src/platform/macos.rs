@@ -24,6 +24,8 @@ pub const LABEL_BACKEND: &str = "com.ekka.desks.backend";
 pub const GATEWAY_NAME: &str = "ekka-desks";
 /// The gateway workspace that holds this organization's desks.
 pub const WORKSPACE: &str = "desks";
+/// What this machine is called in what the host says.
+pub const MACHINE: &str = "Mac";
 /// The command that registers, enrolls and sets up this machine's desks, run by the developer.
 pub const SETUP_COMMAND: &str = "ekka desk setup --this-mac";
 pub const GATEWAY_PORT: u16 = 8080;

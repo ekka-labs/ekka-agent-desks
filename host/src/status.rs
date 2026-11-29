@@ -156,7 +156,12 @@ fn check_binding(l: &Layout) -> (Check, Option<Binding>) {
             Ok(()) => (
                 fail(
                     "binding",
-                    format!("this Mac's desk host is installed for uid {}, not {} (one per Mac)", b.uid, l.uid),
+                    format!(
+                        "this {m}'s desk host is installed for uid {}, not {} (one per {m})",
+                        b.uid,
+                        l.uid,
+                        m = crate::platform::os::MACHINE
+                    ),
                 ),
                 Some(b),
             ),

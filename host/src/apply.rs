@@ -590,9 +590,10 @@ pub fn root_apply(
     for b in &legacy {
         b.check_same(&plan.want)?;
         if existing.as_ref().is_some_and(|e| e.installation_id != b.installation_id) {
-            return Err(refused(
-                "this Mac holds two different installations' bindings; nothing was changed. Retire one first",
-            ));
+            return Err(refused(format!(
+                "this {} holds two different installations' bindings; nothing was changed. Retire one first",
+                crate::platform::os::MACHINE
+            )));
         }
     }
     let migrated = existing.is_none() && !legacy.is_empty();
@@ -1860,7 +1861,7 @@ pub(crate) mod tests {
             for mut ctx in [Ctx::check(), Ctx::apply()] {
                 let e = root_apply(&second, &layout, owners(), &r.pins, &r.roots, &mut ctx).unwrap_err();
                 assert_eq!(e.kind, crate::error::Kind::Refused, "{e}");
-                assert!(e.reason.contains("One installation per Mac"), "{e}");
+                assert!(e.reason.contains(&format!("One installation per {}", crate::platform::os::MACHINE)), "{e}");
                 assert!(ctx.changes.is_empty());
             }
         }

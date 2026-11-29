@@ -75,10 +75,11 @@ pub fn parse_args(args: &[String]) -> Result<bool> {
     match args {
         [] => Ok(false),
         [j] if j == "--json" => Ok(true),
-        _ if args.iter().any(|a| a.contains(PREFIX)) => Err(refused(
+        _ if args.iter().any(|a| a.contains(PREFIX)) => Err(refused(format!(
             "the setup authorization is read from stdin only, never from the command line, where every process on \
-             this Mac can read it; nothing was sent. Open a new one, it may have been seen",
-        )),
+             this {} can read it; nothing was sent. Open a new one, it may have been seen",
+            os::MACHINE
+        ))),
         _ => Err(usage("gateway-setup takes only --json; the setup authorization comes on stdin")),
     }
 }
@@ -161,16 +162,24 @@ pub struct Context {
 fn d_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
     match fsx::walk_trusted(&l.d(), &l.top, owners.root.uid, None)? {
         Walk::Found(fd, _) => Ok(fd),
-        Walk::Missing(_) => Err(refused("this Mac's desk host is not installed for you: run ekka-desk-host install")),
+        Walk::Missing(_) => Err(refused(format!(
+            "this {}'s desk host is not installed for you: run ekka-desk-host install",
+            os::MACHINE
+        ))),
     }
 }
 
 impl Context {
     pub fn load(l: &Layout, owners: Owners) -> Result<Self> {
-        let binding = Binding::read(&l.binding())?
-            .ok_or_else(|| refused("this Mac's desk host is not installed: run ekka-desk-host install"))?;
+        let binding = Binding::read(&l.binding())?.ok_or_else(|| {
+            refused(format!("this {}'s desk host is not installed: run ekka-desk-host install", os::MACHINE))
+        })?;
         if binding.uid != owners.dev.uid {
-            return Err(refused(format!("this Mac's desk host is installed for uid {}, not you", binding.uid)));
+            return Err(refused(format!(
+                "this {}'s desk host is installed for uid {}, not you",
+                os::MACHINE,
+                binding.uid
+            )));
         }
         let d = d_dir(l, owners)?;
         let not_registered = || {
