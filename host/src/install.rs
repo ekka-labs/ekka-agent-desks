@@ -478,22 +478,50 @@ pub fn run(args: &Args) -> Result<Outcome> {
         }
         changed.insert(a.label, c);
     }
-    out.pending.push(
-        "desk jobs: the Enclave's executor stays off until an ekka release can exchange its runner session for \
-         Govern's gateway pass"
-            .into(),
-    );
+    // Desk jobs run when the Enclave's executor is set up for this installation's gateway. `ekka desk setup
+    // --this-mac` writes that into enclave.env; read it back rather than assume either way.
+    let executor = match &enclave {
+        Some(_) => adapter::read_executor_settings(&adapter::enclave_env_path(&l, &want.env))?,
+        None => None,
+    };
+    let executor_gateway = executor.as_ref().and_then(|e| e.gateway.as_deref());
+    let registered_gateway = registration.as_ref().filter(|_| registered).map(|r| r.gateway_id.as_str());
+    out.pending.extend(desk_jobs_waiting(enclave.is_some(), executor_gateway, registered_gateway));
     if enclave.is_none() {
         out.pending.push(format!(
             "the Enclave: not enrolled in {} yet. Enroll it (ekka desk setup --this-mac), then run install again",
             l.enclave_home().display()
         ));
     } else {
-        macos::bootstrap(user.uid, LABEL_ENCLAVE, &l.plist(LABEL_ENCLAVE), changed[LABEL_ENCLAVE])?;
+        // The Enclave reads enclave.env only when it starts: a running one whose executor settings changed since
+        // (setup wrote a new gateway, say) is restarted, or it would keep working with the old ones.
+        let record = l.enclave_executor_record();
+        let started_with = read_executor_record(&record);
+        let now = executor.as_ref().map(|e| e.digest.as_str());
+        let loaded = macos::service_state(user.uid, LABEL_ENCLAVE).loaded;
+        match enclave_action(loaded, changed[LABEL_ENCLAVE], started_with.as_deref(), now) {
+            EnclaveAction::Start => {
+                macos::bootstrap(user.uid, LABEL_ENCLAVE, &l.plist(LABEL_ENCLAVE), changed[LABEL_ENCLAVE])?
+            }
+            EnclaveAction::Restart => {
+                macos::kickstart(user.uid, LABEL_ENCLAVE)?;
+                out.changes.push("restarted the Enclave: its executor settings in enclave.env changed".into());
+            }
+            EnclaveAction::Keep => {}
+        }
         let interceptor = l.interceptor_socket();
         let answers = wait_for("the Enclave's interceptor", Duration::from_secs(60), || {
             std::os::unix::net::UnixStream::connect(&interceptor).is_ok()
         });
+        // Recorded only once the Enclave answers: one that did not start is restarted by the next install.
+        if let Some(now) = now.filter(|n| answers && started_with.as_deref() != Some(*n)) {
+            if let Err(e) = write_executor_record(&record, now) {
+                out.pending.push(format!(
+                    "the Enclave's executor record: writing {}: {e}; the next install restarts the Enclave again",
+                    record.display()
+                ));
+            }
+        }
         if !answers {
             out.pending.push(format!(
                 "the gateway waits for the Enclave's interceptor, which did not answer; see {}",
@@ -563,9 +591,161 @@ pub fn run(args: &Args) -> Result<Outcome> {
     Ok(out)
 }
 
+/// What keeps desk jobs off, if anything: the Enclave's executor runs jobs only with its EKKA desk pass for this
+/// installation's registered gateway, which `ekka desk setup --this-mac` writes into enclave.env. Nothing is said
+/// while the Enclave is not enrolled or the gateway not registered: their own waiting lines say what to do first.
+fn desk_jobs_waiting(
+    enrolled: bool,
+    executor_gateway: Option<&str>,
+    registered_gateway: Option<&str>,
+) -> Option<String> {
+    let registered = registered_gateway.filter(|_| enrolled)?;
+    match executor_gateway {
+        Some(g) if g == registered => None,
+        Some(g) => Some(format!(
+            "desk jobs: the Enclave's executor names gateway {g}, but this installation is registered as {registered}. \
+             Run ekka desk setup --this-mac, then restart the Enclave"
+        )),
+        None => Some(
+            "desk jobs: the Enclave's executor is not set up yet. ekka desk setup --this-mac writes it into the \
+             Enclave's enclave.env"
+                .into(),
+        ),
+    }
+}
+
+/// What install does with the Enclave's LaunchAgent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnclaveAction {
+    /// Not loaded, or its LaunchAgent changed: bootstrap it, and it reads enclave.env fresh.
+    Start,
+    /// Loaded with the same LaunchAgent, but its executor settings changed since it started: restart it.
+    Restart,
+    /// Running as it should.
+    Keep,
+}
+
+/// `started_with` is the digest recorded when the Enclave last started, `now` the one in enclave.env. An Enclave
+/// started by an install that kept no record is restarted once: what it read then is unknown.
+fn enclave_action(loaded: bool, plist_changed: bool, started_with: Option<&str>, now: Option<&str>) -> EnclaveAction {
+    if !loaded || plist_changed {
+        return EnclaveAction::Start;
+    }
+    match now {
+        Some(n) if started_with != Some(n) => EnclaveAction::Restart,
+        _ => EnclaveAction::Keep,
+    }
+}
+
+/// The recorded digest, or `None` when there is none or it is not a digest.
+fn read_executor_record(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let d = text.trim();
+    crate::util::is_sha256_hex(d).then(|| d.to_string())
+}
+
+/// Writes the record whole: a new file beside it, 0600, renamed over it, so a link in its place is replaced rather
+/// than followed.
+fn write_executor_record(path: &Path, digest: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("sha256.new");
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(format!("{digest}\n").as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_enclave_is_restarted_only_when_its_executor_settings_changed() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let (a, b) = (Some(a.as_str()), Some(b.as_str()));
+        // Not loaded, or its LaunchAgent changed: started fresh, whatever the record says.
+        assert_eq!(enclave_action(false, false, a, a), EnclaveAction::Start);
+        assert_eq!(enclave_action(false, false, None, b), EnclaveAction::Start);
+        assert_eq!(enclave_action(true, true, a, b), EnclaveAction::Start);
+        // Running with what it started with: left alone.
+        assert_eq!(enclave_action(true, false, a, a), EnclaveAction::Keep);
+        // Running, and setup wrote new executor settings since: restarted.
+        assert_eq!(enclave_action(true, false, a, b), EnclaveAction::Restart);
+        // Running, started by an install that kept no record: restarted once.
+        assert_eq!(enclave_action(true, false, None, a), EnclaveAction::Restart);
+        // No enclave.env to read: nothing to compare, left alone.
+        assert_eq!(enclave_action(true, false, a, None), EnclaveAction::Keep);
+    }
+
+    #[test]
+    fn the_executor_record_round_trips_and_a_bad_one_is_no_record() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("enclave-executor.sha256");
+        assert_eq!(read_executor_record(&p), None);
+        let d = "c".repeat(64);
+        write_executor_record(&p, &d).unwrap();
+        assert_eq!(read_executor_record(&p).as_deref(), Some(d.as_str()));
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // A link in its place is replaced, never written through.
+        let elsewhere = t.path().join("elsewhere");
+        std::fs::write(&elsewhere, "keep").unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &p).unwrap();
+        write_executor_record(&p, &d).unwrap();
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep");
+        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_file());
+        std::fs::write(&p, "not a digest\n").unwrap();
+        assert_eq!(read_executor_record(&p), None);
+    }
+
+    #[test]
+    fn desk_jobs_wait_only_for_what_is_really_missing() {
+        let g = "urn:ekka:desk-gateway:development:84f8f3e2-4a2e-4a94-a2ce-0058e38a1776";
+        // Set up for this gateway: nothing waits, so install can finish with 0.
+        assert_eq!(desk_jobs_waiting(true, Some(g), Some(g)), None);
+        // Enrolled and registered, but setup has not written the executor yet.
+        let w = desk_jobs_waiting(true, None, Some(g)).unwrap();
+        assert!(w.starts_with("desk jobs: the Enclave's executor is not set up yet"), "{w}");
+        // The executor names another gateway than the registration.
+        let w = desk_jobs_waiting(true, Some("urn:ekka:desk-gateway:development:other"), Some(g)).unwrap();
+        assert!(w.contains("names gateway urn:ekka:desk-gateway:development:other") && w.contains(g), "{w}");
+        // Not enrolled, or not registered: their own lines speak, this one stays quiet.
+        assert_eq!(desk_jobs_waiting(false, None, Some(g)), None);
+        assert_eq!(desk_jobs_waiting(true, None, None), None);
+        assert_eq!(desk_jobs_waiting(true, Some(g), None), None);
+    }
+
+    #[test]
+    fn the_executor_settings_are_read_from_enclave_env_and_a_missing_file_is_none() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("enclave.env");
+        let read = || adapter::read_executor_settings(&p).unwrap();
+        assert_eq!(read(), None);
+        std::fs::write(&p, "EKKA_NODE_ID=x\n").unwrap();
+        let none = read().unwrap();
+        assert_eq!(none.gateway, None);
+        std::fs::write(&p, "EKKA_OPENSHELL_EXECUTOR_GATEWAY_ID=old\nEKKA_OPENSHELL_EXECUTOR_GATEWAY_ID= new \n")
+            .unwrap();
+        let set = read().unwrap();
+        assert_eq!(set.gateway.as_deref(), Some("new"), "the last line wins");
+        assert_ne!(set.digest, none.digest);
+        std::fs::write(&p, "EKKA_OPENSHELL_EXECUTOR_GATEWAY_ID=\n").unwrap();
+        assert_eq!(read().unwrap().gateway, None, "empty is none");
+        // The digest follows the executor's keys only, by the value the Enclave reads, in any line order.
+        std::fs::write(&p, "EKKA_DESKS_AUTO=true\nEKKA_NODE_ID=x\nEKKA_OPENSHELL_EXECUTOR_GATEWAY_ID=g\n").unwrap();
+        let one = read().unwrap().digest;
+        std::fs::write(&p, "EKKA_OPENSHELL_EXECUTOR_GATEWAY_ID=old\nEKKA_NODE_ID=y\nEKKA_OPENSHELL_EXECUTOR_GATEWAY_ID=g\nEKKA_DESKS_AUTO=true\n")
+            .unwrap();
+        assert_eq!(read().unwrap().digest, one, "another key, the order and an overridden line change nothing");
+        std::fs::write(&p, "EKKA_DESKS_AUTO=false\nEKKA_OPENSHELL_EXECUTOR_GATEWAY_ID=g\n").unwrap();
+        assert_ne!(read().unwrap().digest, one, "a changed executor value does");
+    }
 
     fn vm() -> crate::runtime::docker::Info {
         crate::runtime::docker::Info {
