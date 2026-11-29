@@ -48,6 +48,8 @@ pub struct Args {
     pub local_build: Option<PathBuf>,
     /// Linux only: stop after the machine part (no `ekka desk setup`).
     pub no_setup: bool,
+    /// Linux only: sign the administrator in with a link mailed to this address, instead of a link printed here.
+    pub admin_email: Option<String>,
 }
 
 /// What an install did and what it still waits for.

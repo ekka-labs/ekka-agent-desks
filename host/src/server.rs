@@ -59,28 +59,40 @@ fn ekka(l: &Layout, env: &str, args: &[&str], terminal: bool) -> Result<Output> 
     c.stdin(Stdio::null()).output().map_err(|e| failed(format!("running {} as {}: {e}", program.display(), user.name)))
 }
 
-/// Whether the administrator is signed in in the Enclave's home.
-fn signed_in(l: &Layout, env: &str) -> bool {
-    ekka(l, env, &["whoami", "--json"], false).is_ok_and(|o| {
-        o.status.success() && serde_json::from_slice::<Value>(&o.stdout).is_ok_and(|v| v["email"].is_string())
-    })
+/// Who is signed in in the Enclave's home, as `ekka whoami --json` says it (`signed_in_as`, or the live answer's
+/// email), if anyone.
+fn signed_in(l: &Layout, env: &str) -> Option<String> {
+    let o = ekka(l, env, &["whoami", "--json"], false).ok().filter(|o| o.status.success())?;
+    signed_in_as(&serde_json::from_slice(&o.stdout).ok()?)
+}
+
+/// The signed-in address in `ekka whoami --json`'s answer.
+pub fn signed_in_as(v: &Value) -> Option<String> {
+    v["signed_in_as"].as_str().or_else(|| v["live"]["email"].as_str()).filter(|e| e.contains('@')).map(str::to_string)
+}
+
+/// What `ekka org list --json` says of `org` (by its id): its slug, and whether it is the session's active one.
+pub fn org_row(list: &Value, org: &str) -> Result<(String, bool)> {
+    let row = list["organizations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["org_id"] == org)
+        .ok_or_else(|| refused(format!("the signed-in administrator is not a member of organization {org}")))?;
+    let slug = row["slug"].as_str().ok_or_else(|| failed("ekka org list named no slug for the organization"))?;
+    Ok((slug.to_string(), row["active"] == true))
 }
 
 /// Makes `org` the active organization of the session in the Enclave's home (by its slug, as `ekka org switch`
-/// takes it).
+/// takes it). `ekka desk setup` checks again that this machine's organization is the signed-in one.
 fn use_org(l: &Layout, env: &str, org: &str) -> Result<()> {
     let o = ekka(l, env, &["org", "list", "--json"], false)?;
     let list: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
-    let rows = list["orgs"].as_array().or_else(|| list.as_array()).cloned().unwrap_or_default();
-    let row = rows
-        .iter()
-        .find(|r| r["org_id"] == org || r["id"] == org || r["tenant_id"] == org)
-        .ok_or_else(|| refused(format!("the signed-in administrator is not a member of organization {org}")))?;
-    if row["is_active"] == true {
+    let (slug, active) = org_row(&list, org)?;
+    if active {
         return Ok(());
     }
-    let slug = row["slug"].as_str().ok_or_else(|| failed("ekka org list named no slug for the organization"))?;
-    let o = ekka(l, env, &["org", "switch", slug], false)?;
+    let o = ekka(l, env, &["org", "switch", &slug], false)?;
     if !o.status.success() {
         return Err(failed(format!("ekka org switch {slug}: {}", String::from_utf8_lossy(&o.stderr).trim())));
     }
@@ -136,14 +148,25 @@ fn setup_once(l: &Layout, env: &str, profile: &Path) -> Result<Setup> {
 
 /// The EKKA part of install, after the machine part: sign in once, set up, apply, set up again; then sign out.
 /// `again` runs install's machine part once more (with the same flags).
-pub fn finish(l: &Layout, env: &str, org: &str, profile: &Path, again: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+pub fn finish(
+    l: &Layout,
+    env: &str,
+    org: &str,
+    admin_email: Option<&str>,
+    profile: &Path,
+    again: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
     println!("== EKKA: this server's Enclave, gateway and first desk");
-    let had_session = signed_in(l, env);
+    let had_session = signed_in(l, env).is_some();
     if !had_session {
         say("sign in to EKKA once, as an organization owner or admin, for this server's Enclave:");
-        let o = ekka(l, env, &["login"], true)?;
-        if !o.status.success() || !signed_in(l, env) {
+        let o = ekka(l, env, &login_args(admin_email), true)?;
+        if !o.status.success() {
             return Err(refused("the sign-in did not complete; nothing more was changed. Run install again"));
+        }
+        match signed_in(l, env) {
+            Some(who) => say(format!("signed in as {who}")),
+            None => return Err(refused("the sign-in did not complete; nothing more was changed. Run install again")),
         }
     }
     let result = (|| {
@@ -173,6 +196,15 @@ pub fn finish(l: &Layout, env: &str, org: &str, profile: &Path, again: &mut dyn 
         }
     }
     result
+}
+
+/// `ekka login` on a server: a link mailed to the address given, or a link printed here to open on any machine
+/// (a server has no browser to open).
+fn login_args(admin_email: Option<&str>) -> Vec<&str> {
+    match admin_email {
+        Some(e) => vec!["login", "--email", e],
+        None => vec!["login", "--no-browser"],
+    }
 }
 
 /// Stops and removes the services and the programs. With `purge`, also every desk, the data, the records, the
@@ -264,6 +296,30 @@ mod tests {
             read_setup(&v(r#"{"install":null,"gateway_setup":"done","provided":{"desk":"waiting"}}"#)),
             Setup::Again
         );
+    }
+
+    /// The shapes `ekka` really prints (0.6.24): `org list --json` names each organization's id, slug and whether
+    /// it is active; `whoami --json` names the signed-in address as `signed_in_as` and in its live answer.
+    #[test]
+    fn the_org_is_found_by_its_id_and_the_admin_by_whoamis_own_fields() {
+        let list = serde_json::json!({"email": "a@example.com", "organizations": [
+            {"org_id": "46ed2ecf-7513-4546-83f5-f4352793f5af", "slug": "proof", "name": "P", "role": "owner",
+             "status": null, "active": false},
+            {"org_id": "0d0e0f10-1112-4314-8516-171819202122", "slug": "other", "name": "O", "role": "owner",
+             "status": null, "active": true}]});
+        assert_eq!(org_row(&list, "46ed2ecf-7513-4546-83f5-f4352793f5af").unwrap(), ("proof".into(), false));
+        assert_eq!(org_row(&list, "0d0e0f10-1112-4314-8516-171819202122").unwrap(), ("other".into(), true));
+        assert!(org_row(&list, "proof").is_err(), "by id only, never by slug");
+        assert!(org_row(&serde_json::json!({"organizations": [{"slug": "x", "active": true}]}), "x").is_err());
+        let who = serde_json::json!({"signed_in_as": "a@example.com", "live": {"email": "a@example.com"}});
+        assert_eq!(signed_in_as(&who).as_deref(), Some("a@example.com"));
+        assert_eq!(
+            signed_in_as(&serde_json::json!({"live": {"email": "b@example.com"}})).as_deref(),
+            Some("b@example.com")
+        );
+        assert_eq!(signed_in_as(&serde_json::json!({"signed_in_as": null, "token_present": false})), None);
+        assert_eq!(login_args(None), ["login", "--no-browser"]);
+        assert_eq!(login_args(Some("a@example.com")), ["login", "--email", "a@example.com"]);
     }
 
     #[test]

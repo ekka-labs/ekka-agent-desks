@@ -49,15 +49,16 @@ const HELP: &str =
     "ekka-desk-host: installs and checks one EKKA desk server on Linux. With `ekka`, it is one of the two
 programs an EKKA server runs: no shell script, no Python, no Compose.
 
-  sudo ekka-desk-host install --env <env> --org <tenant id> [--local-build <dir>] [--no-setup]
+  sudo ekka-desk-host install --env <env> --org <org id> [--admin-email <address>] [--local-build <dir>] [--no-setup]
       Installs everything, from a clean server with Docker Engine: two service users (ekka runs the Enclave and
       the adapter; ekka-gateway runs NVIDIA's gateway and alone may use Docker), the programs by their pinned
       sha256, the installation's CA, the records, and three confined systemd services. The gateway listens on
-      127.0.0.1 only. Then, as the ekka user, it signs you in once (a code and a link on this terminal), enrolls
-      the Enclave, registers the gateway with Govern, sets it up, and makes the desks agent, its plans, grants,
-      connection and first desk; then signs you out of that account. Run it again any time: it changes only what
-      differs. --no-setup stops after the machine part. --local-build <dir> (--env dev only) installs the builds
-      <dir>/local-build.json names, by their sha256.
+      127.0.0.1 only. Then, as the ekka user, it signs you in once (a link on this terminal to open anywhere, or
+      with --admin-email a sign-in link mailed to that address), enrolls the Enclave, registers the gateway with
+      Govern, sets it up, and makes the desks agent, its plans, grants, connection and first desk; then signs you
+      out of that account. You must be an owner or admin of the organization (`ekka org list --json` shows its
+      org_id). Run it again any time: it changes only what differs. --no-setup stops after the machine part.
+      --local-build <dir> (--env dev only) installs the builds <dir>/local-build.json names, by their sha256.
 
   ekka-desk-host status [--json]     what this server observes, with a reason for each failure (any user)
   ekka-desk-host doctor [--json]     status, and live probes that change nothing
@@ -124,6 +125,9 @@ fn parse_install(args: &[String]) -> Result<install::Args> {
             "--local-build" => a.local_build = Some(PathBuf::from(value(args, &mut i, "--local-build")?)),
             "--raise-ceiling" => a.raise_ceiling = true,
             "--no-setup" if cfg!(target_os = "linux") => a.no_setup = true,
+            "--admin-email" if cfg!(target_os = "linux") => {
+                a.admin_email = Some(value(args, &mut i, "--admin-email")?);
+            }
             other => return Err(usage(format!("install does not take {other:?}"))),
         }
         i += 1;
@@ -193,7 +197,7 @@ fn install_server(a: &install::Args) -> Result<ExitCode> {
         let l = platform::os::Layout::system(user.uid, user.home.clone());
         let profile = l.run_dir().join("identity-profile.json");
         let mut again = || install::run(a).map(|o| print_outcome(&o));
-        server::finish(&l, &a.env, &a.org, &profile, &mut again)?;
+        server::finish(&l, &a.env, &a.org, a.admin_email.as_deref(), &profile, &mut again)?;
         let last = install::run(a)?;
         print_outcome(&last);
         return Ok(if last.pending.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(4) });
