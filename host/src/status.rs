@@ -105,6 +105,10 @@ pub struct Status {
     pub adapter_public_jwk: Option<PublicJwk>,
     /// Its RFC 7638 thumbprint, as Govern names the registered key (`adapter_kid`).
     pub adapter_kid: Option<String>,
+    /// The gateway's address as desks reach it and as a registration must name it (`gateway_endpoint`).
+    pub gateway_endpoint: String,
+    /// The gateway workspace desks live in (`gateway_workspace`).
+    pub gateway_workspace: &'static str,
     pub services: Vec<Service>,
     /// The gateway's one-time setup (`gateway-setup`): ok when the last setup read back what this installation needs.
     pub bootstrap: Check,
@@ -524,6 +528,8 @@ pub fn status_with(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners) -
         enclave_enrolled: enrolled.is_some(),
         adapter_public_jwk: key.jwk().cloned(),
         adapter_kid: key.kid().map(str::to_string),
+        gateway_endpoint: crate::registration::gateway_endpoint(),
+        gateway_workspace: crate::registration::GATEWAY_WORKSPACE,
         services,
         bootstrap,
         desk_limits: crate::install::no_desk_limits(vm),
@@ -654,6 +660,9 @@ mod tests {
         assert_eq!((jwk["kty"].as_str(), jwk["crv"].as_str()), (Some("EC"), Some("P-256")));
         assert_eq!(jwk.as_object().unwrap().len(), 4, "only kty, crv, x and y: never d");
         assert_eq!(json["adapter_kid"].as_str(), made.state.kid());
+        // What `ekka desk setup --this-mac` registers: the same values a registration is checked against.
+        assert_eq!(json["gateway_endpoint"].as_str(), Some("https://host.docker.internal:8080"));
+        assert_eq!(json["gateway_workspace"].as_str(), Some("desks"));
         let pem = std::fs::read_to_string(r.layout.backend_dir().join(adapter_key::KEY_FILE)).unwrap();
         let text = json.to_string();
         assert!(!text.contains("PRIVATE") && !text.contains(pem.lines().nth(1).unwrap()));
