@@ -56,23 +56,24 @@ release's sha256 and its signature by this repository's release workflow before 
 `/usr/local/libexec/ekka-desk-host/ekka-desk-host`. Run from anywhere else, the program refuses to act as root and
 prints the command.
 
-## 4. Install `ekka`
+## 4. `ekka` comes with the install
 
-**Why:** the server's Enclave is EKKA's own program. `ekka-desk-host` installs that program for the Enclave, and every
-person uses the same one.
+**Why:** the server's Enclave is EKKA's own program, and every person on the server uses the same one.
 
-Install EKKA's command line from EKKA's signed release, as [EKKA's documentation](https://docs.ekka.ai) shows.
-`ekka-desk-host` checks the program byte for byte against EKKA's signed release before it uses it. It looks for `ekka`
-on root's `PATH`. If yours is somewhere else, add `--ekka <absolute path>` to the install command.
+`ekka-desk-host` installs `ekka` into its release folder for the Enclave and links `/usr/local/bin/ekka` to it, so every
+person on the server has it. It never runs a program as root that it has not checked first, not even to ask its
+version. Until it fetches EKKA's signed `ekka` release itself, a Linux install takes `ekka` from a local build only
+(`--env dev`), checked by sha256 against `local-build.json`.
 
 ## 5. Install
 
 **Why:** one command sets up the whole server, and running it again changes only what differs.
 
-Find your organization's id with `ekka login`, then `ekka org list`. Then:
+Find your organization's id on any computer with `ekka login`, then `ekka org list --json` (its `org_id`). Then:
 
 ```sh
-sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host install --env prod --org <organization id>
+sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host install --env prod --org <organization id> \
+    [--admin-email <your address>]
 ```
 
 It does this, in order:
@@ -85,8 +86,9 @@ It does this, in order:
 4. Makes the installation's own certificate authority and the gateway's certificate, for `127.0.0.1` only.
 5. Writes the records EKKA's desk commands read, and starts three systemd services: `ekka-enclave`, `ekka-gateway`
    and `ekka-backend`.
-6. Asks you to sign in to EKKA once, for the Enclave. It prints a code and a link on this terminal. Sign in as an
-   owner or administrator of the organization.
+6. Asks you to sign in to EKKA once, for the Enclave, as an owner or administrator of the organization. A server has
+   no browser, so it prints a link and a code to open on any computer; with `--admin-email` it mails a sign-in link to
+   that address instead.
 7. As the `ekka` user, it enrolls the Enclave in your organization, registers the gateway with EKKA, sets the gateway
    up, and makes the `desks` agent, its two desk administration plans, its grants, its connection and the first desk.
 8. Signs you out of the Enclave's home. The Enclave keeps only its own identity.
@@ -99,9 +101,11 @@ Enclaves, and development work only to development ones.
 
 ## 6. Check it
 
+Install links `ekka-desk-host` onto root's `PATH` (`/usr/local/sbin/ekka-desk-host`), so from now on:
+
 ```sh
-/usr/local/libexec/ekka-desk-host/ekka-desk-host status     # what the server observes, with a reason for each failure
-/usr/local/libexec/ekka-desk-host/ekka-desk-host doctor     # status, plus live checks that change nothing
+sudo ekka-desk-host status     # what the server observes, with a reason for each failure
+sudo ekka-desk-host doctor     # status, plus live checks that change nothing
 systemctl status ekka-enclave ekka-gateway ekka-backend
 ```
 
@@ -117,12 +121,14 @@ On the server, as yourself:
 ekka login
 ekka desk backend set /etc/ekka-desk-host/backend.json
 ekka desk login
-ekka desk list
+ekka enclave list                                   # the server's Enclave, by name
+ekka plan run ekka.desk.read.v1 --enclave <name> --input path=/v1/desks/<desk>
 ```
 
 `ekka desk login` gets an EKKA desk pass from EKKA for the gateway that `backend.json` names. No password is kept on
-the server. A desk change, such as `ekka desk create` or `ekka desk allow`, runs a plan through the Enclave, so EKKA
-checks it and records it ([Commands](COMMANDS.md#desks)).
+the server. A desk read or change is a plan run on the server's Enclave, so EKKA checks it, records it and signs its
+receipts ([Commands](COMMANDS.md#desks)). In this release a person is not a member of the gateway's workspace, so
+`ekka desk list` and `ekka desk logs`, which read the gateway as you, are refused; see below.
 
 ## 8. Remove it
 
@@ -146,9 +152,11 @@ Plainly, these are not part of this release on a Linux server:
   service user can read.
 - **`ekka desk show` and `ekka desk repin` as a person.** They use the Enclave's own desk records, in the same home.
   So a desk that was replaced, or whose policy changed, waits for an approval no person can give yet.
-- **Desk access for people other than the administrator** who installed the server.
+- **Reading the gateway directly as a person** (`ekka desk list`, `ekka desk logs`). Only the Enclave and the adapter
+  are members of the gateway's workspace; there is no command yet that adds a person. Use plan runs on the server's
+  Enclave, as in step 7.
 - **Remote desk reads from a laptop.** The gateway listens on `127.0.0.1` only.
 - **Backup and restore.**
 - **Project desks, private registries and the discovery window.**
 - **Moving a server installed with the old installer** to this one. Existing servers move later, one at a time.
-- **Fetching the signed `ekka` for you** on a fresh server. Install it first, as in step 4.
+- **Fetching the signed `ekka` for you.** Until it does, a Linux install takes `ekka` from a local build (step 4).
