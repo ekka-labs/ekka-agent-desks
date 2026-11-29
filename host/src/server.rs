@@ -3,9 +3,10 @@
 //! `sudo ekka-desk-host install --env <env> --org <org>` installs the machine part (`install::run`), then finishes
 //! the EKKA part as the `ekka` service user, in the Enclave's own EKKA home: the administrator signs in there once
 //! (`ekka login`, a device code shown on this terminal), and `ekka desk setup --this-server` enrolls the Enclave,
-//! registers the gateway with Govern, sets the gateway up and makes the `desks` agent, its plans, grants,
-//! connection and first desk. When setup says the host must apply Govern's registration, install runs again and
-//! setup again. At the end the administrator's session is removed from that home: the Enclave keeps only its own.
+//! registers the gateway with Govern, sets the gateway up and makes the `desks` agent, its plans, grants and
+//! connection; install waits for setup to say it is finished. Desks come from desk files (`ekka desk create -f`).
+//! When setup says the host must apply Govern's registration, install runs again and setup again. At the end the
+//! administrator's session is removed from that home: the Enclave keeps only its own.
 //!
 //! `sudo ekka-desk-host uninstall` stops and removes the services and the programs and keeps the data;
 //! `--purge` also removes the data, the records, the service users and every desk.
@@ -104,7 +105,8 @@ fn use_org(l: &Layout, env: &str, org: &str) -> Result<()> {
 /// What one run of `ekka desk setup --this-server --json` said.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Setup {
-    /// Everything is set up: the gateway, the agent, its plans and grants, the connection and the first desk.
+    /// Everything is set up: the gateway, the agent, its plans and grants and the connection. The host does not wait
+    /// for any desk: desks come from desk files (`ekka desk create -f`).
     Complete,
     /// Govern's registration (or another change) must be applied by the host first: run install again.
     InstallAgain,
@@ -112,14 +114,22 @@ pub enum Setup {
     Again,
 }
 
-/// Reads setup's JSON answer.
+/// Reads setup's JSON answer. Setup says itself whether it is finished (`complete`). An `ekka` from before that field
+/// made a first desk and finished with it, so its answer is read the old way; a `complete` that is present always
+/// wins over a desk.
 pub fn read_setup(v: &Value) -> Setup {
     if !v["install"].is_null() {
         return Setup::InstallAgain;
     }
     let gateway_done = v["gateway_setup"].as_str().is_some_and(|g| g.ends_with("done"));
-    let desk = v["provided"]["desk"].as_str().unwrap_or("");
-    if gateway_done && (desk == "made" || desk == "already there") {
+    let finished = match v.get("complete") {
+        Some(c) => c.as_bool() == Some(true),
+        None => {
+            let desk = v["provided"]["desk"].as_str().unwrap_or("");
+            desk == "made" || desk == "already there"
+        }
+    };
+    if gateway_done && finished {
         Setup::Complete
     } else {
         Setup::Again
@@ -203,7 +213,7 @@ pub fn finish(
     profile: &Path,
     again: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
-    println!("== EKKA: this server's Enclave, gateway and first desk");
+    println!("== EKKA: this server's Enclave and gateway");
     let had_session = signed_in(l, env).is_some();
     if !had_session {
         say("sign in to EKKA once, as an organization owner or admin, for this server's Enclave:");
@@ -224,9 +234,7 @@ pub fn finish(
         for _ in 0..5 {
             match setup_once(l, env, profile)? {
                 Answer::Answered(Setup::Complete) => {
-                    say(
-                        "set up: the gateway, the desks agent, its plans and grants, the connection and the first desk",
-                    );
+                    say("set up: the gateway, the desks agent, its plans and grants, and the connection");
                     return Ok(());
                 }
                 Answer::Answered(Setup::InstallAgain) => {
@@ -366,7 +374,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn setup_is_complete_only_when_the_gateway_is_set_up_and_the_first_desk_is_there() {
+    fn setup_is_complete_only_when_the_gateway_is_set_up_and_setup_says_it_is_finished() {
         let v = |j: &str| serde_json::from_str::<Value>(j).unwrap();
         assert_eq!(
             read_setup(&v(r#"{"install":"sudo ekka-desk-host install ...","gateway_setup":"after the install"}"#)),
@@ -385,6 +393,20 @@ mod tests {
             read_setup(&v(r#"{"install":null,"gateway_setup":"done","provided":{"desk":"waiting"}}"#)),
             Setup::Again
         );
+        // Setup says it is finished: no desk is needed (every desk comes from a desk file).
+        assert_eq!(
+            read_setup(&v(r#"{"install":null,"gateway_setup":"done","complete":true,"provided":{"agent":"kept"}}"#)),
+            Setup::Complete
+        );
+        // A `complete` that is present wins: an old desk field cannot finish a setup that says it is not done.
+        assert_eq!(
+            read_setup(&v(r#"{"install":null,"gateway_setup":"done","complete":false,"provided":{"desk":"made"}}"#)),
+            Setup::Again
+        );
+        // Finished only with the gateway set up, whatever `complete` says.
+        assert_eq!(read_setup(&v(r#"{"install":null,"gateway_setup":"waiting: x","complete":true}"#)), Setup::Again);
+        // Only the JSON true finishes it.
+        assert_eq!(read_setup(&v(r#"{"install":null,"gateway_setup":"done","complete":"true"}"#)), Setup::Again);
     }
 
     /// The shapes `ekka` really prints (0.6.24): `org list --json` names each organization's id, slug and whether
