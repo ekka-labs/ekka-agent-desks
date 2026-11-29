@@ -1,9 +1,11 @@
 # ekka-desk-host
 
-`ekka-desk-host` installs and checks one EKKA desk host. This release installs a native Apple Silicon Mac for the
-developer running it: NVIDIA OpenShell's gateway and EKKA's backend adapter as verified programs, the root-owned
-records EKKA's desk commands read, and the Enclave, the gateway and the adapter as that developer's own services.
-With `ekka`, it is the whole installation: no shell script, no Python, no Compose and no OpenShell command line.
+`ekka-desk-host` installs and checks one EKKA desk host: a native Apple Silicon Mac for the developer running it, or
+a Linux server, Intel, AMD or ARM ([the server guide](../docs/SERVER.md)). It installs NVIDIA OpenShell's gateway and
+EKKA's backend adapter as verified programs, and the root-owned records EKKA's desk commands read. On a Mac the
+Enclave, the gateway and the adapter run as that developer's own services; on a server they are systemd services with
+their own service users (`ekka`, and `ekka-gateway` for the gateway). With `ekka`, it is the whole installation: no
+shell script, no Python, no Compose and no OpenShell command line.
 
 ## Place it, once
 
@@ -15,6 +17,8 @@ missing ones). It works inside a folder root makes for it, using only the system
 cosign it fetches into that folder and checks against its published sha256. It checks the release archive
 against its sha256 file, and against its keyless signature by this repository's release workflow for exactly that
 tag. Then it installs the program from those same bytes, atomically.
+
+### On a Mac
 
 ```sh
 /usr/bin/sudo /usr/bin/env -i PATH=/usr/bin:/bin HOME=/var/root /bin/sh -euc '
@@ -45,7 +49,55 @@ echo "4d41cc18f0563907c0c785b51db76e1d1af10db4422b605ba876b1758e1771ab  cosign" 
 cd /; /bin/rm -rf "$d"'
 ```
 
+### On a Linux server
+
+The same checks, with Linux's own programs. It picks the build for this machine (`x86_64` or `aarch64`) and the
+cosign for it, and needs `curl`.
+
+```sh
+/usr/bin/sudo /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root /bin/sh -euc '
+v=0.1.0
+case "$(/usr/bin/uname -m)" in
+  x86_64) t=x86_64-unknown-linux-musl; c=cosign-linux-amd64; s=c3b4f5410e608af03a5eb0aaac84a4313d8da131248e08ff1759ac70c79d1644 ;;
+  aarch64) t=aarch64-unknown-linux-musl; c=cosign-linux-arm64; s=426193b4c5da4d4d643e822f48fe0cc8a476ca1782a272704831f5a0cef716d7 ;;
+  *) echo "there is no ekka-desk-host for $(/usr/bin/uname -m)" >&2; exit 1 ;;
+esac
+L=/usr/local/libexec/ekka-desk-host
+for p in /usr /usr/local /usr/local/libexec "$L"; do
+  [ -e "$p" ] || /usr/bin/mkdir -m 0755 "$p"
+  if [ -L "$p" ] || [ ! -d "$p" ]; then echo "$p is a link or not a folder; make it a real folder" >&2; exit 1; fi
+  m=$(/usr/bin/stat -c %a "$p")
+  if [ "$(/usr/bin/stat -c %u "$p")" != 0 ] || [ $((0$m & 022)) != 0 ]; then
+    echo "$p must be root-owned and writable only by root: chown root:root $p; chmod go-w $p" >&2; exit 1; fi
+  if [ "$(/usr/bin/ls -ld "$p" | /usr/bin/cut -c11)" = + ]; then echo "$p has an access control list; remove it: setfacl -b $p" >&2; exit 1; fi
+done
+d=$(/usr/bin/mktemp -d /tmp/ekka-desk-host.XXXXXXXX); cd "$d"
+r=https://github.com/ekka-labs/ekka-agent-desks/releases/download/host-v$v
+f=ekka-desk-host-$v-$t.tar.gz
+for x in "$f" "$f.sha256" "$f.sig" "$f.crt"; do /usr/bin/curl -q --proto =https -fsSLo "$x" "$r/$x"; done
+/usr/bin/curl -q --proto =https -fsSLo cosign "https://github.com/sigstore/cosign/releases/download/v2.6.5/$c"
+echo "$s  cosign" | /usr/bin/sha256sum -c -
+/usr/bin/chmod 0700 cosign
+/usr/bin/sha256sum -c "$f.sha256"
+./cosign verify-blob --certificate "$f.crt" --signature "$f.sig" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/ekka-labs/ekka-agent-desks/.github/workflows/release-host.yml@refs/tags/host-v$v" "$f"
+/usr/bin/tar -xzf "$f" ekka-desk-host
+/usr/bin/install -o root -g root -m 0755 ekka-desk-host "$L/.ekka-desk-host.new"
+/usr/bin/mv -f "$L/.ekka-desk-host.new" "$L/ekka-desk-host"
+cd /; /usr/bin/rm -rf "$d"'
+```
+
 ## Install and check
+
+On a Linux server, [the server guide](../docs/SERVER.md) has the whole install. In short:
+
+```sh
+sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host install --env <dev|staging|prod> --org <organization id>
+sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host status --json
+```
+
+On a Mac:
 
 ```sh
 /usr/local/libexec/ekka-desk-host/ekka-desk-host install --profile developer-native --runtime docker-desktop \
@@ -61,8 +113,9 @@ and memory limit.
 
 ## The adapter's signing key
 
-`install` makes one ES256 (P-256) key for the backend adapter at `/private/var/db/ekka-dev/<uid>/backend/adapter-key.pem`,
-yours alone (mode 0600), once. It is never replaced silently: a key that is not safe to use, or not the one Govern
+`install` makes one ES256 (P-256) key for the backend adapter, once: on a Mac at
+`/private/var/db/ekka-dev/<uid>/backend/adapter-key.pem`, yours alone; on a server at
+`/var/lib/ekka-desk-host/backend/adapter-key.pem`, the `ekka` service user's alone. Either is mode 0600. It is never replaced silently: a key that is not safe to use, or not the one Govern
 registered, is reported and left as it is, and only `install --rotate-adapter-key` replaces it (then register the new
 key). `status --json` shows its public half and thumbprint as `adapter_public_jwk` and `adapter_kid`, for registering
 the gateway; it never shows the key.
@@ -77,10 +130,13 @@ release reads it yet, so this release never writes it, and `status` says why (`a
 <one-time setup authorization> | /usr/local/libexec/ekka-desk-host/ekka-desk-host gateway-setup --json
 ```
 
-`ekka desk setup --this-mac` opens the authorization (`ekds_...`) at Govern and passes it on stdin, the only place it is
-read: an argument, an environment variable or a terminal is refused. The command checks the gateway answers before
-it redeems the authorization once for a two-minute setup pass, then makes the `desks` workspace, adds the Enclave and
-the adapter as members and imports the provider profiles, reading each back. A second run changes nothing; a run the
+`ekka desk setup --this-mac` (on a server, `--this-server`) opens the authorization (`ekds_...`) at Govern and passes it
+on stdin, the only place it is read: an argument, an environment variable or a terminal is refused. After it, one
+line per person EKKA lets read the desks (`person/<user id>`, granted with `ekka desk access add`). The command checks
+the gateway answers before it redeems the authorization once for a two-minute setup pass, then makes the `desks`
+workspace and imports the provider profiles. Its members become exactly the Enclave, the adapter and those people: a
+missing one is added, anyone else is removed, and each is read back. `status --json` lists the people as
+`gateway_people`. A second run changes nothing; a run the
 pass outlives stops, and a fresh authorization finishes it. Exit 0 means set up, 4 waiting, 3 refused, 1 failed.
 It speaks the gateway's admin API (OpenShell v0.1.9's gRPC, from its `.proto` files vendored in
 `vendor/openshell`) over TLS that trusts only this installation's CA, with the setup pass as the bearer.

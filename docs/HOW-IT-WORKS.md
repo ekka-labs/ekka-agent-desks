@@ -8,7 +8,7 @@ NVIDIA OpenShell runs agents in sandboxes and holds every program and network ca
 
 ```mermaid
 flowchart LR
-  P["Your people<br/>set up, grant, approve"] -->|sign in| G
+  P["Your people<br/>set up, grant, approve"] -->|"desk pass"| G
   subgraph M["Your machine or server"]
     G["NVIDIA OpenShell<br/>gateway, holds keys"] -->|asks first| E["EKKA<br/>Enclave"]
     E -->|runs approved work| D1["code-desk<br/>code agent"]
@@ -26,17 +26,17 @@ The roles are simple. **People** set desks up, connect the company's keys, give 
 | **Gateway** | NVIDIA's OpenShell gateway. It creates desks, holds your keys and enforces each desk's network policy. | your machine |
 | **Enclave** | EKKA's counterpart on your machine, there to keep your data private. It carries out the work EKKA's cloud allowed, holds secrets in its own vault, and answers OpenShell before every action that matters. | your machine |
 | **EKKA cloud** | Decides: checks each step of a plan against your grants, keeps the prompts, and signs the record. It never needs your code or your keys. | EKKA |
-| **Sign-in** | Keycloak, for your team's sign-in to the gateway. | your machine |
+| **Desk pass** | A short-lived pass EKKA issues to a person for one gateway. It is how a person signs in to the gateway; there is no password store on your machine. | EKKA |
 
 Repository copies and provider credentials are held on your server. The model provider receives the code context sent by the agent. EKKA's cloud receives the plan, run inputs such as your question, decisions, and execution records.
 
 ## Every OpenShell action EKKA checks
 
-OpenShell lets an outside service approve or refuse an action before it happens (an *interceptor*). EKKA is that service. If the Enclave is not running, the gateway does not start: no action can skip the check.
+OpenShell lets an outside service approve or refuse an action before it happens (an *interceptor*). EKKA is that service. If the Enclave is not running, every action EKKA checks is refused: no action can skip the check.
 
 | OpenShell action | What EKKA does |
 |---|---|
-| Create a desk | Only a desk change run through EKKA (`ekka desk create`, on the installed machine). A create made directly at the gateway is refused, whoever signed in, and the refusal is recorded. Refused for the Enclave's machine identity: the Enclave runs work on desks, it never makes them on its own. Recorded. |
+| Create a desk | Only a desk change run through EKKA (`ekka desk create`). A create made directly at the gateway is refused, whoever signed in, and the refusal is recorded. Refused for the Enclave's machine identity: the Enclave runs work on desks, it never makes them on its own. Recorded. |
 | Delete a desk | Allowed for a desk change run through EKKA (`ekka desk delete`), recorded. Refused for the Enclave's machine identity. |
 | Change a desk's policy | Only a desk change run through EKKA, with a complete and valid policy. Never the desk itself, never the Enclave's machine identity, never while a job runs on that desk. Recorded. |
 | Propose a policy change from inside a desk | Telemetry is allowed; any proposed change is refused. |
@@ -56,22 +56,22 @@ That is 31 checks: 17 before an action and 14 recording what was done. They are 
 ## Where your keys live
 
 ```text
-your API key ──(standard input)──▶ sudo ekka desk connect ──▶ gateway's key store
-                                                           │
-desk sees:   ANTHROPIC_API_KEY=openshell:resolve:env:...   │ placeholder only
-                                                           ▼
+your API key ──▶ gateway's key store, on your server
+                          │
+desk sees:   ANTHROPIC_API_KEY=openshell:resolve:env:...   (a placeholder only)
+                          ▼
 request to api.anthropic.com ──▶ gateway swaps in the real key ──▶ Anthropic
 request to any other host     ──▶ no key, or refused by the desk's policy
 ```
 
-- A key is read from standard input, never from a command-line argument, a file or a log.
+- Setting a key on a server installed with `ekka-desk-host` is not in this release ([Not in this release](SERVER.md#not-in-this-release)).
 - `ekka desk profile show <profile>` prints where a key will be sent and which programs may use it. Those words come from the provider profile.
 - The gateway gives a key to a request only when the request goes to a host in that key's profile. So each profile lists only hosts its own vendor runs (this repository changes NVIDIA's Claude Code profile for exactly that reason; see [Provider profiles](../providers/README.md)).
 
 ## How a job runs
 
 ```text
-ekka plan run ekka.example.desk.ask.codeDesk.v1 --input question="..."
+ekka plan run ekka.example.desk.ask.codeDesk.v1 --input question="..."     # the example ask plan, ekka/plans/ask.json
   1. EKKA checks the plan against your grants: may this agent run a job on desks/code-desk?
   2. EKKA puts the step's prompt, and its SHA-256, in the signed request
   3. the Enclave checks the signature and the prompt's SHA-256, then starts the job on the desk
@@ -81,7 +81,7 @@ ekka plan run ekka.example.desk.ask.codeDesk.v1 --input question="..."
 ```
 
 - **Prompts are versioned.** A plan names a prompt and its version (`desk-ask` and its version, in `ekka/plans/ask.json`). EKKA keeps the text; a version never changes. If the text the Enclave receives differs from its SHA-256, the job does not start.
-- **Grants say what an agent may touch.** The install creates one agent for desk work, the *desks agent*, and one grant that lets it run jobs on every desk on the server (`desks/*`). Remove the grant, and no further job runs anywhere. Read grants with `ekka gate grant list`.
+- **Grants say what an agent may touch.** Install creates one agent for desk work, the *desks agent*, with its grants: jobs on the first desk, read access to the backend adapter, and desk changes within the server's limits. Remove a grant, and what it allowed stops. Read grants with `ekka gate grant list`.
 - **Decisions wait for a person.** A plan can stop and ask a person to decide before it continues. See them with `ekka decide list`, answer with `ekka decide answer`.
 - **Records are tamper-evident.** They are signed and chained, so any later change would show. Read one with `ekka receipts show <run>`; check the whole record with `ekka receipts verify`.
 
@@ -95,7 +95,7 @@ Each desk has a policy, which OpenShell enforces for every program in it:
 - **Programs:** only the programs each key names may use it (`claude` for the Anthropic key; `git` and `gh` for GitHub).
 - **Files:** system folders are read-only; programs write only to the work folder (`/sandbox/ekka-workspace`), `/tmp` and `/dev/shm`, as a normal user. `/dev/shm` is open because PostgreSQL and Chromium use it by default.
 
-Read a desk's policy in plain words with `ekka desk policy show code-desk`. Change it on the installed machine with `ekka desk allow` and `ekka desk deny` (see [Commands](COMMANDS.md)).
+Read a desk's policy in plain words with `ekka desk policy show <desk>`. Change it with `ekka desk allow` and `ekka desk deny` (see [Commands](COMMANDS.md#what-a-desk-may-reach)).
 
 ## Desks register themselves
 
@@ -105,4 +105,4 @@ When you make a desk with `ekka desk create`, the gateway labels it, and the Enc
 
 - It does not host your code or your keys. Both stay on your machine.
 - It does not replace OpenShell's own policy engine. EKKA adds checks before and records after; OpenShell still enforces the desk.
-- It does not make your machine safe on its own. Follow [A server for your team](SERVER.md) for the firewall and sign-in.
+- It does not make your machine safe on its own. Prepare it as [the server guide](SERVER.md#2-prepare-the-server) says.

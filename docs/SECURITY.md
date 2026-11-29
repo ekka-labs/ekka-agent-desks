@@ -2,62 +2,97 @@
 
 [Back to the start](../README.md)
 
-EKKA governs the work; NVIDIA OpenShell enforces the desk's execution policy. The server administrator operates the host and its credentials. This page describes the supplied server configuration.
+EKKA governs the work; NVIDIA OpenShell enforces each desk's execution policy. The server's administrator operates
+the machine. This page describes a server installed with `ekka-desk-host`.
 
 ## Permissions and desk changes
 
 - **Job permission:** EKKA checks each plan step against the executing agent's grant before it runs.
-- **Administration:** desk changes run as governed plans through the Enclave and backend adapter. Govern signs authorization for the request; the adapter checks its limits, including allowed image, policy and provider digests.
-- **Separate identities:** the Enclave's job identity runs approved work. The adapter uses a separate credential for authorized desk changes. Team gateway sign-ins are read-only. The server's own setup sign-in (`desks-setup`, which `up.sh` uses for providers and workspace members) holds no `sandbox:write`, so the gateway refuses it a command, a session, a stop or a start in a desk; only the Enclave's and the adapter's sign-ins hold that scope.
-- **Requester evidence:** receipts verify the identity in Govern's signed dispatch. Server commands use the configured EKKA sign-in; that identity is not necessarily the person currently typing at the server terminal.
-- **Desk identity:** jobs resolve the pinned backend ID and check the desk before commands. OpenShell 0.1.4 executes by name, so a replacement between that check and command remains a race. [Operations](OPERATIONS.md#upgrades) documents the release behavior.
+- **Administration:** a desk change runs as a governed plan through the Enclave and the backend adapter. EKKA signs the
+  authorization for the request; the adapter checks it against its limits, including the allowed image, policy and
+  provider digests. Only an organization owner or administrator may run the desk write plan.
+- **Separate identities:** the Enclave's job identity runs approved work. The adapter uses its own key for authorized
+  desk changes. A person signs in to the gateway with an EKKA desk pass, issued by EKKA for this server's gateway.
+  There is no password store and no sign-in service on the server.
+- **The administrator's sign-in is not kept.** Install signs the administrator in once, in the Enclave's home, to
+  enroll it and set it up. At the end it signs the administrator out of that home, so the Enclave keeps only its own
+  identity.
+- **Requester evidence:** receipts verify the identity in EKKA's signed dispatch.
+- **Desk identity:** jobs resolve the pinned desk and check it before commands. OpenShell runs a command on a desk by
+  its name, so a replacement between that check and the command remains a race.
 - **Several jobs on one desk:** a desk can run more than one job at a time (`ekka desk create --max-sessions N`; the default is one). Each job runs inside its own `ekka-session` wall, built on Linux Landlock: it cannot list or read another job's folder or the desk's `.ekka` records, and it cannot read another job's environment, working folder or open files. One thing stays visible: the command lines of the desk's other processes, under `/proc`. NVIDIA OpenShell runs every job on a desk in one sandbox with one shared process list, Landlock cannot hide a process's command line, and narrowing `/proc` further stops Claude Code and Node from starting. EKKA never puts a job's data on a command line, and the desk image's Claude Code settings refuse reads of `/proc`. A program an agent starts can still put data on its own command line, so run work that must stay apart on separate desks, or on a desk that runs one job at a time.
 
-The shipped desk grant is bounded. Root and people with sudo on the server remain trusted administrators. Follow [server hardening](SERVER.md#3-harden-it) and [change a desk](OPERATIONS.md#change-a-desk).
+Root and people with sudo on the server remain trusted administrators. Prepare the machine as in
+[the server guide](SERVER.md#2-prepare-the-server).
 
 ## Credentials and network access
 
-The gateway stores connected credentials outside the desk. For the shipped Anthropic profile, Claude Code sees a placeholder; the gateway supplies the key to its authorized request to `api.anthropic.com`. Provider profiles name the destinations and programs that may use each credential.
+The gateway stores connected keys outside the desk. For the shipped Anthropic profile, Claude Code sees a placeholder;
+the gateway supplies the key to its authorized request to `api.anthropic.com`. Provider profiles name the destinations
+and programs that may use each key. Setting a key on a server installed with `ekka-desk-host` is not in this release
+([Not in this release](SERVER.md#not-in-this-release)).
 
-Public GitHub repositories need no token. The shipped policy lets `git` clone and fetch over HTTPS and blocks Git push. Private repositories use the connected read-only GitHub token. The GitHub rule permits repository reads across GitHub; it is not a repository-specific allowlist.
+Public GitHub repositories need no token. The shipped policy lets `git` clone and fetch over HTTPS and blocks Git push.
+The GitHub rule permits repository reads across GitHub; it is not a repository-specific allowlist.
 
-Read the profiles in [Provider profiles](../providers/README.md), and the policy behavior in [How it works](HOW-IT-WORKS.md#what-a-desk-can-reach).
+Read the profiles in [Provider profiles](../providers/README.md), and the policy behavior in
+[How it works](HOW-IT-WORKS.md#what-a-desk-can-reach).
 
 ## Files and retained state
 
-Desk programs run as a normal user. The shipped policy keeps system folders read-only and allows writes to the workspace, `/tmp` and `/dev/shm`. `/dev/shm` is a memory-backed folder that PostgreSQL and Chromium use by default.
+Desk programs run as a normal user. The shipped policy keeps system folders read-only and allows writes to the
+workspace, `/tmp` and `/dev/shm`. `/dev/shm` is a memory-backed folder that PostgreSQL and Chromium use by default.
 
-A server question asks the agent to refresh the repository copies before answering. This is a prompt instruction, not a whole-desk wipe. Agent home state and files outside those copies can persist. Choose which agents and workloads share a desk accordingly. [Answer storage and refresh](ASK-YOUR-CODE.md#what-was-kept-and-where) describes what remains.
+The example ask prompt tells the agent to refresh the repository copies before answering. This is a prompt
+instruction, not a whole-desk wipe. Agent home state and files outside those copies can persist. Choose which agents
+and workloads share a desk accordingly. [Answer storage and refresh](ASK-YOUR-CODE.md#what-was-kept-and-where)
+describes what remains.
 
 ## Where data goes
 
 | Data | Where it is handled |
 |---|---|
 | Repository files | Your server; relevant code context goes to your selected model provider for inference |
-| Connected API keys | OpenShell gateway on your server; supplied to authorized provider requests |
-| Question and other run inputs | EKKA Govern, as part of the workflow |
-| Answer file | Desk and Enclave's local run store |
+| Connected API keys | The OpenShell gateway on your server; supplied to authorized provider requests |
+| Question and other run inputs | EKKA, as part of the plan |
+| Answer file | The desk, and the Enclave's local run store on your server |
 | Run evidence | Signed instructions, requester identity, outcome and output digests in the run's records |
 | Optional requester name/email snapshot | Retained in local receipts and exports; it grants no authority |
 
-`ekka receipts verify` checks the signed record chain. The answer displayed by `run show` is the Enclave's local copy; its display does not independently compare its bytes with the signed output digest.
+`ekka receipts verify` checks the signed record chain. The answer shown by `run show` is the Enclave's local copy; its
+display does not independently compare its bytes with the signed output digest.
 
-## Server and supply chain
+## The server
 
-The server guide restricts inbound access to your selected network addresses, configures a private certificate authority and uses separate team sign-ins. Gateway startup checks require the Enclave and the pinned supervisor configuration.
+Three systemd services, each one program as its own user ([Operations](OPERATIONS.md#what-runs)):
 
-Infrastructure images are pinned by digest. The backend adapter image is signature-verified. The Enclave is the EKKA release installed by EKKA's own installer, which checks the release's checksum and signature with cosign and refuses without them. The agent image is built from the committed Dockerfile. See [source and licenses](OVERVIEW.md#source-and-licenses).
+- **`ekka-enclave` and `ekka-backend` run as `ekka`**, which is in no Docker or sudo group. The Enclave's home and
+  vault are in `/var/lib/ekka-desk-host/enclave`, readable by root and the `ekka` user only.
+- **`ekka-gateway` runs as `ekka-gateway`**, the only member of the `docker` group, because OpenShell's Docker driver
+  starts and stops desks. Anyone who can use the Docker socket is root-equivalent on the machine, so treat this user as
+  root.
+- **Each unit is confined by systemd:** no new privileges, an empty capability set, a read-only system, a private
+  `/tmp`, no access to home folders, no setuid, and writes only to the folders it names.
+- **The gateway reaches the Enclave's interceptor** through one folder, `/var/lib/ekka-desk-host/interceptor`, owned by
+  `ekka` and shared with the group `ekka-gateway` only. If the Enclave is not running, the gateway's checked actions
+  are refused.
+- **Nothing EKKA runs listens on a public address.** The gateway listens on `127.0.0.1:8080`, with TLS from the
+  installation's own certificate authority, made for `127.0.0.1` only.
+- **A server is production class.** EKKA sends production work only to production Enclaves.
 
-These controls and signed records support your security and audit processes. Compliance depends on your organization's configuration, operations and obligations.
+## Supply chain
 
-The Enclave runs as a systemd service on the server, not in a container: EKKA's own unit (`ekka enclave install-service`)
-with no new privileges, a read-only system, an empty capability set and no setuid, as the `ekka` user, which is in no
-Docker or sudo group. It shares nothing with the gateway but one socket folder, `/run/ekka`, through the `openshell` group.
-Because it runs on the host's network, the unit's protections, not a container, decide what it can read and reach; Docker's
-default seccomp profile does not apply to it. The vault under `/var/lib/ekka/.ekka` is readable by root, by the `ekka`
-user, and by anyone holding the Docker socket, which is root-equivalent on this machine. The rest of the stack runs under
-`ekka-desks.service`, bound to the Enclave, from a root-owned copy of `deploy/`; it never executes a person's checkout.
-See [restart recovery](OPERATIONS.md#the-enclave-as-a-service-and-restart-recovery).
+- `ekka-desk-host` is placed by one root command that checks the release's sha256 and its keyless signature by this
+  repository's release workflow, for exactly that tag ([the command](../host/README.md#place-it-once)).
+- The `ekka` program is checked byte for byte against EKKA's signed release for the version it reports.
+- NVIDIA's OpenShell gateway and EKKA's backend adapter are installed from their releases, each archive and program
+  checked against its sha256 in [`deploy/pins.json`](../deploy/pins.json).
+- The desk image is pulled by digest. Its signature by this repository's release workflow is checked in CI when the
+  pin is made, and Docker must report the pinned image id.
+- No program on the server is built there.
+
+These controls and signed records support your security and audit processes. Compliance depends on your
+organization's configuration, operations and obligations.
 
 ## A developer's Mac
 

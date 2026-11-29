@@ -1,12 +1,9 @@
 """Public cloning needs no token; the shipped wall still excludes push and other programs."""
 import json
 from pathlib import Path
-import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / 'tools'))
-import desk_grant
 
 
 class PublicGitPolicy(unittest.TestCase):
@@ -23,4 +20,5 @@ class PublicGitPolicy(unittest.TestCase):
             'enforcement': 'NETWORK_ENFORCEMENT_MODE_ENFORCE',
             'rules': [{'allow': {'method': 'GET', 'path': '/**/info/refs*'}},
                       {'allow': {'method': 'POST', 'path': '/**/git-upload-pack'}}]}])
-        self.assertEqual(desk_grant.baseline_hosts(self.policy), ['github.com'])
+        hosts = sorted({e['host'] for r in rules.values() for e in r['endpoints']})
+        self.assertEqual(hosts, ['github.com'])

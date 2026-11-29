@@ -1,27 +1,29 @@
 # Working in this repository
 
-## Build and test on a developer desk
+## The rule
 
-The offline suite is Python's standard library plus bash, git, jq and openssl. Several tests read the desk image's
-recipe in `desk/image/`, which is part of this repository.
+A server runs two programs: `ekka` (EKKA's) and `ekka-desk-host` (this repository's, in `host/`). Nothing in this
+repository runs Python, a shell script or a Compose file on a customer's machine. Do not add one. The one shell
+script that ships, `desk/setup/desk-setup.sh`, runs inside a desk as the example setup plan's command, never on the
+host.
 
-- Local setup: nothing to fetch
-- Fast suite: `python3 -m unittest discover -s tests`
-- Full suite: `python3 -m unittest discover -s tests -v`
-- Cross-service smoke: `bash -n up.sh`
+## Build and test
 
-```sh
-python3 -m unittest discover -s tests -v
-```
+- `ekka-desk-host`: `cd host && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked`
+- The repository's checks: `python3 -m unittest discover -s tests` (Python's standard library, plus git and jq).
+  Python here is for CI and a developer's machine only.
 
-Docker is a stub on PATH in most tests. The tests that need a real docker, a root user or a pulled image skip
-themselves (`test_compose_backend.py`, `test_harden.py`, `test_native_enclave.py`). `test_trust_ca.py` calls
-`openssl` with no skip guard, so a machine without openssl fails it rather than skipping.
+Several tests read the desk image's recipe in `desk/image/`, the policy in `desk/policy.json` and the provider
+profiles in `providers/`.
 
-Gates that stay in CI and why:
+## Gates that stay in CI, and why
 
-- The same suite on Amazon Linux 2023's Python 3.9: runs in a container (`docker run`).
-- `python3 tools/verify_pins.py --online --images`: reads NVIDIA's releases and the pinned images over the network.
-- The cosign check of the pinned backend adapter: `docker run` plus a registry pull.
+- `host` on macOS and `host-linux` on x86_64 and aarch64: formatting, lints and tests, and on Linux the static musl
+  release build that `release-host.yml` ships.
+- `host-deny`: licenses, sources and advisories for `host/Cargo.lock`.
+- `pins`: `python3 tools/verify_pins.py --online --images` reads NVIDIA's releases and the pinned images over the
+  network, and each pinned desk image is checked as a signed kit release with cosign.
+- `public-check`: this repository is public. Commit messages and PR text carry no private links, no session links and
+  no co-author trailers.
 
-`up.sh` is the installer, not a check. It needs root and a server.
+`ekka-desk-host install` is the installer, not a check. It needs root and a server.

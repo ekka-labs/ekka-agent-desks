@@ -52,12 +52,6 @@ class PinsTest(unittest.TestCase):
         p["release"] = "https://example.com/openshell/v0.1.3"
         self.assertIn("release is not NVIDIA's download URL for this version", verify_pins.shape_errors(p))
 
-    def test_compose_runs_the_pinned_gateway(self):
-        # The digest lives in two files; a bump that moves one starts an unpinned gateway.
-        with open(os.path.join(ROOT, "deploy", "compose.yml")) as f:
-            images = re.findall(r"image:\s*(ghcr\.io/nvidia/openshell/gateway@\S+)", f.read())
-        self.assertEqual(images, [self.pins["gateway"]["image"]])
-
 
 if __name__ == "__main__":
     unittest.main()

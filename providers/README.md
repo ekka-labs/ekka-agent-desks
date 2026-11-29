@@ -2,9 +2,9 @@
 
 [Back to the start](../README.md)
 
-A provider profile tells the OpenShell gateway three things about a key: which programs on a desk may use it, which hosts it may be sent to, and how it is sent. A profile's key is set on the server, from a pipe: `<key> | sudo ekka desk connect <profile>` ([Operations](../docs/OPERATIONS.md#connect-a-providers-key)). A profile that declares `credentials: []` (public hosts such as package registries) has no key: `sudo ekka desk connect <profile> </dev/null` makes its provider, so a desk created with it reaches those hosts with the programs it names. A live desk never gains a program it was not created with, so this is the way a project's public hosts reach a desk.
+A provider profile tells the OpenShell gateway three things about a key: which programs on a desk may use it, which hosts it may be sent to, and how it is sent. `ekka-desk-host` loads every profile here into the gateway when it sets the gateway up. Setting a profile's key on a server is not in this release ([Operations](../docs/OPERATIONS.md#connect-a-providers-key)). A live desk never gains a program it was not created with.
 
-These are NVIDIA's own profiles from [OpenShell v0.1.9](https://github.com/NVIDIA/OpenShell/tree/v0.1.9/providers), with the changes below, and EKKA's own `bitbucket` (NVIDIA ships none). `PIN.json` records NVIDIA's commit, each file's SHA-256 and every change. Every profile here is loaded on every server; connecting its key is the only step.
+These are NVIDIA's own profiles from [OpenShell v0.1.9](https://github.com/NVIDIA/OpenShell/tree/v0.1.9/providers), with the changes below, and EKKA's own `bitbucket` (NVIDIA ships none). `PIN.json` records NVIDIA's commit, each file's SHA-256 and every change. Every profile here is loaded on every server.
 
 | Profile | For | The key | It may reach |
 |---|---|---|---|
@@ -30,25 +30,13 @@ Each `.json` is generated from the `.yaml` beside it with OpenShell's own parser
 
 ## Use your own agent
 
-Choose the profile for the agent your desk image runs, connect its key on the server, and name it when you make the desk:
+A desk names the profiles it may use when it is made:
 
 ```sh
-ekka desk profile show <profile>                     # what it takes, in plain words
-sudo cat /root/agent.key | sudo ./up.sh connect <profile>   # on the server
-sudo ./up.sh ekka desk create code-desk --provider <profile>   # on the server
+ekka desk profile show <profile>                    # what it takes, in plain words
+ekka desk create <desk> --provider <profile>        # a governed desk change
 ```
 
-`up.sh connect` sets a profile that takes one key. The Codex profile takes one OpenAI API key. OAuth refresh inside a desk is unsupported because the response would return new tokens to the sandbox and a rotated refresh token would invalidate the gateway’s stored copy. Use gateway-side refresh only with a provider that supports keeping token issuance and rotation outside desks. Existing OAuth connections need a separately supplied API key.
+The Codex profile takes one OpenAI API key. OAuth refresh inside a desk is unsupported because the response would return new tokens to the sandbox and a rotated refresh token would invalidate the gateway's stored copy. Use gateway-side refresh only with a provider that supports keeping token issuance and rotation outside desks.
 
-To add a kind of connection the server does not have yet, on the server: put its `.yaml` in `/var/lib/ekka-agent-desks/providers.local/` (or here) and run `sudo ./up.sh profiles`. A person's `ekka desk profile add` is refused.
-
-## This install's own profile
-
-When your server signs an agent in some other way than the profile here, keep your own profile out of this repository, in `/var/lib/ekka-agent-desks/providers.local/<profile>.yaml`. A file there wins over the shipped one of the same name, and `sudo ./up.sh profiles` never replaces it. It says which file it used:
-
-```text
-   ok: profile claude-code updated from /var/lib/ekka-agent-desks/providers.local/claude-code.yaml (this install's own)
-   ok: profile github updated from providers/
-```
-
-The file decides how the agent signs in and which hosts its key may reach, so it must be a real file in a real folder, owned by root and writable by nobody else; otherwise `up.sh profiles` refuses, naming the fix. This repository carries no such profile, and tests do not pin it: it is yours to review.
+`ekka-desk-host` loads only the profiles in this folder, the ones it was built with. Adding a kind of connection, a server's own profile, and setting a key are not in this release ([Not in this release](../docs/SERVER.md#not-in-this-release)). A person's `ekka desk profile add` is refused.
