@@ -718,7 +718,12 @@ pub fn run(args: &Args) -> Result<Outcome> {
 
     println!("== the gateway's one-time setup");
     match crate::gateway_setup::check(&l, owners) {
-        Ok(()) => say("done: the gateway read back the desks workspace, its two members and every profile"),
+        Ok(people) => say(format!(
+            "done: the gateway read back the desks workspace, its members (the Enclave, the adapter and {} {}) and \
+             every profile",
+            people.len(),
+            if people.len() == 1 { "person" } else { "people" }
+        )),
         Err(why) => out.pending.push(format!(
             "the gateway's one-time setup: {why}. ekka desk setup opens a one-time authorization at Govern and passes \
              it to ekka-desk-host gateway-setup on stdin"
@@ -740,13 +745,13 @@ fn desk_jobs_waiting(
         Some(g) if g == registered => None,
         Some(g) => Some(format!(
             "desk jobs: the Enclave's executor names gateway {g}, but this installation is registered as {registered}. \
-             Run ekka desk setup --this-mac, then restart the Enclave"
+             Run {}, then restart the Enclave",
+            os::SETUP_COMMAND
         )),
-        None => Some(
-            "desk jobs: the Enclave's executor is not set up yet. ekka desk setup --this-mac writes it into the \
-             Enclave's enclave.env"
-                .into(),
-        ),
+        None => Some(format!(
+            "desk jobs: the Enclave's executor is not set up yet. {} writes it into the Enclave's enclave.env",
+            os::SETUP_COMMAND
+        )),
     }
 }
 

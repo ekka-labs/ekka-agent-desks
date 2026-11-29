@@ -60,6 +60,10 @@ programs an EKKA server runs: no shell script, no Python, no Compose.
       org_id). Run it again any time: it changes only what differs. --no-setup stops after the machine part.
       --local-build <dir> (--env dev only) installs the builds <dir>/local-build.json names, by their sha256.
 
+  Who may read the desks is Govern's: an owner or admin runs `ekka desk access add <email>` (or `remove`), on
+  any machine, and the next `sudo ekka-desk-host install` makes the gateway's members exactly the Enclave, the
+  adapter and the people granted. A revoked person gets no new desk pass from Govern even before that.
+
   ekka-desk-host status [--json]     what this server observes, with a reason for each failure (any user)
   ekka-desk-host doctor [--json]     status, and live probes that change nothing
   sudo ekka-desk-host uninstall [--purge]
@@ -87,8 +91,9 @@ const HELP: &str = "ekka-desk-host: installs and checks one EKKA desk host (this
       in place of releases, by their sha256; status and doctor say LOCAL BUILD for each.
 
   <one-time setup authorization> | ekka-desk-host gateway-setup [--json]
-      The gateway's one-time setup, as yourself: the authorization (ekds_...) comes on stdin only, from
-      ekka desk setup --this-mac. Exit 0 set up, 4 waiting (run again), 3 refused, 1 failed.
+      The gateway's setup, as yourself: the authorization (ekds_...) comes on stdin only, from
+      ekka desk setup --this-mac, then the people Govern grants, one person/<id> per line (none on a Mac).
+      Exit 0 set up, 4 waiting (run again), 3 refused, 1 failed.
 
   ekka-desk-host status [--json]     what this host observes, with a reason for each failure
   ekka-desk-host doctor [--json]     status, and live probes that change nothing

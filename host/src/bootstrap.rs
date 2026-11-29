@@ -1,12 +1,18 @@
-//! The gateway's one-time setup: the `desks` workspace, the Enclave and the adapter as ordinary members, and
-//! the provider profiles the ceiling record names, each read back before the host is called ready.
+//! The gateway's setup: the `desks` workspace, its members, and the provider profiles the ceiling record names,
+//! each read back before the host is called ready.
+//!
+//! The workspace's members are EXACTLY the Enclave, the adapter and the people Govern grants the gateway
+//! (`person/{user}`), all ordinary members. A person missing is added; a member with another
+//! role is put back to its role; a member nobody wants (a person whose grant was revoked, an old Enclave) is
+//! removed. Each change is named in the report. Govern is the authority for who may use the desks: a person with
+//! no live grant gets no desk pass, and setup makes the gateway agree.
 //!
 //! It runs on a one-time EKKA setup pass held in memory only: never written, never printed, never passed to
 //! another program. Two small traits keep the two outside parties apart: `SetupPass` obtains the pass (Govern's
-//! exchange of a setup authorization, `gateway_setup`), and `GatewayAdmin` makes the gateway calls with it. Every step reads first and changes only what is
-//! missing, so running it twice, or again after an interruption, ends in the same state. A member already present
-//! with another role, or a profile that differs at the gateway, is reported and left alone, never changed
-//! silently. When the pass has expired the run stops and asks for a fresh authorization.
+//! exchange of a setup authorization, `gateway_setup`), and `GatewayAdmin` makes the gateway calls with it. Every
+//! step reads first and changes only what differs, so running it twice, or again after an interruption, ends in the
+//! same state. A profile that differs at the gateway is reported and left alone, never changed silently. When the
+//! pass has expired the run stops and asks for a fresh authorization.
 
 use std::fmt;
 use std::time::{Duration, SystemTime};
@@ -95,6 +101,8 @@ pub trait GatewayAdmin {
     fn create_workspace(&mut self, pass: &Pass, name: &str) -> Result<(), Stop>;
     fn members(&mut self, pass: &Pass, workspace: &str) -> Result<Vec<Member>, Stop>;
     fn add_member(&mut self, pass: &Pass, workspace: &str, member: &Member) -> Result<(), Stop>;
+    /// Removes a member; one already gone is not an error.
+    fn remove_member(&mut self, pass: &Pass, workspace: &str, subject: &str) -> Result<(), Stop>;
     fn profiles(&mut self, pass: &Pass) -> Result<Vec<ProviderProfile>, Stop>;
     fn import_profiles(&mut self, pass: &Pass, profiles: &[ProviderProfile]) -> Result<(), Stop>;
     /// Whether a profile the gateway holds (`have`, as `profiles` gave it) is this release's (`want`).
@@ -107,11 +115,56 @@ pub trait GatewayAdmin {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Desired {
     pub workspace: String,
+    /// This machine's own members: its Enclave and its adapter.
     pub members: Vec<Member>,
+    /// The people Govern grants the gateway, as `person/{user}`, sorted, each once.
+    pub people: Vec<String>,
     pub profiles: Vec<ProviderProfile>,
 }
 
+/// The most people one setup takes: far above a desk server's team, and a bound on what stdin may hold.
+pub const MAX_PEOPLE: usize = 1000;
+
+/// `person/` and a UUID in its canonical lowercase form: the subject a person's desk pass carries.
+pub fn is_person_subject(s: &str) -> bool {
+    s.strip_prefix("person/").is_some_and(|id| {
+        id.len() == 36
+            && id.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+            })
+    })
+}
+
 impl Desired {
+    /// The same state with exactly these people as members too. Refused unless each is a person's subject.
+    pub fn with_people(mut self, people: Vec<String>) -> Result<Self, Stop> {
+        if people.len() > MAX_PEOPLE {
+            return Err(Stop::Failed(format!("more than {MAX_PEOPLE} people were given; none was used")));
+        }
+        if let Some(n) = people.iter().position(|p| !is_person_subject(p)) {
+            return Err(Stop::Failed(format!(
+                "person {} of {} is not a person's subject (person/ and a lowercase UUID); none was used",
+                n + 1,
+                people.len()
+            )));
+        }
+        let mut people = people;
+        people.sort();
+        people.dedup();
+        self.people = people;
+        Ok(self)
+    }
+
+    /// Every member the workspace must hold: this machine's two, then the people.
+    pub fn all_members(&self) -> Vec<Member> {
+        self.members
+            .iter()
+            .cloned()
+            .chain(self.people.iter().map(|p| Member { subject: p.clone(), role: "user".into() }))
+            .collect()
+    }
+
     /// The `desks` workspace, the two subjects as ordinary members, and every profile the ceiling names.
     pub fn for_subjects(enclave: &str, adapter: &str) -> Result<Self, Stop> {
         let mut profiles = Vec::new();
@@ -126,14 +179,16 @@ impl Desired {
                 Member { subject: enclave.into(), role: "user".into() },
                 Member { subject: adapter.into(), role: "user".into() },
             ],
+            people: Vec::new(),
             profiles,
         })
     }
 }
 
 impl Desired {
-    /// A digest of everything setup brings the gateway to: the record of a finished setup names it, so `status`
-    /// can tell a setup made for another Enclave, installation or set of profiles from this one.
+    /// A digest of what this machine alone decides: the workspace, its own two members and the profiles. The
+    /// record of a finished setup names it, so `status` can tell a setup made for another Enclave, installation or
+    /// set of profiles from this one. The people are not in it: Govern decides them, and the record lists them.
     pub fn digest(&self) -> String {
         let doc = serde_json::json!({
             "workspace": self.workspace,
@@ -177,18 +232,28 @@ pub fn reconcile(
         gateway.create_workspace(live(&pass, now)?, &want.workspace)?;
         r.changed.push(format!("created the {} workspace", want.workspace));
     }
-    for m in &want.members {
-        let have = gateway.members(live(&pass, now)?, &want.workspace)?;
+    // The members: exactly the wanted ones, each with its role. Read once, then add, correct, and remove.
+    let wanted = want.all_members();
+    let have = gateway.members(live(&pass, now)?, &want.workspace)?;
+    for m in &wanted {
         match have.iter().find(|h| h.subject == m.subject) {
             Some(h) if h.role == m.role => {}
-            Some(h) => r.problems.push(format!(
-                "{} is a {} member of {}, not {}; it was left as it is",
-                m.subject, h.role, want.workspace, m.role
-            )),
+            Some(h) => {
+                gateway.remove_member(live(&pass, now)?, &want.workspace, &m.subject)?;
+                gateway.add_member(live(&pass, now)?, &want.workspace, m)?;
+                r.changed
+                    .push(format!("made {} a {} member of {} (it was {})", m.subject, m.role, want.workspace, h.role));
+            }
             None => {
                 gateway.add_member(live(&pass, now)?, &want.workspace, m)?;
                 r.changed.push(format!("added {} to {}", m.subject, want.workspace));
             }
+        }
+    }
+    for h in &have {
+        if !wanted.iter().any(|m| m.subject == h.subject) {
+            gateway.remove_member(live(&pass, now)?, &want.workspace, &h.subject)?;
+            r.changed.push(format!("removed {} from {}", h.subject, want.workspace));
         }
     }
     let have = gateway.profiles(live(&pass, now)?)?;
@@ -214,9 +279,14 @@ pub fn reconcile(
         r.problems.push(format!("the {} workspace is not there on reading back", want.workspace));
     }
     let members = gateway.members(live(&pass, now)?, &want.workspace)?;
-    for m in &want.members {
+    for m in &wanted {
         if !members.contains(m) {
             r.problems.push(format!("{} is not a {} member on reading back", m.subject, m.role));
+        }
+    }
+    for h in &members {
+        if !wanted.iter().any(|m| m.subject == h.subject) {
+            r.problems.push(format!("{} is still a member of {} on reading back", h.subject, want.workspace));
         }
     }
     let profiles = gateway.profiles(live(&pass, now)?)?;
@@ -244,6 +314,8 @@ pub(crate) mod tests {
         pub profiles: Vec<ProviderProfile>,
         pub fail_add_after: Option<usize>,
         pub adds: usize,
+        /// Subjects a removal answers for but leaves in place: a gateway that says yes and does not do it.
+        pub keep_on_remove: Vec<String>,
         pub bearers_seen: Vec<String>,
     }
 
@@ -274,6 +346,14 @@ pub(crate) mod tests {
             }
             self.adds += 1;
             self.members.push(m.clone());
+            Ok(())
+        }
+        fn remove_member(&mut self, p: &Pass, _ws: &str, subject: &str) -> Result<(), Stop> {
+            self.saw(p);
+            if self.keep_on_remove.iter().any(|k| k == subject) {
+                return Ok(());
+            }
+            self.members.retain(|m| m.subject != subject);
             Ok(())
         }
         fn profiles(&mut self, p: &Pass) -> Result<Vec<ProviderProfile>, Stop> {
@@ -362,7 +442,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_wrong_role_or_a_changed_profile_is_reported_never_changed() {
+    fn a_wrong_role_is_put_back_and_a_changed_profile_is_reported_never_changed() {
         let w = want();
         let mut changed = w.profiles[0].clone();
         changed.definition["description"] = "edited at the gateway".into();
@@ -373,11 +453,102 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let r = reconcile(&mut govern(), &mut gw, AUD, &w, &SystemTime::now).unwrap();
-        assert!(!r.ready);
-        assert!(r.problems.iter().any(|p| p.contains("is a admin member")), "{:?}", r.problems);
+        assert!(
+            r.changed.contains(&format!("made {} a user member of desks (it was admin)", w.members[0].subject)),
+            "{r:?}"
+        );
         assert!(r.problems.iter().any(|p| p.contains("differs")), "{:?}", r.problems);
-        assert_eq!(gw.members[0].role, "admin", "left as it is");
+        assert!(!r.ready, "the profile still differs");
+        assert!(gw.members.contains(&w.members[0]), "an ordinary member again: {:?}", gw.members);
+        assert!(!gw.members.iter().any(|m| m.role == "admin"), "no admin left: {:?}", gw.members);
         assert_eq!(gw.profiles[0], changed, "left as it is");
+    }
+
+    const ANA: &str = "person/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    const BO: &str = "person/1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e";
+
+    #[test]
+    fn the_people_govern_grants_become_members_and_a_revoked_one_leaves() {
+        let mut gw = FakeGateway::default();
+        let both = want().with_people(vec![BO.into(), ANA.into()]).unwrap();
+        let r = reconcile(&mut govern(), &mut gw, AUD, &both, &SystemTime::now).unwrap();
+        assert!(r.ready, "{:?}", r.problems);
+        assert!(
+            r.changed.contains(&format!("added {ANA} to desks")) && r.changed.contains(&format!("added {BO} to desks"))
+        );
+        assert_eq!(gw.members, both.all_members());
+
+        // Bo's grant is revoked at Govern: the next setup is given Ana only, and Bo leaves.
+        let ana = want().with_people(vec![ANA.into()]).unwrap();
+        let r = reconcile(&mut govern(), &mut gw, AUD, &ana, &SystemTime::now).unwrap();
+        assert!(r.ready, "{:?}", r.problems);
+        assert_eq!(r.changed, [format!("removed {BO} from desks")]);
+        assert_eq!(gw.members, ana.all_members());
+
+        // Nobody granted: only this machine's two remain.
+        let r = reconcile(&mut govern(), &mut gw, AUD, &want(), &SystemTime::now).unwrap();
+        assert!(r.ready && r.changed == [format!("removed {ANA} from desks")], "{r:?}");
+        assert_eq!(gw.members, want().members);
+    }
+
+    #[test]
+    fn a_member_nobody_wants_is_removed_whoever_it_is() {
+        let old_enclave =
+            Member { subject: "enclave/0d0e0f10-1112-4314-8516-171819202122".into(), role: "admin".into() };
+        let setup = Member { subject: "setup/7c6b5a49-3827-4615-a4b3-c2d1e0f9a8b7".into(), role: "admin".into() };
+        let mut gw = FakeGateway {
+            workspaces: vec!["desks".into()],
+            members: vec![old_enclave.clone(), setup.clone()],
+            ..Default::default()
+        };
+        let r = reconcile(&mut govern(), &mut gw, AUD, &want(), &SystemTime::now).unwrap();
+        assert!(r.ready, "{:?}", r.problems);
+        assert!(r.changed.contains(&format!("removed {} from desks", old_enclave.subject)), "{r:?}");
+        assert!(r.changed.contains(&format!("removed {} from desks", setup.subject)), "{r:?}");
+        assert_eq!(gw.members, want().members);
+    }
+
+    #[test]
+    fn a_member_that_will_not_leave_is_named_and_setup_is_not_ready() {
+        let mut gw = FakeGateway { keep_on_remove: vec![BO.into()], ..Default::default() };
+        let both = want().with_people(vec![ANA.into(), BO.into()]).unwrap();
+        assert!(reconcile(&mut govern(), &mut gw, AUD, &both, &SystemTime::now).unwrap().ready);
+        let ana = want().with_people(vec![ANA.into()]).unwrap();
+        let r = reconcile(&mut govern(), &mut gw, AUD, &ana, &SystemTime::now).unwrap();
+        assert!(!r.ready);
+        assert_eq!(r.problems, [format!("{BO} is still a member of desks on reading back")]);
+    }
+
+    #[test]
+    fn only_a_persons_subject_is_taken_as_a_person() {
+        for good in [ANA, BO] {
+            assert!(is_person_subject(good), "{good}");
+        }
+        for bad in [
+            "",
+            "person/",
+            "enclave/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+            "adapter/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+            "person/0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D",
+            "person/0a1b2c3d4e5f4a6b8c7d9e0f1a2b3c4d",
+            "person/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d ",
+            "person/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4dx",
+            "ekds_0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+        ] {
+            assert!(!is_person_subject(bad), "{bad:?}");
+        }
+        let e = want().with_people(vec![ANA.into(), "enclave/x".into()]).unwrap_err();
+        assert_eq!(
+            e,
+            Stop::Failed(
+                "person 2 of 2 is not a person's subject (person/ and a lowercase UUID); none was used".into()
+            )
+        );
+        assert!(!format!("{e:?}").contains("enclave/x"), "the bad line is never repeated");
+        let twice = want().with_people(vec![BO.into(), ANA.into(), BO.into()]).unwrap();
+        assert_eq!(twice.people, [ANA, BO], "sorted, each once");
+        let many = vec![ANA.to_string(); MAX_PEOPLE + 1];
+        assert!(want().with_people(many).is_err());
     }
 
     #[test]
@@ -393,6 +564,8 @@ pub(crate) mod tests {
         let mut edited = want();
         edited.profiles[0].definition["description"] = "edited".into();
         assert_ne!(a.digest(), edited.digest(), "another profile");
+        let with = want().with_people(vec![ANA.into()]).unwrap();
+        assert_eq!(a.digest(), with.digest(), "Govern decides the people; the digest is this machine's part");
     }
 
     #[test]

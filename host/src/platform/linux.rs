@@ -29,6 +29,8 @@ pub const LABEL_BACKEND: &str = "ekka-backend";
 pub const GATEWAY_NAME: &str = "ekka-desks";
 /// The gateway workspace that holds this organization's desks.
 pub const WORKSPACE: &str = "desks";
+/// The command that registers, enrolls and sets up this machine's desks, run by an owner or admin of the org.
+pub const SETUP_COMMAND: &str = "ekka desk setup --this-server";
 pub const GATEWAY_PORT: u16 = 8080;
 pub const HEALTH_PORT: u16 = 8081;
 pub const INTERCEPTOR_AUDIENCE: &str = "urn:ekka:openshell:interceptor";

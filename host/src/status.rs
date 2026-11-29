@@ -117,6 +117,9 @@ pub struct Status {
     pub services: Vec<Service>,
     /// The gateway's one-time setup (`gateway-setup`): ok when the last setup read back what this installation needs.
     pub bootstrap: Check,
+    /// The people that setup made members of the gateway's workspace (`person/{user}`, sorted), as Govern granted
+    /// them when it ran; empty until it finished. `ekka desk setup` runs setup again when Govern's grants differ.
+    pub gateway_people: Vec<String>,
     /// Said plainly: a developer's Mac gives a desk no CPU or memory limit of its own in this release.
     pub desk_limits: String,
     pub checks: Vec<Check>,
@@ -534,7 +537,9 @@ pub fn status_with(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners) -
         checks.push(check_adapter_key(&key));
         checks.push(check_adapter_signin(l, pins, b, &key));
     }
-    let bootstrap = from("bootstrap", crate::gateway_setup::check(l, owners));
+    let setup = crate::gateway_setup::check(l, owners);
+    let bootstrap = from("bootstrap", setup.as_ref().map(|_| ()).map_err(Clone::clone));
+    let gateway_people = setup.unwrap_or_default();
     let ok = checks.iter().all(|c| c.ok) && bootstrap.ok;
     Status {
         schema: STATUS_SCHEMA,
@@ -553,6 +558,7 @@ pub fn status_with(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners) -
         gateway_class: crate::registration::GATEWAY_CLASS,
         services,
         bootstrap,
+        gateway_people,
         desk_limits: desk_limits_line(l, vm),
         checks,
     }
