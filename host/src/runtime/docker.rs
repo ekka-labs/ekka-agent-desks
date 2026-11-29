@@ -15,8 +15,16 @@ use crate::release::ImagePin;
 use crate::util::{is_digest, sha256_hex};
 
 const API: &str = "/v1.44";
-/// Docker Desktop's VM on Apple Silicon.
+/// The platform desks run as: Docker Desktop's VM on Apple Silicon, or this Linux server's own architecture.
+#[cfg(any(target_os = "macos", target_arch = "aarch64"))]
 pub const PLATFORM: &str = "linux/arm64";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const PLATFORM: &str = "linux/amd64";
+/// The architecture Docker's `Info` must report for `PLATFORM`.
+#[cfg(any(target_os = "macos", target_arch = "aarch64"))]
+pub const ENGINE_ARCH: &str = "aarch64";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const ENGINE_ARCH: &str = "x86_64";
 const MAX_JSON: usize = 16 * 1024 * 1024;
 const MAX_ARCHIVE: usize = 512 * 1024 * 1024;
 
@@ -64,9 +72,8 @@ impl Docker {
         body: Option<(&str, &[u8])>,
         timeout: Duration,
     ) -> Result<Response<BufReader<UnixStream>>> {
-        let mut s = UnixStream::connect(&self.socket).map_err(|e| {
-            failed(format!("Docker Desktop is not answering at {} ({e}); start Docker Desktop", self.socket.display()))
-        })?;
+        let mut s = UnixStream::connect(&self.socket)
+            .map_err(|e| failed(format!("Docker is not answering at {} ({e}); start Docker", self.socket.display())))?;
         s.set_read_timeout(Some(timeout)).ok();
         s.set_write_timeout(Some(timeout)).ok();
         let mut headers = vec![("Accept", "application/json")];
@@ -213,6 +220,23 @@ impl Docker {
             204 | 404 => Ok(()),
             s => Err(Self::fail("remove a container", s, &v)),
         }
+    }
+
+    /// Removes every container (running or not) with the label `key=value`, by force. Returns how many.
+    #[cfg(target_os = "linux")]
+    pub fn remove_labelled(&self, key: &str, value: &str) -> Result<usize> {
+        let filters = serde_json::json!({"label": [format!("{key}={value}")]}).to_string();
+        let (status, v) =
+            self.json("GET", &format!("/containers/json?all=true&filters={}", query_escape(&filters)), None)?;
+        if status != 200 {
+            return Err(Self::fail("list containers", status, &v));
+        }
+        let ids: Vec<String> =
+            v.as_array().into_iter().flatten().filter_map(|c| c["Id"].as_str().map(str::to_string)).collect();
+        for id in &ids {
+            self.remove(id)?;
+        }
+        Ok(ids.len())
     }
 
     /// The bytes of the one regular file at `path` inside a (stopped) container.

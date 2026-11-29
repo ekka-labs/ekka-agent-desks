@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::kit;
-use crate::platform::macos::WORKSPACE;
+use crate::platform::os::WORKSPACE;
 
 /// A one-time setup pass. Its token is never shown: `Debug` prints only its lifetime.
 pub struct Pass {

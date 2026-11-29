@@ -1,0 +1,275 @@
+//! A Linux server's whole install in one command, and its removal.
+//!
+//! `sudo ekka-desk-host install --env <env> --org <org>` installs the machine part (`install::run`), then finishes
+//! the EKKA part as the `ekka` service user, in the Enclave's own EKKA home: the administrator signs in there once
+//! (`ekka login`, a device code shown on this terminal), and `ekka desk setup --this-server` enrolls the Enclave,
+//! registers the gateway with Govern, sets the gateway up and makes the `desks` agent, its plans, grants,
+//! connection and first desk. When setup says the host must apply Govern's registration, install runs again and
+//! setup again. At the end the administrator's session is removed from that home: the Enclave keeps only its own.
+//!
+//! `sudo ekka-desk-host uninstall` stops and removes the services and the programs and keeps the data;
+//! `--purge` also removes the data, the records, the service users and every desk.
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+
+use crate::error::{failed, refused, Result};
+use crate::platform::os::{self, Layout, LABEL_BACKEND, LABEL_ENCLAVE, LABEL_GATEWAY};
+
+fn say(s: impl AsRef<str>) {
+    println!("   {}", s.as_ref());
+}
+
+/// `ekka`'s environment flag: none for prod.
+fn env_flag(env: &str) -> Option<String> {
+    (env != "prod").then(|| format!("--{env}"))
+}
+
+/// `ekka <args>` as the `ekka` service user in the Enclave's own EKKA home, from a clean environment. With
+/// `terminal`, it shares this terminal (the sign-in prints a code and a link there); otherwise its output is read.
+fn ekka(l: &Layout, env: &str, args: &[&str], terminal: bool) -> Result<Output> {
+    use std::os::unix::process::CommandExt;
+    let user = os::service_user()?;
+    let program = l.current_bin("ekka");
+    let mut c = Command::new(&program);
+    c.args(env_flag(env).iter().map(String::as_str)).args(args);
+    c.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", l.enclave_home())
+        .env("EKKA_HOME", l.enclave_home())
+        .env("LANG", "C.UTF-8")
+        .current_dir(l.enclave_home())
+        // std drops root's supplementary groups before it changes the user.
+        .uid(user.uid)
+        .gid(user.gid);
+    if let Ok(t) = std::env::var("TERM") {
+        c.env("TERM", t);
+    }
+    if terminal {
+        let status = c
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| failed(format!("running {} as {}: {e}", program.display(), user.name)))?;
+        return Ok(Output { status, stdout: Vec::new(), stderr: Vec::new() });
+    }
+    c.stdin(Stdio::null()).output().map_err(|e| failed(format!("running {} as {}: {e}", program.display(), user.name)))
+}
+
+/// Whether the administrator is signed in in the Enclave's home.
+fn signed_in(l: &Layout, env: &str) -> bool {
+    ekka(l, env, &["whoami", "--json"], false).is_ok_and(|o| {
+        o.status.success() && serde_json::from_slice::<Value>(&o.stdout).is_ok_and(|v| v["email"].is_string())
+    })
+}
+
+/// Makes `org` the active organization of the session in the Enclave's home (by its slug, as `ekka org switch`
+/// takes it).
+fn use_org(l: &Layout, env: &str, org: &str) -> Result<()> {
+    let o = ekka(l, env, &["org", "list", "--json"], false)?;
+    let list: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+    let rows = list["orgs"].as_array().or_else(|| list.as_array()).cloned().unwrap_or_default();
+    let row = rows
+        .iter()
+        .find(|r| r["org_id"] == org || r["id"] == org || r["tenant_id"] == org)
+        .ok_or_else(|| refused(format!("the signed-in administrator is not a member of organization {org}")))?;
+    if row["is_active"] == true {
+        return Ok(());
+    }
+    let slug = row["slug"].as_str().ok_or_else(|| failed("ekka org list named no slug for the organization"))?;
+    let o = ekka(l, env, &["org", "switch", slug], false)?;
+    if !o.status.success() {
+        return Err(failed(format!("ekka org switch {slug}: {}", String::from_utf8_lossy(&o.stderr).trim())));
+    }
+    Ok(())
+}
+
+/// What one run of `ekka desk setup --this-server --json` said.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Setup {
+    /// Everything is set up: the gateway, the agent, its plans and grants, the connection and the first desk.
+    Complete,
+    /// Govern's registration (or another change) must be applied by the host first: run install again.
+    InstallAgain,
+    /// Setup finished a step and has more to do on its next run.
+    Again,
+}
+
+/// Reads setup's JSON answer.
+pub fn read_setup(v: &Value) -> Setup {
+    if !v["install"].is_null() {
+        return Setup::InstallAgain;
+    }
+    let gateway_done = v["gateway_setup"].as_str().is_some_and(|g| g.ends_with("done"));
+    let desk = v["provided"]["desk"].as_str().unwrap_or("");
+    if gateway_done && (desk == "made" || desk == "already there") {
+        Setup::Complete
+    } else {
+        Setup::Again
+    }
+}
+
+/// One run of `ekka desk setup --this-server`, as the service user, its output shown.
+fn setup_once(l: &Layout, env: &str, profile: &Path) -> Result<Setup> {
+    let profile = profile.display().to_string();
+    let o = ekka(l, env, &["desk", "setup", "--this-server", "--identity-profile", &profile, "--json"], false)?;
+    let v: Value = serde_json::from_slice(&o.stdout).map_err(|_| {
+        failed(format!(
+            "ekka desk setup did not answer (exit {}): {}",
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))
+    })?;
+    for (k, val) in v.as_object().into_iter().flatten() {
+        if !val.is_object() {
+            say(format!("{k}: {}", val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string())));
+        }
+    }
+    if !o.status.success() && v["error"].is_object() {
+        return Err(refused(format!("ekka desk setup: {}", v["error"]["message"].as_str().unwrap_or("refused"))));
+    }
+    Ok(read_setup(&v))
+}
+
+/// The EKKA part of install, after the machine part: sign in once, set up, apply, set up again; then sign out.
+/// `again` runs install's machine part once more (with the same flags).
+pub fn finish(l: &Layout, env: &str, org: &str, profile: &Path, again: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    println!("== EKKA: this server's Enclave, gateway and first desk");
+    let had_session = signed_in(l, env);
+    if !had_session {
+        say("sign in to EKKA once, as an organization owner or admin, for this server's Enclave:");
+        let o = ekka(l, env, &["login"], true)?;
+        if !o.status.success() || !signed_in(l, env) {
+            return Err(refused("the sign-in did not complete; nothing more was changed. Run install again"));
+        }
+    }
+    let result = (|| {
+        use_org(l, env, org)?;
+        for _ in 0..4 {
+            match setup_once(l, env, profile)? {
+                Setup::Complete => {
+                    say(
+                        "set up: the gateway, the desks agent, its plans and grants, the connection and the first desk",
+                    );
+                    return Ok(());
+                }
+                Setup::InstallAgain => {
+                    say("applying Govern's answer on this machine");
+                    again()?;
+                }
+                Setup::Again => {}
+            }
+        }
+        Err(failed("setup did not finish after four rounds; run install again, it resumes"))
+    })();
+    // The administrator's session never stays in the service user's home: the Enclave keeps only its own.
+    if !had_session {
+        match ekka(l, env, &["logout"], false) {
+            Ok(o) if o.status.success() => say("signed the administrator out of the Enclave's home"),
+            _ => say("WARNING: could not sign the administrator out of the Enclave's home; run install again"),
+        }
+    }
+    result
+}
+
+/// Stops and removes the services and the programs. With `purge`, also every desk, the data, the records, the
+/// logs and the service users. Returns what it did.
+pub fn uninstall(purge: bool) -> Result<Vec<String>> {
+    if rustix::process::geteuid().as_raw() != 0 {
+        return Err(refused("run uninstall with sudo"));
+    }
+    let l = Layout::system(0, std::path::PathBuf::new());
+    let mut done = Vec::new();
+    for label in [LABEL_BACKEND, LABEL_GATEWAY, LABEL_ENCLAVE] {
+        if os::service_state(0, label).loaded || os::service_state(0, label).running {
+            os::bootout(0, label)?;
+            done.push(format!("stopped {label}"));
+        }
+        if os::remove_unit(&l.plist(label))? {
+            done.push(format!("removed {}", l.plist(label).display()));
+        }
+    }
+    for link in [Path::new(os::EKKA_LINK), Path::new(os::HOST_LINK)] {
+        if std::fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink()) {
+            std::fs::remove_file(link).map_err(|e| failed(format!("removing {}: {e}", link.display())))?;
+            done.push(format!("removed {}", link.display()));
+        }
+    }
+    if std::fs::symlink_metadata(l.opt()).is_ok() {
+        std::fs::remove_dir_all(l.opt()).map_err(|e| failed(format!("removing {}: {e}", l.opt().display())))?;
+        done.push(format!("removed {}", l.opt().display()));
+    }
+    if !purge {
+        say(format!(
+            "kept {} (the Enclave, keys, gateway state) and every desk: --purge removes them",
+            l.d().display()
+        ));
+        return Ok(done);
+    }
+    let docker = crate::runtime::docker::Docker::new(&l.docker_socket());
+    match docker.remove_labelled("openshell.sandbox_namespace", os::GATEWAY_NAME) {
+        Ok(n) if n > 0 => done.push(format!("removed {n} desk containers")),
+        Ok(_) => {}
+        Err(e) => done.push(format!("desk containers were not removed: {}", e.reason)),
+    }
+    for p in [l.d(), l.records(), l.logs(), l.top.join("var/cache/ekka-desk-host"), l.person_backend()] {
+        if std::fs::symlink_metadata(&p).is_ok() {
+            let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            r.map_err(|e| failed(format!("removing {}: {e}", p.display())))?;
+            done.push(format!("removed {}", p.display()));
+        }
+    }
+    for user in [os::GATEWAY_USER, os::SERVICE_USER] {
+        if os::user_by_name(user)?.is_some() {
+            let o = Command::new("userdel")
+                .arg(user)
+                .env_clear()
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| failed(format!("userdel {user}: {e}")))?;
+            if !o.status.success() {
+                return Err(failed(format!("userdel {user}: {}", String::from_utf8_lossy(&o.stderr).trim())));
+            }
+            done.push(format!("removed the service user {user}"));
+        }
+    }
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_is_complete_only_when_the_gateway_is_set_up_and_the_first_desk_is_there() {
+        let v = |j: &str| serde_json::from_str::<Value>(j).unwrap();
+        assert_eq!(
+            read_setup(&v(r#"{"install":"sudo ekka-desk-host install ...","gateway_setup":"after the install"}"#)),
+            Setup::InstallAgain
+        );
+        assert_eq!(
+            read_setup(&v(r#"{"install":null,"gateway_setup":"done","provided":{"desk":"made"}}"#)),
+            Setup::Complete
+        );
+        assert_eq!(
+            read_setup(&v(r#"{"install":null,"gateway_setup":"already done","provided":{"desk":"already there"}}"#)),
+            Setup::Complete
+        );
+        assert_eq!(read_setup(&v(r#"{"install":null,"gateway_setup":"waiting: x","provided":null}"#)), Setup::Again);
+        assert_eq!(
+            read_setup(&v(r#"{"install":null,"gateway_setup":"done","provided":{"desk":"waiting"}}"#)),
+            Setup::Again
+        );
+    }
+
+    #[test]
+    fn ekka_is_told_its_environment_except_prod() {
+        assert_eq!(env_flag("dev").as_deref(), Some("--dev"));
+        assert_eq!(env_flag("staging").as_deref(), Some("--staging"));
+        assert_eq!(env_flag("prod"), None);
+    }
+}

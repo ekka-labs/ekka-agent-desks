@@ -23,7 +23,13 @@ use crate::util::{is_plain_absolute_path, sha256_hex};
 pub const SIGNER: &str = "https://github.com/ekka-ai/ekka-runner/.github/workflows/release-binaries.yml@refs/tags/v";
 /// Where EKKA's runner releases are published.
 pub const DOWNLOADS: &str = "https://get.ekka.ai/runner";
+/// The `ekka` release this platform runs.
+#[cfg(target_os = "macos")]
 const TARGET: &str = "aarch64-apple-darwin";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const TARGET: &str = "x86_64-unknown-linux-musl";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const TARGET: &str = "aarch64-unknown-linux-musl";
 const MAX_ARCHIVE: usize = 128 * 1024 * 1024;
 
 /// A runner release's files, by version and name.
@@ -107,13 +113,19 @@ fn checked(program: &Path) -> Result<(PathBuf, Vec<u8>)> {
     // Before it is run, even to ask its version: the program and every folder above it, up to /, are owned by root
     // or this developer, writable by nobody else, with no ACL letting anyone else change them.
     let me = rustix::process::getuid().as_raw();
+    // On a Linux server install runs as root, under sudo: the administrator who ran sudo may own a local build.
+    let caller: Option<u32> = if cfg!(target_os = "linux") && me == 0 {
+        std::env::var("SUDO_UID").ok().and_then(|u| u.parse().ok())
+    } else {
+        None
+    };
     let meta = std::fs::symlink_metadata(&real).map_err(|e| refused(format!("{}: {e}", real.display())))?;
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
         return Err(refused(format!("{} is not a program", real.display())));
     }
     for p in real.ancestors() {
         let m = std::fs::symlink_metadata(p).map_err(|e| refused(format!("{}: {e}", p.display())))?;
-        let owner_ok = m.uid() == 0 || m.uid() == me;
+        let owner_ok = m.uid() == 0 || m.uid() == me || Some(m.uid()) == caller;
         if !owner_ok || m.permissions().mode() & 0o022 != 0 || m.file_type().is_symlink() {
             return Err(refused(format!(
                 "{} is uid {} mode {:o}: ekka and every folder above it must be root's or yours and writable by \
@@ -149,6 +161,15 @@ pub fn verify_local(program: &Path, sha256: &str) -> Result<Verified> {
 
 /// `program` is EKKA's runner release for the version it reports, byte for byte (module doc). Returns its real path.
 pub fn verify(program: &Path, release: &dyn RunnerRelease, trust: &Trust, rekor: &dyn RekorSource) -> Result<Verified> {
+    // This asks the program its version before its bytes are checked against the release: fine as a Mac's developer,
+    // never as root. A Linux server's install runs as root, so there it fetches and checks the signed release itself
+    // (next release); until then only a dev local build, checked by sha256 before it is run, is installed.
+    if cfg!(target_os = "linux") && rustix::process::geteuid().as_raw() == 0 {
+        return Err(refused(
+            "this release installs ekka on a Linux server only from a dev local build (--local-build): the next \
+             release downloads and checks EKKA's signed ekka itself. Nothing was run, and nothing was changed",
+        ));
+    }
     let (real, installed) = checked(program)?;
     let version = reported_version(&real)?;
 
@@ -212,6 +233,22 @@ fn archive_member(archive: &[u8], member: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temporary folder whose every parent passes `checked`'s rule. Linux's `/tmp` never does (mode 1777: anyone
+    /// may write it), so on Linux these tests need TMPDIR set to a folder only you or root can write, as CI sets it.
+    fn private_tempdir() -> tempfile::TempDir {
+        let base = std::env::temp_dir();
+        for p in base.ancestors() {
+            let m = std::fs::metadata(p).unwrap();
+            assert!(
+                m.permissions().mode() & 0o022 == 0,
+                "{} is mode {:o}: set TMPDIR to a folder only you or root can write to run these tests",
+                p.display(),
+                m.permissions().mode() & 0o7777
+            );
+        }
+        tempfile::tempdir().unwrap()
+    }
     use crate::sigstore::tests::{sign, Fixed};
     use std::collections::HashMap;
 
@@ -264,7 +301,7 @@ mod tests {
 
     #[test]
     fn only_the_exact_bytes_of_the_signed_release_pass_and_by_their_real_path() {
-        let d = tempfile::tempdir().unwrap();
+        let d = private_tempdir();
         let real = program(d.path(), "ekka-real", &format!("echo 'ekka {V}'"));
         let (r, t, k) = release(&std::fs::read(&real).unwrap(), &format!("{SIGNER}{V}"));
         let link = d.path().join("ekka");
@@ -280,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_program_below_a_folder_others_can_write_is_never_run() {
-        let d = tempfile::tempdir().unwrap();
+        let d = private_tempdir();
         let open = d.path().join("open");
         let inner = open.join("bin");
         std::fs::create_dir_all(&inner).unwrap();
@@ -295,7 +332,7 @@ mod tests {
 
     #[test]
     fn a_local_build_of_ekka_keeps_every_check_before_it_runs_and_must_hash_to_the_manifest() {
-        let d = tempfile::tempdir().unwrap();
+        let d = private_tempdir();
         let marker = d.path().join("ran");
         let p = program(d.path(), "ekka", &format!("touch '{}'; echo 'ekka {V}'", marker.display()));
         let sha = sha256_hex(&std::fs::read(&p).unwrap());
@@ -315,7 +352,7 @@ mod tests {
 
     #[test]
     fn a_release_signed_by_anyone_but_ekkas_workflow_for_that_tag_is_refused() {
-        let d = tempfile::tempdir().unwrap();
+        let d = private_tempdir();
         let p = program(d.path(), "ekka", &format!("echo 'ekka {V}'"));
         let bytes = std::fs::read(&p).unwrap();
         for identity in [

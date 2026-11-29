@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use crate::binding::Binding;
 use crate::error::{refused, Result};
-use crate::platform::macos::{Layout, CA_CERT, GATEWAY_PORT, WORKSPACE};
+use crate::platform::os::{Layout, CA_CERT, GATEWAY_PORT, WORKSPACE};
 use crate::registration::Registration;
 use crate::release::Pins;
 use crate::tls::GATEWAY_IP;
@@ -310,8 +310,9 @@ EKKA_GOVERN_URL=https://govern.example.com\nOTHER=x\n";
         assert!(enclave_values("EKKA_TENANT_ID=x\n").is_err());
         assert!(enclave_values(&ENV.replace("https://", "http://")).is_err());
         let l = Layout::system(501, PathBuf::from("/Users/dev"));
-        assert_eq!(enclave_env_path(&l, "prod"), PathBuf::from("/private/var/db/ekka-dev/501/enclave/enclave.env"));
-        assert_eq!(enclave_env_path(&l, "dev"), PathBuf::from("/private/var/db/ekka-dev/501/enclave/dev/enclave.env"));
+        let d = if cfg!(target_os = "macos") { "/private/var/db/ekka-dev/501" } else { "/var/lib/ekka-desk-host" };
+        assert_eq!(enclave_env_path(&l, "prod"), PathBuf::from(format!("{d}/enclave/enclave.env")));
+        assert_eq!(enclave_env_path(&l, "dev"), PathBuf::from(format!("{d}/enclave/dev/enclave.env")));
     }
 
     #[test]
@@ -356,8 +357,9 @@ EKKA_GOVERN_URL=https://govern.example.com\nOTHER=x\n";
             v["backend_gateway"]["client_id"],
             schema["properties"]["backend_gateway"]["properties"]["client_id"]["const"]
         );
-        assert_eq!(v["socket_path"], "/private/var/db/ekka-dev/501/run/backend/backend.sock");
-        assert_eq!(v["state_dir"], "/private/var/db/ekka-dev/501/backend");
+        let d = if cfg!(target_os = "macos") { "/private/var/db/ekka-dev/501" } else { "/var/lib/ekka-desk-host" };
+        assert_eq!(v["socket_path"], format!("{d}/run/backend/backend.sock"));
+        assert_eq!(v["state_dir"], format!("{d}/backend"));
         assert_eq!(v["backend_gateway"]["url"], "https://127.0.0.1:8080");
         assert!(config_bytes(&l, "not-a-uuid", &inputs, issuer, None).is_err());
     }

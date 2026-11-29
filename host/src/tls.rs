@@ -27,7 +27,9 @@ use crate::net::{client_config, pem_certs, root_store};
 use crate::util::{hex, random_bytes, sha256_hex};
 
 /// The name desk supervisors in Docker Desktop's VM use for the Mac.
-pub const GATEWAY_DNS: &str = "host.docker.internal";
+/// The name the gateway's certificate carries (the platform's: `host.docker.internal` on a Mac, `localhost` on a
+/// Linux server).
+pub use crate::platform::os::GATEWAY_DNS;
 /// The address host clients use: numeric IPv4, never `localhost` (which macOS resolves to ::1 first).
 pub const GATEWAY_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const CA_DAYS: i64 = 1826;

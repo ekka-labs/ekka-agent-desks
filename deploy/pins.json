@@ -93,5 +93,56 @@
       "image": "ghcr.io/ekka-labs/ekka-desk@sha256:81ab2ca93a0ef7eae9ab51a3fc9207813d3d35af595c29521c020577c2b6ba1b",
       "image_id": "sha256:c6964529d18e27f96213607d267446702790f99578803a6ca00fab109e566636"
     }
+  },
+  "linux": {
+    "about": "A Linux server desk host (ekka-desk-host, host/): Ubuntu 24.04 with Docker Engine, x86_64 or aarch64. The gateway runs as a native program, NVIDIA's own release, checked by archive and program sha256. Each architecture has its own pins.",
+    "x86_64": {
+      "gateway": {
+        "release_asset": "openshell-gateway-x86_64-unknown-linux-gnu.tar.gz",
+        "release_checksums": "openshell-gateway-checksums-sha256.txt",
+        "archive_sha256": "c32085d64ccef037121c0e87bee1a57d6e886d77f77bb8b260cb08f0a6cce6a3",
+        "binary": "openshell-gateway",
+        "binary_sha256": "865e8c5ae15a599ca001d023efc137527ff8e102b0cccb90a85184a1c6e33978"
+      },
+      "ekka_backend": {
+        "todo": "Not published yet. Pin version, archive_sha256 and binary_sha256 from the tagged ekka-backend release; until then a local build (--local-build, dev only) stands in.",
+        "release": "https://github.com/ekka-labs/ekka-backend/releases/download",
+        "version": null,
+        "release_asset": "ekka-backend-x86_64-unknown-linux-musl.tar.gz",
+        "release_checksums": "ekka-backend-checksums-sha256.txt",
+        "archive_sha256": null,
+        "binary": "ekka-backend",
+        "binary_sha256": null
+      },
+      "desk_image": {
+        "about": "The kit's v0.1.0 desk image (the same signed index as macos.desk_image); image_id is its linux/amd64 config digest.",
+        "image": "ghcr.io/ekka-labs/ekka-desk@sha256:81ab2ca93a0ef7eae9ab51a3fc9207813d3d35af595c29521c020577c2b6ba1b",
+        "image_id": "sha256:dbcff46b6d06a99315dbd1ff29ebb953e2b9ceac4094e09eded4452551677075"
+      }
+    },
+    "aarch64": {
+      "gateway": {
+        "release_asset": "openshell-gateway-aarch64-unknown-linux-gnu.tar.gz",
+        "release_checksums": "openshell-gateway-checksums-sha256.txt",
+        "archive_sha256": "a41701c2dc7ac1aba13b0d48678dcb95090055aa42a2103b2ae712fb79338b1a",
+        "binary": "openshell-gateway",
+        "binary_sha256": "552cbc13729ec37ba4a159a44e5d4b5d70230db873698dace78322d91d34e02e"
+      },
+      "ekka_backend": {
+        "todo": "Not published yet. Pin version, archive_sha256 and binary_sha256 from the tagged ekka-backend release; until then a local build (--local-build, dev only) stands in.",
+        "release": "https://github.com/ekka-labs/ekka-backend/releases/download",
+        "version": null,
+        "release_asset": "ekka-backend-aarch64-unknown-linux-musl.tar.gz",
+        "release_checksums": "ekka-backend-checksums-sha256.txt",
+        "archive_sha256": null,
+        "binary": "ekka-backend",
+        "binary_sha256": null
+      },
+      "desk_image": {
+        "about": "The kit's v0.1.0 desk image; image_id is its linux/arm64 config digest.",
+        "image": "ghcr.io/ekka-labs/ekka-desk@sha256:81ab2ca93a0ef7eae9ab51a3fc9207813d3d35af595c29521c020577c2b6ba1b",
+        "image_id": "sha256:c6964529d18e27f96213607d267446702790f99578803a6ca00fab109e566636"
+      }
+    }
   }
 }

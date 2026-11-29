@@ -4,7 +4,7 @@
 //! socket, and the Enclave's interceptor socket under `D/run`.
 //!
 //! `findings` names anything in a gateway configuration that would let the gateway hand credentials out, take an
-//! unauthenticated caller, listen beyond this Mac, or let a desk change go through with EKKA down. Render refuses a
+//! unauthenticated caller, listen beyond this machine, or let a desk change go through with EKKA down. Render refuses a
 //! configuration with any finding; `doctor` reads the installed file again and reports them.
 
 use std::net::SocketAddr;
@@ -15,11 +15,11 @@ use toml::{Table, Value};
 use crate::error::{failed, refused, Result};
 use crate::identity::Gateway;
 use crate::kit;
-use crate::platform::macos::{
+use crate::platform::os::{
     Layout, CA_CERT, GATEWAY_PORT, HEALTH_PORT, JWT_KID, JWT_PUBLIC, JWT_SIGNING, LEAF_CERT, LEAF_KEY,
 };
 use crate::release::Pins;
-use crate::tls::{GATEWAY_DNS, GATEWAY_IP};
+use crate::tls::GATEWAY_IP;
 
 const HEADER: &str = "# Written by ekka-desk-host from deploy/gateway/gateway.toml.template. Do not edit: install \
 writes it again.\n# The governed bindings are the template's; this file changes only addresses, paths and sign-in.\n";
@@ -73,12 +73,14 @@ pub fn render(l: &Layout, oidc: &Gateway, docker_socket: &Path, pins: &Pins) -> 
         j.insert("kid_path".into(), path(&jwt.join(JWT_KID)));
     }
     {
-        // Docker Desktop's VM reaches the Mac only through its bridge, by the name it gives the Mac. The
-        // supervisor and sandbox runtime are the images pinned and checked by digest.
+        // Where desk supervisors reach the gateway, as this platform runs them: on a Mac, Docker Desktop's VM
+        // reaches the Mac only through its bridge, by the name it gives the Mac; on a Linux server they use the
+        // host network and dial 127.0.0.1 itself. The supervisor and sandbox runtime are the images pinned and
+        // checked by digest.
         let d = table(&mut t, &["openshell", "drivers", "docker"])?;
         d.insert("socket_path".into(), path(docker_socket));
-        d.insert("supervisor_network_mode".into(), "bridge".into());
-        d.insert("grpc_endpoint".into(), format!("https://{GATEWAY_DNS}:{GATEWAY_PORT}").into());
+        d.insert("supervisor_network_mode".into(), crate::platform::os::SUPERVISOR_NETWORK_MODE.into());
+        d.insert("grpc_endpoint".into(), crate::registration::gateway_endpoint().into());
         d.insert("supervisor_image".into(), pins.supervisor.image.clone().into());
         d.insert("sandbox_runtime_image".into(), pins.sandbox.image.clone().into());
     }
@@ -145,7 +147,7 @@ pub fn findings(t: &Table) -> Vec<String> {
         bad("[openshell.gateway.oidc] audience is missing");
     }
     if !loopback_v4(get(t, &[gw[0], gw[1], "bind_address"])) {
-        bad("[openshell.gateway] bind_address is not a 127.0.0.1 address: it would listen beyond this Mac");
+        bad("[openshell.gateway] bind_address is not a 127.0.0.1 address: it would listen beyond this machine");
     }
     if !loopback_v4(get(t, &[gw[0], gw[1], "health_bind_address"])) {
         bad("[openshell.gateway] health_bind_address is not a 127.0.0.1 address");
@@ -154,7 +156,7 @@ pub fn findings(t: &Table) -> Vec<String> {
         bad("[openshell.gateway] policy_validation_failure_mode is not fail_closed");
     }
     if truthy(t, &["openshell", "drivers", "docker", "enable_bind_mounts"]) {
-        bad("[openshell.drivers.docker] enable_bind_mounts is on: a desk could mount this Mac's files");
+        bad("[openshell.drivers.docker] enable_bind_mounts is on: a desk could mount this machine's files");
     }
     if truthy(t, &["openshell", "drivers", "docker", "allow_driver_config"]) {
         bad("[openshell.drivers.docker] allow_driver_config is on: a desk's creator could attach mounts");
@@ -199,7 +201,7 @@ mod tests {
 
     fn render_sample() -> (Layout, Gateway, String) {
         let l = Layout::system(501, PathBuf::from("/Users/dev"));
-        let p = Profile::parse(include_str!("../../deploy/macos/identity-profile.sample.json")).unwrap();
+        let p = Profile::parse(&crate::identity::tests::sample()).unwrap();
         let id = crate::registration::Registration::from_answer(p.registration.as_ref().unwrap()).unwrap().gateway_id;
         let g = crate::identity::gateway_oidc("prod", &p.org, &id).unwrap();
         let text = render(&l, &g, &l.docker_socket(), &Pins::embedded().unwrap()).unwrap();
@@ -235,10 +237,15 @@ mod tests {
         assert_eq!(get(&t, &["openshell", "gateway", "bind_address"]).unwrap().as_str(), Some("127.0.0.1:8080"));
         assert_eq!(get(&t, &["openshell", "gateway", "health_bind_address"]).unwrap().as_str(), Some("127.0.0.1:8081"));
         assert!(!text.contains("0.0.0.0") && !text.contains("localhost"), "{text}");
-        // What desk supervisors in Docker's VM are told to dial: the Mac's name there, over the VM's bridge.
+        // What desk supervisors are told to dial: on a Mac the Mac's name in Docker's VM, over the VM's bridge; on a
+        // Linux server 127.0.0.1 itself, from the host network.
         let d = get(&t, &["openshell", "drivers", "docker"]).unwrap().as_table().unwrap();
-        assert_eq!(d["grpc_endpoint"].as_str(), Some("https://host.docker.internal:8080"));
-        assert_eq!(d["supervisor_network_mode"].as_str(), Some("bridge"));
+        #[cfg(target_os = "macos")]
+        let want = ("https://host.docker.internal:8080", "bridge");
+        #[cfg(target_os = "linux")]
+        let want = ("https://127.0.0.1:8080", "host");
+        assert_eq!(d["grpc_endpoint"].as_str(), Some(want.0));
+        assert_eq!(d["supervisor_network_mode"].as_str(), Some(want.1));
         let pins = Pins::embedded().unwrap();
         assert_eq!(d["supervisor_image"].as_str(), Some(pins.supervisor.image.as_str()));
         assert_eq!(d["sandbox_runtime_image"].as_str(), Some(pins.sandbox.image.as_str()));
@@ -253,7 +260,8 @@ mod tests {
         assert_eq!(o["issuer"].as_str(), Some(p.issuer.as_str()));
         assert!(p.issuer.starts_with("https://govern.ekka.ai/oidc/orgs/"));
         assert_eq!(o["audience"].as_str(), Some(p.audience.as_str()));
-        assert_eq!(o["roles_claim"].as_str(), Some("ekka_roles.development"));
+        let roles = format!("ekka_roles.{}", crate::registration::GATEWAY_CLASS);
+        assert_eq!(o["roles_claim"].as_str(), Some(roles.as_str()));
         assert_eq!(o["scopes_claim"].as_str(), Some("scope"));
         assert_eq!(o["jwks_ttl_secs"].as_integer(), Some(300));
         assert_eq!(o.len(), 7, "nothing else, never dangerously_allow_insecure_http");
@@ -265,21 +273,27 @@ mod tests {
         let (l, _, text) = render_sample();
         let t: Table = text.parse().unwrap();
         let tls = get(&t, &["openshell", "gateway", "tls"]).unwrap().as_table().unwrap();
-        assert_eq!(tls["key_path"].as_str(), Some("/private/var/db/ekka-dev/501/tls/gateway.key"));
+        let key = l.tls_dir().join("gateway.key").display().to_string();
+        let ca = l.tls_dir().join("ca.crt").display().to_string();
+        #[cfg(target_os = "macos")]
+        assert_eq!(key, "/private/var/db/ekka-dev/501/tls/gateway.key");
+        #[cfg(target_os = "linux")]
+        assert_eq!(key, "/var/lib/ekka-desk-host/tls/gateway.key");
+        assert_eq!(tls["key_path"].as_str(), Some(key.as_str()));
         assert!(tls.get("client_ca_path").is_none());
         assert_eq!(
             get(&t, &["openshell", "gateway", "guest_tls_ca"]).unwrap().as_str(),
-            Some("/private/var/db/ekka-dev/501/tls/ca.crt"),
+            Some(ca.as_str()),
             "desk supervisors get the public CA only"
         );
         let want = format!("unix://{}", l.interceptor_socket().display());
         for i in get(&t, &["openshell", "gateway", "interceptors"]).unwrap().as_array().unwrap() {
             assert_eq!(i["grpc_endpoint"].as_str(), Some(want.as_str()));
-            assert_eq!(i["audience"].as_str(), Some(crate::platform::macos::INTERCEPTOR_AUDIENCE));
+            assert_eq!(i["audience"].as_str(), Some(crate::platform::os::INTERCEPTOR_AUDIENCE));
         }
         assert_eq!(
             get(&t, &["openshell", "drivers", "docker", "socket_path"]).unwrap().as_str(),
-            Some("/Users/dev/.docker/run/docker.sock")
+            Some(if cfg!(target_os = "macos") { "/Users/dev/.docker/run/docker.sock" } else { "/var/run/docker.sock" })
         );
     }
 
@@ -289,8 +303,8 @@ mod tests {
         let plant = |from: &str, to: &str| findings_of_text(&text.replacen(from, to, 1));
         let fail_open = plant("failure_policy = \"fail_closed\"", "failure_policy = \"fail_open\"");
         assert!(fail_open.iter().any(|f| f.contains("does not fail closed")), "{fail_open:?}");
-        let wide = plant("127.0.0.1:8080", "0.0.0.0:8080");
-        assert!(wide.iter().any(|f| f.contains("listen beyond this Mac")), "{wide:?}");
+        let wide = plant("bind_address = \"127.0.0.1:8080\"", "bind_address = \"0.0.0.0:8080\"");
+        assert!(wide.iter().any(|f| f.contains("listen beyond this machine")), "{wide:?}");
         let mut t: Table = text.parse().unwrap();
         table(&mut t, &["openshell", "gateway", "oidc"])
             .unwrap()

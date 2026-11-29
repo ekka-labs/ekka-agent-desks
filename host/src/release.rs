@@ -87,8 +87,9 @@ impl DeskImagePin {
             return Err(refused(format!("Docker does not hold {} by its pinned digest", self.image)));
         }
         let platform = (inspect["Os"].as_str().unwrap_or(""), inspect["Architecture"].as_str().unwrap_or(""));
-        if platform != ("linux", "arm64") {
-            return Err(refused(format!("{} is {}/{}, not linux/arm64", self.image, platform.0, platform.1)));
+        let want = crate::runtime::docker::PLATFORM;
+        if format!("{}/{}", platform.0, platform.1) != want {
+            return Err(refused(format!("{} is {}/{}, not {want}", self.image, platform.0, platform.1)));
         }
         Ok(id.to_string())
     }
@@ -122,6 +123,21 @@ fn sha(v: &Value, what: &str) -> Result<String> {
     Ok(s)
 }
 
+/// This machine's architecture, as pins.json and Docker name it.
+#[cfg(target_arch = "aarch64")]
+pub const ARCH: &str = "aarch64";
+#[cfg(target_arch = "x86_64")]
+pub const ARCH: &str = "x86_64";
+
+/// This platform's section of pins.json and its name for messages.
+fn platform_section(p: &Value) -> (&Value, String) {
+    if cfg!(target_os = "macos") {
+        (&p["macos"], "macos".into())
+    } else {
+        (&p["linux"][ARCH], format!("linux.{ARCH}"))
+    }
+}
+
 impl Pins {
     pub fn embedded() -> Result<Self> {
         Self::parse(kit::PINS_JSON)
@@ -132,46 +148,52 @@ impl Pins {
         let os = &p["openshell"];
         let version = text(&os["version"], "openshell.version")?;
         let release = text(&os["release"], "openshell.release")?;
-        let g = &p["macos"]["gateway"];
-        let asset = text(&g["release_asset"], "macos.gateway.release_asset")?;
+        // This platform's own section: `macos` on a Mac, `linux.<arch>` on a Linux server.
+        let (plat, section) = platform_section(&p);
+        let at = |what: &str| format!("{section}.{what}");
+        let g = &plat["gateway"];
+        let asset = text(&g["release_asset"], &at("gateway.release_asset"))?;
         let gateway = Pinned {
-            binary: text(&g["binary"], "macos.gateway.binary")?,
+            binary: text(&g["binary"], &at("gateway.binary"))?,
             archive_url: format!("{release}/{asset}"),
-            checksums_url: format!("{release}/{}", text(&g["release_checksums"], "macos.gateway.release_checksums")?),
+            checksums_url: format!("{release}/{}", text(&g["release_checksums"], &at("gateway.release_checksums"))?),
             release_asset: asset,
-            archive_sha256: sha(&g["archive_sha256"], "macos.gateway.archive_sha256")?,
-            binary_sha256: sha(&g["binary_sha256"], "macos.gateway.binary_sha256")?,
+            archive_sha256: sha(&g["archive_sha256"], &at("gateway.archive_sha256"))?,
+            binary_sha256: sha(&g["binary_sha256"], &at("gateway.binary_sha256"))?,
         };
-        let a = &p["macos"]["ekka_backend"];
+        let a = &plat["ekka_backend"];
         // TODO(adapter release): the Darwin adapter is not published yet; its pins are null until it is.
         let adapter = match (a["version"].as_str(), a["archive_sha256"].as_str(), a["binary_sha256"].as_str()) {
             (Some(v), Some(_), Some(_)) => {
                 if version_parts(v).is_none() {
-                    return Err(failed("deploy/pins.json: macos.ekka_backend.version is not <major>.<minor>.<patch>"));
+                    return Err(failed(format!(
+                        "deploy/pins.json: {} is not <major>.<minor>.<patch>",
+                        at("ekka_backend.version")
+                    )));
                 }
-                let release = text(&a["release"], "macos.ekka_backend.release")?;
-                let asset = text(&a["release_asset"], "macos.ekka_backend.release_asset")?;
+                let release = text(&a["release"], &at("ekka_backend.release"))?;
+                let asset = text(&a["release_asset"], &at("ekka_backend.release_asset"))?;
                 Some(Pinned {
-                    binary: text(&a["binary"], "macos.ekka_backend.binary")?,
+                    binary: text(&a["binary"], &at("ekka_backend.binary"))?,
                     archive_url: format!("{release}/v{v}/{asset}"),
                     checksums_url: format!(
                         "{release}/v{v}/{}",
-                        text(&a["release_checksums"], "macos.ekka_backend.release_checksums")?
+                        text(&a["release_checksums"], &at("ekka_backend.release_checksums"))?
                     ),
                     release_asset: asset,
-                    archive_sha256: sha(&a["archive_sha256"], "macos.ekka_backend.archive_sha256")?,
-                    binary_sha256: sha(&a["binary_sha256"], "macos.ekka_backend.binary_sha256")?,
+                    archive_sha256: sha(&a["archive_sha256"], &at("ekka_backend.archive_sha256"))?,
+                    binary_sha256: sha(&a["binary_sha256"], &at("ekka_backend.binary_sha256"))?,
                 })
             }
             (None, None, None) => None,
-            _ => return Err(failed("deploy/pins.json: macos.ekka_backend is half pinned")),
+            _ => return Err(failed(format!("deploy/pins.json: {} is half pinned", at("ekka_backend")))),
         };
         let img = |name: &str| -> Result<ImagePin> {
             let c = &os[name];
             Ok(ImagePin {
                 image: image_ref(&text(&c["image"], &format!("openshell.{name}.image"))?, name)?,
                 binary_in_image: text(&c["binary_in_image"], &format!("openshell.{name}.binary_in_image"))?,
-                binary_sha256: sha(&c["platforms"]["aarch64"]["binary_sha256"], &format!("openshell.{name} aarch64"))?,
+                binary_sha256: sha(&c["platforms"][ARCH]["binary_sha256"], &format!("openshell.{name} {ARCH}"))?,
             })
         };
         Ok(Pins {
@@ -182,25 +204,33 @@ impl Pins {
             adapter,
             supervisor: img("supervisor")?,
             sandbox: img("sandbox")?,
-            meter_image: image_ref(&text(&p["macos"]["meter"]["image"], "macos.meter.image")?, "the meter image")?,
-            desk_image: match (
-                p["macos"]["desk_image"]["image"].as_str(),
-                p["macos"]["desk_image"]["image_id"].as_str(),
-            ) {
+            // Only a Mac runs the memory meter (Docker Desktop's VM); a Linux server's Enclave reads /proc itself.
+            meter_image: match p["macos"]["meter"]["image"].as_str() {
+                Some(m) if cfg!(target_os = "macos") => image_ref(m, "the meter image")?,
+                _ if cfg!(target_os = "macos") => return Err(failed("deploy/pins.json: macos.meter.image is missing")),
+                _ => String::new(),
+            },
+            desk_image: match (plat["desk_image"]["image"].as_str(), plat["desk_image"]["image_id"].as_str()) {
                 (Some(image), Some(id)) if crate::util::is_digest(id) => {
                     let pin =
-                        DeskImagePin { image: image_ref(image, "macos.desk_image.image")?, image_id: id.to_string() };
-                    // The index and the linux/arm64 config are different objects: one digest cannot be both.
+                        DeskImagePin { image: image_ref(image, &at("desk_image.image"))?, image_id: id.to_string() };
+                    // The index and this platform's config are different objects: one digest cannot be both.
                     if pin.index_digest() == pin.image_id {
-                        return Err(failed(
-                            "deploy/pins.json: macos.desk_image.image_id is the index digest, not the linux/arm64 \
-                             image's config digest",
-                        ));
+                        return Err(failed(format!(
+                            "deploy/pins.json: {} is the index digest, not the {} image's config digest",
+                            at("desk_image.image_id"),
+                            crate::runtime::docker::PLATFORM
+                        )));
                     }
                     Some(pin)
                 }
                 (None, None) => None,
-                _ => return Err(failed("deploy/pins.json: macos.desk_image is half pinned or not a content id")),
+                _ => {
+                    return Err(failed(format!(
+                        "deploy/pins.json: {} is half pinned or not a content id",
+                        at("desk_image")
+                    )))
+                }
             },
             openshell_version: version,
         })
@@ -360,7 +390,32 @@ pub fn check_macho_arm64(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The program equals its own pin and is an arm64 Mach-O.
+/// A 64-bit little-endian ELF executable for this machine's architecture: what systemd can start here.
+pub fn check_elf(bytes: &[u8]) -> Result<()> {
+    // e_machine: 62 is x86-64, 183 is AArch64. e_type 2 is an executable, 3 a position-independent one.
+    let machine: u16 = if ARCH == "aarch64" { 183 } else { 62 };
+    let ok = bytes.len() >= 20
+        && bytes[0..4] == *b"\x7fELF"
+        && bytes[4] == 2
+        && bytes[5] == 1
+        && matches!(u16::from_le_bytes([bytes[16], bytes[17]]), 2 | 3)
+        && u16::from_le_bytes([bytes[18], bytes[19]]) == machine;
+    if !ok {
+        return Err(refused(format!("the program is not a 64-bit {ARCH} ELF executable")));
+    }
+    Ok(())
+}
+
+/// This platform's program format: an arm64 Mach-O on a Mac, this architecture's ELF on Linux.
+pub fn check_program_format(bytes: &[u8]) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        check_macho_arm64(bytes)
+    } else {
+        check_elf(bytes)
+    }
+}
+
+/// The program equals its own pin and is this platform's executable format.
 pub fn verify_binary(pin: &Pinned, bytes: &[u8]) -> Result<()> {
     let got = sha256_hex(bytes);
     if got != pin.binary_sha256 {
@@ -369,7 +424,7 @@ pub fn verify_binary(pin: &Pinned, bytes: &[u8]) -> Result<()> {
             pin.binary, pin.binary_sha256
         )));
     }
-    check_macho_arm64(bytes)
+    check_program_format(bytes)
 }
 
 /// Downloads, verifies and stages one program in the developer's cache folder `staging` (0700), as the
@@ -410,7 +465,7 @@ pub fn stage(pin: &Pinned, staging: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn pin_for(program: &[u8], archive: &[u8]) -> Pinned {
@@ -428,6 +483,65 @@ mod tests {
         let mut b = vec![0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x02, 0, 0, 0];
         b.extend_from_slice(b"the rest of a program");
         b
+    }
+
+    /// The first bytes of an executable in this platform's format: arm64 Mach-O on a Mac, this architecture's ELF on
+    /// Linux.
+    pub(crate) fn native_header() -> Vec<u8> {
+        if cfg!(target_os = "macos") {
+            vec![0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x02, 0, 0, 0]
+        } else {
+            let machine: u16 = if ARCH == "aarch64" { 183 } else { 62 };
+            let mut b = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0];
+            b.extend_from_slice(&machine.to_le_bytes());
+            b
+        }
+    }
+
+    /// This platform's section of a parsed pins.json, to change in a test.
+    fn sec(p: &mut Value) -> &mut Value {
+        if cfg!(target_os = "macos") {
+            &mut p["macos"]
+        } else {
+            &mut p["linux"][ARCH]
+        }
+    }
+
+    /// The adapter's release asset on this platform.
+    fn adapter_asset() -> String {
+        if cfg!(target_os = "macos") {
+            "ekka-backend-aarch64-apple-darwin.tar.gz".into()
+        } else {
+            format!("ekka-backend-{ARCH}-unknown-linux-musl.tar.gz")
+        }
+    }
+
+    /// Docker's architecture name for this machine, and one that is not it.
+    fn docker_arch() -> (&'static str, &'static str) {
+        if ARCH == "aarch64" {
+            ("arm64", "amd64")
+        } else {
+            ("amd64", "arm64")
+        }
+    }
+
+    /// A program in this platform's format, for the archive tests.
+    fn native_program() -> Vec<u8> {
+        let mut b = native_header();
+        b.extend_from_slice(b"the rest of a program");
+        b
+    }
+
+    #[test]
+    fn an_elf_is_this_linux_machines_program_only_for_its_own_architecture() {
+        let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 62, 0];
+        assert!(check_elf(&elf).is_ok() == (ARCH == "x86_64"));
+        elf[18] = 183;
+        assert!(check_elf(&elf).is_ok() == (ARCH == "aarch64"));
+        elf[16] = 1; // a relocatable object, not a program
+        assert!(check_elf(&elf).is_err());
+        assert!(check_elf(b"\x7fELF").is_err());
+        assert!(check_elf(&macho()).is_err(), "a Mac program is never a Linux one");
     }
 
     fn targz(entries: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {
@@ -453,6 +567,36 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_embedded_pins_name_nvidias_linux_gateway_and_this_architectures_desk_image() {
+        let p = Pins::embedded().unwrap();
+        assert_eq!(p.gateway.release_asset, format!("openshell-gateway-{ARCH}-unknown-linux-gnu.tar.gz"));
+        assert!(p.gateway.archive_url.starts_with("https://github.com/NVIDIA/OpenShell/releases/download/v0.1.9/"));
+        let (archive, config) = if ARCH == "x86_64" {
+            (
+                "c32085d64ccef037121c0e87bee1a57d6e886d77f77bb8b260cb08f0a6cce6a3",
+                "sha256:dbcff46b6d06a99315dbd1ff29ebb953e2b9ceac4094e09eded4452551677075",
+            )
+        } else {
+            (
+                "a41701c2dc7ac1aba13b0d48678dcb95090055aa42a2103b2ae712fb79338b1a",
+                "sha256:c6964529d18e27f96213607d267446702790f99578803a6ca00fab109e566636",
+            )
+        };
+        assert_eq!(p.gateway.archive_sha256, archive);
+        assert!(p.adapter.is_none(), "the Linux adapter is not published yet; pin it when it is");
+        let desk = p.desk_image.as_ref().unwrap();
+        assert_eq!(
+            desk.image,
+            "ghcr.io/ekka-labs/ekka-desk@sha256:81ab2ca93a0ef7eae9ab51a3fc9207813d3d35af595c29521c020577c2b6ba1b",
+            "the same signed index as the Mac's"
+        );
+        assert_eq!(desk.image_id, config, "this architecture's config");
+        assert_eq!(p.meter_image, "", "a server has no meter");
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_embedded_pins_name_nvidias_darwin_gateway_in_full() {
         let p = Pins::embedded().unwrap();
@@ -477,7 +621,7 @@ mod tests {
 
     #[test]
     fn a_verified_archive_yields_its_program() {
-        let program = macho();
+        let program = native_program();
         let archive = targz(&[("openshell-gateway", &program, tar::EntryType::Regular)]);
         let pin = pin_for(&program, &archive);
         verify_archive(&pin, &archive, &sums(&pin)).unwrap();
@@ -487,7 +631,7 @@ mod tests {
 
     #[test]
     fn a_swapped_byte_in_the_archive_is_refused() {
-        let program = macho();
+        let program = native_program();
         let archive = targz(&[("openshell-gateway", &program, tar::EntryType::Regular)]);
         let pin = pin_for(&program, &archive);
         let mut swapped = archive.clone();
@@ -499,7 +643,7 @@ mod tests {
 
     #[test]
     fn a_swapped_byte_in_the_program_is_refused() {
-        let program = macho();
+        let program = native_program();
         let archive = targz(&[("openshell-gateway", &program, tar::EntryType::Regular)]);
         let pin = pin_for(&program, &archive);
         let mut swapped = program.clone();
@@ -510,7 +654,7 @@ mod tests {
 
     #[test]
     fn the_publishers_entry_must_agree_with_the_pin() {
-        let program = macho();
+        let program = native_program();
         let archive = targz(&[("openshell-gateway", &program, tar::EntryType::Regular)]);
         let pin = pin_for(&program, &archive);
         let other = format!("{}  {}\n", "2".repeat(64), pin.release_asset);
@@ -525,7 +669,7 @@ mod tests {
 
     #[test]
     fn an_archive_holding_anything_but_the_program_is_refused() {
-        let p = macho();
+        let p = native_program();
         for bad in [
             targz(&[("openshell-gateway", &p, tar::EntryType::Regular), ("extra", b"x", tar::EntryType::Regular)]),
             targz(&[("openshell-gateway", b"", tar::EntryType::Symlink)]),
@@ -550,16 +694,16 @@ mod tests {
     #[test]
     fn a_half_pinned_adapter_is_refused() {
         let mut p: Value = serde_json::from_str(kit::PINS_JSON).unwrap();
-        p["macos"]["ekka_backend"]["version"] = "0.2.0".into();
+        sec(&mut p)["ekka_backend"]["version"] = "0.2.0".into();
         assert!(Pins::parse(&p.to_string()).is_err());
-        p["macos"]["ekka_backend"]["archive_sha256"] = "a".repeat(64).into();
-        p["macos"]["ekka_backend"]["binary_sha256"] = "b".repeat(64).into();
+        sec(&mut p)["ekka_backend"]["archive_sha256"] = "a".repeat(64).into();
+        sec(&mut p)["ekka_backend"]["binary_sha256"] = "b".repeat(64).into();
         let pins = Pins::parse(&p.to_string()).unwrap();
         let a = pins.adapter.clone().unwrap();
         assert_eq!(pins.adapter_version.as_deref(), Some("0.2.0"));
         assert_eq!(
             a.archive_url,
-            "https://github.com/ekka-labs/ekka-backend/releases/download/v0.2.0/ekka-backend-aarch64-apple-darwin.tar.gz"
+            format!("https://github.com/ekka-labs/ekka-backend/releases/download/v0.2.0/{}", adapter_asset())
         );
         assert_ne!(pins.release_id(), Pins::embedded().unwrap().release_id(), "a new pin makes a new release");
     }
@@ -579,19 +723,19 @@ mod tests {
     #[test]
     fn a_pinned_desk_image_is_parsed_and_its_index_and_config_are_never_one_digest() {
         let mut p: Value = serde_json::from_str(kit::PINS_JSON).unwrap();
-        p["macos"]["desk_image"]["image"] = format!("ghcr.io/ekka-labs/ekka-desk:v1.2.3@{INDEX}").into();
-        p["macos"]["desk_image"]["image_id"] = Value::Null;
+        sec(&mut p)["desk_image"]["image"] = format!("ghcr.io/ekka-labs/ekka-desk:v1.2.3@{INDEX}").into();
+        sec(&mut p)["desk_image"]["image_id"] = Value::Null;
         assert!(Pins::parse(&p.to_string()).is_err(), "half pinned");
-        p["macos"]["desk_image"]["image"] = Value::Null;
+        sec(&mut p)["desk_image"]["image"] = Value::Null;
         assert!(Pins::parse(&p.to_string()).unwrap().desk_image.is_none(), "nothing pinned: desks wait");
-        p["macos"]["desk_image"]["image"] = format!("ghcr.io/ekka-labs/ekka-desk:v1.2.3@{INDEX}").into();
-        p["macos"]["desk_image"]["image_id"] = CONFIG.into();
+        sec(&mut p)["desk_image"]["image"] = format!("ghcr.io/ekka-labs/ekka-desk:v1.2.3@{INDEX}").into();
+        sec(&mut p)["desk_image"]["image_id"] = CONFIG.into();
         let pin = Pins::parse(&p.to_string()).unwrap().desk_image.unwrap();
         assert_eq!(pin, desk_pin(), "the tag beside the digest is dropped");
         assert_eq!(pin.index_digest(), INDEX);
-        p["macos"]["desk_image"]["image_id"] = INDEX.into();
+        sec(&mut p)["desk_image"]["image_id"] = INDEX.into();
         assert!(Pins::parse(&p.to_string()).is_err(), "the index digest is not the config's");
-        p["macos"]["desk_image"]["image_id"] = "ekka-desk:local".into();
+        sec(&mut p)["desk_image"]["image_id"] = "ekka-desk:local".into();
         assert!(Pins::parse(&p.to_string()).is_err(), "a name is not a content id");
     }
 
@@ -599,23 +743,24 @@ mod tests {
     fn the_pulled_desk_image_is_accepted_by_either_store_and_only_as_the_pinned_one() {
         let pin = desk_pin();
         let held = [pin.image.as_str()];
+        let (arch, other_arch) = docker_arch();
         // Docker's containerd store names an image pulled by an index by the index; the classic store by its config.
-        assert_eq!(pin.check_pulled(&inspect(INDEX, &held, "linux", "arm64")).unwrap(), INDEX);
-        assert_eq!(pin.check_pulled(&inspect(CONFIG, &held, "linux", "arm64")).unwrap(), CONFIG);
+        assert_eq!(pin.check_pulled(&inspect(INDEX, &held, "linux", arch)).unwrap(), INDEX);
+        assert_eq!(pin.check_pulled(&inspect(CONFIG, &held, "linux", arch)).unwrap(), CONFIG);
         // Any other id: a swapped image, or one built on this Mac.
         let other = format!("sha256:{}", "3".repeat(64));
-        assert!(pin.check_pulled(&inspect(&other, &held, "linux", "arm64")).is_err());
-        assert!(pin.check_pulled(&inspect("", &held, "linux", "arm64")).is_err());
+        assert!(pin.check_pulled(&inspect(&other, &held, "linux", arch)).is_err());
+        assert!(pin.check_pulled(&inspect("", &held, "linux", arch)).is_err());
         assert!(pin
-            .check_pulled(&serde_json::json!({"RepoDigests": held, "Os": "linux", "Architecture": "arm64"}))
+            .check_pulled(&serde_json::json!({"RepoDigests": held, "Os": "linux", "Architecture": arch}))
             .is_err());
         // Not held under the pinned repository and index digest.
         let elsewhere = format!("ghcr.io/example/desk@{INDEX}");
-        assert!(pin.check_pulled(&inspect(INDEX, &[elsewhere.as_str()], "linux", "arm64")).is_err());
-        assert!(pin.check_pulled(&inspect(INDEX, &[], "linux", "arm64")).is_err());
-        assert!(pin.check_pulled(&serde_json::json!({"Id": INDEX, "Os": "linux", "Architecture": "arm64"})).is_err());
+        assert!(pin.check_pulled(&inspect(INDEX, &[elsewhere.as_str()], "linux", arch)).is_err());
+        assert!(pin.check_pulled(&inspect(INDEX, &[], "linux", arch)).is_err());
+        assert!(pin.check_pulled(&serde_json::json!({"Id": INDEX, "Os": "linux", "Architecture": arch})).is_err());
         // Another platform.
-        assert!(pin.check_pulled(&inspect(CONFIG, &held, "linux", "amd64")).is_err());
+        assert!(pin.check_pulled(&inspect(CONFIG, &held, "linux", other_arch)).is_err());
         assert!(pin.check_pulled(&inspect(CONFIG, &held, "", "")).is_err());
     }
 
@@ -633,9 +778,9 @@ mod tests {
         assert!(signin_support(Some("0.3.0-rc.1"), Some("0.3.0")).is_err(), "a pre-release is not a release");
         assert!(signin_support(None, Some("0.3.0")).is_err());
         let mut p: Value = serde_json::from_str(kit::PINS_JSON).unwrap();
-        p["macos"]["ekka_backend"]["version"] = "v0.2".into();
-        p["macos"]["ekka_backend"]["archive_sha256"] = "a".repeat(64).into();
-        p["macos"]["ekka_backend"]["binary_sha256"] = "b".repeat(64).into();
+        sec(&mut p)["ekka_backend"]["version"] = "v0.2".into();
+        sec(&mut p)["ekka_backend"]["archive_sha256"] = "a".repeat(64).into();
+        sec(&mut p)["ekka_backend"]["binary_sha256"] = "b".repeat(64).into();
         assert!(Pins::parse(&p.to_string()).is_err(), "a pinned adapter's version must be comparable");
     }
 

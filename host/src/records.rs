@@ -18,7 +18,10 @@ use crate::release::DeskImagePin;
 use crate::util::is_digest;
 
 /// Where the records live on a Mac, by their real path.
+#[cfg(target_os = "macos")]
 pub const RECORDS_DIR: &str = "/private/var/lib/ekka-agent-desks/backend";
+#[cfg(target_os = "linux")]
+pub const RECORDS_DIR: &str = "/var/lib/ekka-agent-desks/backend";
 pub const BASELINE: &str = "baseline-policy.json";
 pub const IMAGE: &str = "desk-image.json";
 pub const CEILING: &str = "provider-ceiling.json";
@@ -32,7 +35,7 @@ pub struct Resources {
     pub max_memory_mib: u64,
 }
 
-/// The most one desk may ever be given on a developer Mac, compiled in and enforced by the root step: a request
+/// The most one desk may ever be given, compiled in and enforced by the root step: a request
 /// above these is refused, whatever the VM has.
 pub const MAX_DESK_CPU_MILLICORES: u64 = 8_000;
 pub const MAX_DESK_MEMORY_MIB: u64 = 16_384;
@@ -40,26 +43,22 @@ pub const MAX_DESK_MEMORY_MIB: u64 = 16_384;
 impl Resources {
     pub fn check(&self) -> Result<()> {
         if !(100..=MAX_DESK_CPU_MILLICORES).contains(&self.max_cpu_millicores) {
-            return Err(refused(format!(
-                "the desk CPU ceiling must be 100 to {MAX_DESK_CPU_MILLICORES} millicores on a developer Mac"
-            )));
+            return Err(refused(format!("the desk CPU ceiling must be 100 to {MAX_DESK_CPU_MILLICORES} millicores")));
         }
         if !(256..=MAX_DESK_MEMORY_MIB).contains(&self.max_memory_mib) {
-            return Err(refused(format!(
-                "the desk memory ceiling must be 256 to {MAX_DESK_MEMORY_MIB} MiB on a developer Mac"
-            )));
+            return Err(refused(format!("the desk memory ceiling must be 256 to {MAX_DESK_MEMORY_MIB} MiB")));
         }
         Ok(())
     }
 
-    /// Half of what Docker's VM has, so one desk can never take the whole VM, and never above the compiled-in
+    /// Half of what Docker has (a Mac's VM, or a server itself), so one desk can never take all of it, and never above the compiled-in
     /// maxima.
     pub fn half_of(vm_cpus: u64, vm_memory_bytes: u64) -> Result<Self> {
         let r = Resources {
             max_cpu_millicores: (vm_cpus.saturating_mul(1000) / 2).min(MAX_DESK_CPU_MILLICORES),
             max_memory_mib: (vm_memory_bytes / (1024 * 1024) / 2).min(MAX_DESK_MEMORY_MIB),
         };
-        r.check().map_err(|e| refused(format!("Docker's VM is too small for one desk: {}", e.reason)))?;
+        r.check().map_err(|e| refused(format!("Docker has too little for one desk: {}", e.reason)))?;
         Ok(r)
     }
 
@@ -68,13 +67,13 @@ impl Resources {
         self.check()?;
         if self.max_cpu_millicores > vm_cpus.saturating_mul(1000) {
             return Err(refused(format!(
-                "the desk CPU ceiling ({} millicores) is more than Docker's VM has ({vm_cpus} CPUs)",
+                "the desk CPU ceiling ({} millicores) is more than Docker has ({vm_cpus} CPUs)",
                 self.max_cpu_millicores
             )));
         }
         if self.max_memory_mib > vm_memory_bytes / (1024 * 1024) {
             return Err(refused(format!(
-                "the desk memory ceiling ({} MiB) is more than Docker's VM has ({} MiB)",
+                "the desk memory ceiling ({} MiB) is more than Docker has ({} MiB)",
                 self.max_memory_mib,
                 vm_memory_bytes / (1024 * 1024)
             )));

@@ -35,7 +35,7 @@ use crate::bootstrap::{self, Desired, GatewayAdmin, Member, Pass, ProviderProfil
 use crate::error::{failed, refused, usage, Result};
 use crate::fsx::{self, Owner, Walk};
 use crate::net::FormPost;
-use crate::platform::macos::{self, Layout};
+use crate::platform::os::{self, Layout};
 use crate::registration;
 
 pub const RECORD: &str = "setup.json";
@@ -466,10 +466,13 @@ pub fn setup(
     out
 }
 
-/// `D/gateway`, the developer's own folder.
+/// The folder the setup record is kept in, the developer's own (`Layout::gateway_setup_dir`): `D/gateway` on a Mac,
+/// `D/run` on a Linux server, where the gateway's own folder is another user's.
 fn gateway_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
-    fsx::private_dir(&d_dir(l, owners)?, "gateway", &l.gateway_dir(), owners.dev.uid)?
-        .ok_or_else(|| refused(format!("{} is not there: run ekka-desk-host install", l.gateway_dir().display())))
+    let dir = l.gateway_setup_dir();
+    let name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| failed("the setup folder has no name"))?;
+    fsx::private_dir(&d_dir(l, owners)?, name, &dir, owners.dev.uid)?
+        .ok_or_else(|| refused(format!("{} is not there: run ekka-desk-host install", dir.display())))
 }
 
 /// Saves the record in `D/gateway/setup.json`, the developer's, 0600, atomically.
@@ -508,15 +511,17 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     if uid == 0 || rustix::process::geteuid().as_raw() == 0 {
         return Err(usage("run gateway-setup as yourself, not as root"));
     }
-    let user = macos::user_by_uid(uid)?;
+    let user = os::user_by_uid(uid)?;
     let l = Layout::system(uid, user.home.clone());
-    let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev: Owner { uid, gid: user.gid } };
+    let dev = Owner { uid, gid: user.gid };
+    // The gateway's own folder and keys are never read here: only the developer's (`ekka`'s) and root's.
+    let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway: dev };
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     // Everything about this installation is checked before the authorization is read.
     let ctx = Context::load(&l, owners)?;
     let authorization = read_authorization(std::env::vars_os(), &mut std::io::stdin().lock(), terminal)?;
-    let ca = std::fs::read(l.tls_dir().join(macos::CA_CERT)).unwrap_or_default();
-    let addr = std::net::SocketAddr::from((crate::tls::GATEWAY_IP, macos::GATEWAY_PORT));
+    let ca = std::fs::read(l.tls_dir().join(os::CA_CERT)).unwrap_or_default();
+    let addr = std::net::SocketAddr::from((crate::tls::GATEWAY_IP, os::GATEWAY_PORT));
     // The gateway's admin API over TLS that trusts this installation's CA only, by the gateway's own name.
     let mut gateway: Box<dyn GatewayAdmin> =
         match crate::gateway_grpc::GatewayGrpc::new(&format!("https://{addr}"), &ca, crate::tls::GATEWAY_DNS) {
@@ -803,12 +808,12 @@ mod tests {
         let mut out = vec![serde_json::to_string(&run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw)).unwrap()];
         gw.fail_add_after = None;
         out.push(serde_json::to_string(&run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw)).unwrap());
-        out.push(std::fs::read_to_string(r.layout.gateway_dir().join(RECORD)).unwrap());
+        out.push(std::fs::read_to_string(r.layout.gateway_setup_dir().join(RECORD)).unwrap());
         for text in out {
             assert!(!text.contains(AUTH) && !text.contains("NEVER-SHOWN"), "{text}");
         }
         let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(r.layout.gateway_dir().join(RECORD)).unwrap().permissions(),
+            &std::fs::metadata(r.layout.gateway_setup_dir().join(RECORD)).unwrap().permissions(),
         );
         assert_eq!(mode & 0o777, 0o600);
     }

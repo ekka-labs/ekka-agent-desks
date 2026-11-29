@@ -23,7 +23,7 @@ use crate::fsx::Owner;
 use crate::identity::{self, Profile};
 use crate::local_build::{self, LocalBuild};
 use crate::meter;
-use crate::platform::macos::{self, Layout, ServiceInputs, LABEL_BACKEND, LABEL_ENCLAVE, LABEL_GATEWAY};
+use crate::platform::os::{self, Layout, ServiceInputs, LABEL_BACKEND, LABEL_ENCLAVE, LABEL_GATEWAY};
 use crate::records::Resources;
 use crate::registration::{finish, gateway_action, GatewayAction, Launchd, Registration, RestartPending};
 use crate::release::{self, Pins};
@@ -46,6 +46,8 @@ pub struct Args {
     pub rotate_adapter_key: bool,
     /// A folder holding `local-build.json`: a developer's own builds in place of releases, `--env dev` only.
     pub local_build: Option<PathBuf>,
+    /// Linux only: stop after the machine part (no `ekka desk setup`).
+    pub no_setup: bool,
 }
 
 /// What an install did and what it still waits for.
@@ -78,17 +80,17 @@ struct GatewayLaunchd {
 }
 
 impl Launchd for GatewayLaunchd {
-    fn state(&self) -> macos::ServiceState {
-        macos::service_state(self.uid, LABEL_GATEWAY)
+    fn state(&self) -> os::ServiceState {
+        os::service_state(self.uid, LABEL_GATEWAY)
     }
     fn restart(&self) -> Result<()> {
-        macos::kickstart(self.uid, LABEL_GATEWAY)
+        os::kickstart(self.uid, LABEL_GATEWAY)
     }
     fn start(&self) -> Result<()> {
-        macos::bootstrap(self.uid, LABEL_GATEWAY, &self.plist, false)
+        os::bootstrap(self.uid, LABEL_GATEWAY, &self.plist, false)
     }
     fn stop(&self) -> Result<()> {
-        macos::bootout(self.uid, LABEL_GATEWAY)
+        os::bootout(self.uid, LABEL_GATEWAY)
     }
 }
 
@@ -143,13 +145,16 @@ pub fn no_desk_limits(vm: Option<(u64, u64)>) -> String {
 /// The per-desk CPU and memory ceiling for `profile`. The developer-native profile has none in this release: the
 /// adapter and the runner cannot apply one on a Mac yet (no cgroup files to read limits back from), so a limit would
 /// only make every desk refuse. Asking for one there is refused, saying so; a later release adds it.
+/// The profile with no desk limit in this release: a developer's Mac. A server's profile always has one.
+const DEVELOPER_PROFILE: &str = "developer-native";
+
 pub fn desk_limits(
     profile: &str,
     cpu_millicores: Option<u64>,
     memory_mib: Option<u64>,
     info: &crate::runtime::docker::Info,
 ) -> Result<Option<Resources>> {
-    if profile == crate::binding::PROFILE {
+    if profile == DEVELOPER_PROFILE {
         if cpu_millicores.is_some() || memory_mib.is_some() {
             return Err(usage(format!(
                 "{}. --desk-cpu-millicores and --desk-memory-mib are not taken on a developer's Mac; a later release \
@@ -170,6 +175,103 @@ pub fn desk_limits(
     }
 }
 
+/// The identity profile: the one named, or on a Linux server its fixed place, `D/run/identity-profile.json`,
+/// made on the first install with only this organization in it. It is the `ekka` service user's (0600): `ekka desk
+/// setup`, run as that user, writes Govern's registration answer into it.
+fn identity_profile_path(args: &Args, user: &os::User) -> Result<PathBuf> {
+    if !args.identity_profile.as_os_str().is_empty() {
+        return Ok(args.identity_profile.clone());
+    }
+    if cfg!(target_os = "macos") {
+        return Err(usage("install needs --identity-profile <file>"));
+    }
+    let l = Layout::system(user.uid, user.home.clone());
+    let path = l.run_dir().join("identity-profile.json");
+    if std::fs::symlink_metadata(&path).is_err() {
+        let run = l.run_dir();
+        std::fs::create_dir_all(&run).map_err(|e| failed(format!("making {}: {e}", run.display())))?;
+        let owner = Owner { uid: user.uid, gid: user.gid };
+        let dir = crate::fsx::open_trusted_dir(&l.d(), &l.top, 0, Some(0o755))?;
+        crate::fsx::ensure_dir(&dir, "run", 0o700, owner, &run.display().to_string())?;
+        let body = serde_json::json!({"schema": identity::SCHEMA, "org": args.org});
+        let mut bytes = serde_json::to_vec_pretty(&body).map_err(|e| failed(e.to_string()))?;
+        bytes.push(b'\n');
+        let rfd = crate::fsx::open_trusted_dir(&run, &l.top, user.uid, None)?;
+        crate::fsx::create_at(&rfd, "identity-profile.json", &bytes, 0o600, owner)?;
+        say(format!("made {} for organization {}", path.display(), args.org));
+    }
+    Ok(path)
+}
+
+/// On a Linux server: publishes the backend file a person on this server passes to `ekka desk backend set`, from
+/// the one `ekka desk setup` wrote in the Enclave's home, as root's world-readable copy. Root publishes only a file
+/// that names this installation's own gateway: its address, CA, TLS name and workspace, and the issuer and audience
+/// of the registration install just verified. Anything else is refused, so the service user's file can never point
+/// people at another gateway. Nothing is published before setup has written it.
+#[cfg(target_os = "linux")]
+fn publish_person_backend(l: &Layout, env: &str, gateway: Option<&crate::identity::Gateway>) -> Result<Option<String>> {
+    let home = if env == "prod" { l.enclave_home() } else { l.enclave_home().join(env) };
+    let src = home.join("openshell/backend.json");
+    if std::fs::symlink_metadata(&src).is_err() {
+        return Ok(None);
+    }
+    let Some(gateway) = gateway else {
+        return Err(refused("this installation is not registered yet, so nothing is published"));
+    };
+    let bytes = crate::fsx::read_regular(crate::fsx::open_owned_path(&src, l.uid)?, "backend.json", 64 * 1024)?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| refused(format!("{} is not JSON", src.display())))?;
+    let ca = l.tls_dir().join("ca.crt").display().to_string();
+    let endpoint = crate::registration::gateway_endpoint();
+    let checks = [
+        (v["sign_in"] == "ekka_pass", "it is not a desk-pass backend"),
+        (v["url"] == endpoint.as_str(), "it names another gateway address"),
+        (v["ca_pem_path"] == ca.as_str(), "it names another CA"),
+        (v["tls_domain"] == crate::registration::GATEWAY_TLS_DOMAIN, "it names another TLS name"),
+        (v["workspace"] == crate::registration::GATEWAY_WORKSPACE, "it names another workspace"),
+        (v["oidc"]["issuer"] == gateway.issuer.as_str(), "it names another issuer"),
+        (v["oidc"]["audience"] == gateway.audience.as_str(), "it names another gateway's audience"),
+    ];
+    if let Some((_, why)) = checks.iter().find(|(ok, _)| !ok) {
+        return Err(refused(format!("{}: {why}; nothing was published. Run install again", src.display())));
+    }
+    let dest = l.person_backend();
+    let dir = dest.parent().ok_or_else(|| failed("the backend file has no folder"))?;
+    let dfd = crate::fsx::open_trusted_dir(dir, &l.top, 0, Some(0o755))?;
+    let root = Owner { uid: 0, gid: 0 };
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("backend.json");
+    Ok((crate::fsx::write_at(&dfd, name, &bytes, 0o644, root)? == crate::fsx::Wrote::Changed)
+        .then(|| format!("wrote {} for people on this server", dest.display())))
+}
+
+/// Whose files a local build may be on a Linux server: root's or the administrator's who ran sudo (`SUDO_UID`). On a
+/// Mac, the developer's own.
+fn local_owner(user: &os::User) -> u32 {
+    if cfg!(target_os = "linux") {
+        std::env::var("SUDO_UID").ok().and_then(|u| u.parse().ok()).unwrap_or(0)
+    } else {
+        user.uid
+    }
+}
+
+/// The root step. On a Mac: once, through sudo, for the files root owns. On a Linux server install already runs as
+/// root, so the same step runs here, with the same plan and the same checks.
+#[cfg(target_os = "linux")]
+fn root_step(plan: &RootPlan, l: &Layout, owners: Owners, pins: &Pins, roots: &[u8]) -> Result<Vec<String>> {
+    let mut ctx = Ctx::apply();
+    let result = apply::root_apply(plan, l, owners, pins, roots, &mut ctx);
+    result.map(|_| ctx.changes)
+}
+
+#[cfg(target_os = "macos")]
+fn root_step(plan: &RootPlan, _l: &Layout, _owners: Owners, _pins: &Pins, _roots: &[u8]) -> Result<Vec<String>> {
+    let plan_json = serde_json::to_vec(plan).map_err(|e| failed(e.to_string()))?;
+    let done = os::run_elevated(&plan_json)?;
+    let done: serde_json::Value =
+        serde_json::from_slice(&done).map_err(|_| failed("the root step did not report what it did"))?;
+    Ok(done["changes"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(str::to_string).collect())
+}
+
 pub fn run(args: &Args) -> Result<Outcome> {
     let mut out = Outcome::default();
     // A local build is for dev only: refused for any other environment before anything else is read or changed.
@@ -180,17 +282,21 @@ pub fn run(args: &Args) -> Result<Outcome> {
     // Before anything else: the program that will ask for the password is the root-owned copy, and nothing the
     // developer's processes can change.
     let exe = std::env::current_exe().map_err(|e| failed(format!("finding this program: {e}")))?;
-    macos::trusted_self(&exe, Path::new(macos::HOST_BINARY), Path::new("/"), 0)?;
-    let user = macos::developer()?;
+    os::trusted_self(&exe, Path::new(os::HOST_BINARY), Path::new("/"), 0)?;
+    // A Linux server's two service users, made once (a Mac runs everything as the developer: nothing to make).
+    out.changes.extend(os::ensure_service_users()?);
+    let user = os::developer()?;
+    let or = |given: &str, default: &str| if given.is_empty() { default.to_string() } else { given.to_string() };
     let want = Want {
         org: args.org.clone(),
         uid: user.uid,
         env: args.env.clone(),
-        profile: args.profile.clone(),
-        runtime: args.runtime.clone(),
+        profile: or(&args.profile, os::PROFILE),
+        runtime: or(&args.runtime, os::RUNTIME),
     };
     want.check()?;
-    let profile = Profile::load(&args.identity_profile)?;
+    let identity_profile = identity_profile_path(args, &user)?;
+    let profile = Profile::load(&identity_profile)?;
     if profile.org != want.org {
         return Err(refused(format!(
             "the identity profile is for organization {}, not --org {}; nothing was changed",
@@ -250,15 +356,17 @@ pub fn run(args: &Args) -> Result<Outcome> {
             v
         }
     };
+    let ekka_sha256 = ekka.sha256.clone();
     let ekka = ekka.path;
     say(format!("the gateway trusts sign-in from {} only", identity::issuer(&want.env, &want.org)?));
 
-    println!("== Docker Desktop");
+    println!("== Docker");
     let docker = Docker::new(&l.docker_socket());
     docker.ping()?;
     let info = docker.info()?;
-    if info.os_type != "linux" || info.arch != "aarch64" {
-        return Err(refused(format!("Docker's VM is {}/{}; desks need linux/aarch64", info.os_type, info.arch)));
+    let arch = crate::runtime::docker::ENGINE_ARCH;
+    if info.os_type != "linux" || info.arch != arch {
+        return Err(refused(format!("Docker is {}/{}; desks here need linux/{arch}", info.os_type, info.arch)));
     }
     say(format!(
         "{} {}, {} CPUs, {} MiB",
@@ -267,9 +375,14 @@ pub fn run(args: &Args) -> Result<Outcome> {
         info.cpus,
         info.memory_bytes >> 20
     ));
-    // A developer's Mac sets no CPU or memory limit for a desk in this release (`desk_limits`).
+    // A developer's Mac sets no CPU or memory limit for a desk in this release; a server sets one (`desk_limits`).
     let resources = desk_limits(&want.profile, args.cpu_millicores, args.memory_mib, &info)?;
-    say(no_desk_limits(Some((info.cpus, info.memory_bytes >> 20))));
+    match &resources {
+        None => say(no_desk_limits(Some((info.cpus, info.memory_bytes >> 20)))),
+        Some(r) => {
+            say(format!("each desk may use at most {} millicores and {} MiB", r.max_cpu_millicores, r.max_memory_mib))
+        }
+    }
 
     println!("== verified downloads");
     let pins = Pins::embedded()?.with_local(local.as_ref());
@@ -281,7 +394,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
         // A local adapter is checked here, read as root will read it, before anything changes; root hashes it again.
         Some(pin) if pins.adapter_local => {
             let path = PathBuf::from(&local.as_ref().and_then(|lb| lb.ekka_backend.as_ref()).expect("local").path);
-            let fd = crate::fsx::open_owned_path(&path, user.uid)?;
+            let fd = crate::fsx::open_owned_path(&path, local_owner(&user))?;
             release::verify_binary(pin, &crate::fsx::read_regular(fd, &pin.binary, 256 * 1024 * 1024)?)
                 .map_err(|e| refused(format!("the local adapter {}: {}", path.display(), e.reason)))?;
             say(format!("the backend adapter {}: {}", path.display(), local_build::LOUD));
@@ -357,7 +470,18 @@ pub fn run(args: &Args) -> Result<Outcome> {
     };
 
     println!("== what root owns");
-    let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev: Owner { uid: user.uid, gid: user.gid } };
+    let dev = Owner { uid: user.uid, gid: user.gid };
+    #[cfg(target_os = "linux")]
+    let gateway = os::gateway_user().map(|g| Owner { uid: g.uid, gid: g.gid })?;
+    #[cfg(target_os = "macos")]
+    let gateway = dev;
+    let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway };
+    // A Linux server's `ekka` is installed with the release, for every person and the Enclave alike.
+    let ekka_program = cfg!(target_os = "linux").then(|| apply::EkkaProgram {
+        path: ekka.clone(),
+        sha256: ekka_sha256.clone(),
+        owner_uid: local_owner(&user),
+    });
     let plan = RootPlan {
         schema: PLAN_SCHEMA.into(),
         want: want.clone(),
@@ -371,25 +495,24 @@ pub fn run(args: &Args) -> Result<Outcome> {
         rotate_adapter_key: args.rotate_adapter_key,
         local_build: local.clone(),
         desk_image_id,
+        ekka: ekka_program,
+        local_owner: Some(local_owner(&user)).filter(|_| cfg!(target_os = "linux")),
     };
     let roots = std::fs::read(crate::net::system_roots_path())
         .map_err(|e| failed(format!("reading the system's public roots: {e}")))?;
+    let release_before = std::fs::read_link(l.opt().join("current")).ok();
     let mut check = Ctx::check();
     apply::root_apply(&plan, &l, owners, &pins, &roots, &mut check)?;
     if check.changes.is_empty() {
-        say("nothing root owns needs to change: no password asked");
+        say("nothing root owns needs to change");
     } else {
         for c in &check.changes {
             say(format!("to do as root: {c}"));
         }
-        let plan_json = serde_json::to_vec(&plan).map_err(|e| failed(e.to_string()))?;
-        let done = macos::run_elevated(&plan_json)?;
-        let done: serde_json::Value =
-            serde_json::from_slice(&done).map_err(|_| failed("the root step did not report what it did"))?;
-        for c in done["changes"].as_array().into_iter().flatten().filter_map(|c| c.as_str()) {
-            out.changes.push(c.to_string());
-        }
+        out.changes.extend(root_step(&plan, &l, owners, &pins, &roots)?);
     }
+    // A new release (a new gateway, adapter or ekka) is started on: every service restarts onto it below.
+    let release_changed = std::fs::read_link(l.opt().join("current")).ok() != release_before;
     let binding = Binding::read(&l.binding())?.ok_or_else(|| failed("the root step left no binding"))?;
     // The same check root made: only this installation's registration makes a gateway.
     let registered = match registration.as_ref().map(|r| r.verify(&binding)) {
@@ -400,8 +523,8 @@ pub fn run(args: &Args) -> Result<Outcome> {
         }
         None => {
             out.pending.push(
-                "the gateway: not registered yet. Register it (ekka desk setup --this-mac), put Govern's answer in \
-                 the identity profile's registration, then run install again"
+                "the gateway: not registered yet. Register it (ekka desk setup), which puts Govern's answer in the \
+                 identity profile, then run install again"
                     .into(),
             );
             false
@@ -426,14 +549,16 @@ pub fn run(args: &Args) -> Result<Outcome> {
     // The adapter reads its configuration once, when it starts.
     let adapter_config_changed = out.changes.iter().any(|c| c.contains(&l.adapter_config().display().to_string()));
 
-    println!("== the services, in your login session");
-    let public = std::fs::read_to_string(l.jwt_dir().join(macos::JWT_PUBLIC))
+    println!("== the services");
+    let public = std::fs::read_to_string(l.jwt_dir().join(os::JWT_PUBLIC))
         .map_err(|e| failed(format!("reading the gateway's public token key: {e}")))?;
     let key_b64 = tls::public_b64_of_pem(&public)?;
     std::fs::create_dir_all(l.logs()).map_err(|e| failed(format!("making {}: {e}", l.logs().display())))?;
     std::fs::set_permissions(l.logs(), std::fs::Permissions::from_mode(0o700)).ok();
+    // The Enclave runs the installed `ekka` on a Linux server, the developer's verified one on a Mac.
+    let enclave_ekka = if cfg!(target_os = "linux") { l.current_bin("ekka") } else { ekka.clone() };
     let inputs = ServiceInputs {
-        ekka: &ekka,
+        ekka: &enclave_ekka,
         env: &want.env,
         gateway_key_b64: &key_b64,
         installation_id: &binding.installation_id,
@@ -441,14 +566,14 @@ pub fn run(args: &Args) -> Result<Outcome> {
     // A restart (or stop) the root step asked for, now or in an earlier install that did not finish it.
     let marker = l.run_dir().join(crate::registration::RESTART_PENDING);
     let mut pending: Option<RestartPending> = read_pending(&marker, user.uid)?;
-    let mut agents = vec![macos::enclave_agent(&l, &inputs)];
+    let mut agents = vec![os::enclave_agent(&l, &inputs)];
     if registered {
-        agents.push(macos::gateway_agent(&l));
+        agents.push(os::gateway_agent(&l));
     } else {
         // Not registered, or not this installation's: never leave a gateway running on an old configuration.
         let launchd = GatewayLaunchd { uid: user.uid, plist: l.plist(LABEL_GATEWAY) };
         let stop = RestartPending::new(true, String::new());
-        if macos::service_state(user.uid, LABEL_GATEWAY).loaded || pending.is_some() {
+        if os::service_state(user.uid, LABEL_GATEWAY).loaded || pending.is_some() {
             if finish(&launchd, &stop, Duration::from_secs(30))? {
                 out.changes.push("stopped the gateway: it has no registration for this installation".into());
                 if let Some(p) = pending.take() {
@@ -468,15 +593,15 @@ pub fn run(args: &Args) -> Result<Outcome> {
         }
     }
     if plan.adapter.is_some() {
-        agents.push(macos::backend_agent(&l));
+        agents.push(os::backend_agent(&l));
     }
     let mut changed = BTreeMap::new();
     for a in &agents {
-        let c = macos::write_plist(&l.plist(a.label), &macos::render_plist(a))?;
+        let c = os::write_plist(&l.plist(a.label), &os::render_plist(a))?;
         if c {
             out.changes.push(format!("wrote {}", l.plist(a.label).display()));
         }
-        changed.insert(a.label, c);
+        changed.insert(a.label, c || release_changed);
     }
     // Desk jobs run when the Enclave's executor is set up for this installation's gateway. `ekka desk setup
     // --this-mac` writes that into enclave.env; read it back rather than assume either way.
@@ -489,7 +614,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
     out.pending.extend(desk_jobs_waiting(enclave.is_some(), executor_gateway, registered_gateway));
     if enclave.is_none() {
         out.pending.push(format!(
-            "the Enclave: not enrolled in {} yet. Enroll it (ekka desk setup --this-mac), then run install again",
+            "the Enclave: not enrolled in {} yet. Enroll it (ekka desk setup), then run install again",
             l.enclave_home().display()
         ));
     } else {
@@ -498,13 +623,13 @@ pub fn run(args: &Args) -> Result<Outcome> {
         let record = l.enclave_executor_record();
         let started_with = read_executor_record(&record);
         let now = executor.as_ref().map(|e| e.digest.as_str());
-        let loaded = macos::service_state(user.uid, LABEL_ENCLAVE).loaded;
+        let loaded = os::service_state(user.uid, LABEL_ENCLAVE).loaded;
         match enclave_action(loaded, changed[LABEL_ENCLAVE], started_with.as_deref(), now) {
             EnclaveAction::Start => {
-                macos::bootstrap(user.uid, LABEL_ENCLAVE, &l.plist(LABEL_ENCLAVE), changed[LABEL_ENCLAVE])?
+                os::bootstrap(user.uid, LABEL_ENCLAVE, &l.plist(LABEL_ENCLAVE), changed[LABEL_ENCLAVE])?
             }
             EnclaveAction::Restart => {
-                macos::kickstart(user.uid, LABEL_ENCLAVE)?;
+                os::kickstart(user.uid, LABEL_ENCLAVE)?;
                 out.changes.push("restarted the Enclave: its executor settings in enclave.env changed".into());
             }
             EnclaveAction::Keep => {}
@@ -529,13 +654,13 @@ pub fn run(args: &Args) -> Result<Outcome> {
             ));
         } else if registered {
             say("the Enclave's interceptor answers");
-            let loaded = macos::service_state(user.uid, LABEL_GATEWAY).loaded;
+            let loaded = os::service_state(user.uid, LABEL_GATEWAY).loaded;
             match gateway_action(true, loaded, changed[LABEL_GATEWAY], pending.is_some()) {
                 GatewayAction::Start => {
-                    macos::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), changed[LABEL_GATEWAY])?;
+                    os::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), changed[LABEL_GATEWAY])?;
                     if pending.is_some()
                         && wait_for("the gateway", Duration::from_secs(30), || {
-                            macos::service_state(user.uid, LABEL_GATEWAY).running
+                            os::service_state(user.uid, LABEL_GATEWAY).running
                         })
                     {
                         let p = pending.take().expect("checked just above");
@@ -562,13 +687,13 @@ pub fn run(args: &Args) -> Result<Outcome> {
                 out.pending
                     .push("the gateway: launchd did not confirm its restart; install finishes it next time".into());
             }
-            let ca = std::fs::read(l.tls_dir().join(macos::CA_CERT)).unwrap_or_default();
-            let addr = std::net::SocketAddr::from((tls::GATEWAY_IP, macos::GATEWAY_PORT));
+            let ca = std::fs::read(l.tls_dir().join(os::CA_CERT)).unwrap_or_default();
+            let addr = std::net::SocketAddr::from((tls::GATEWAY_IP, os::GATEWAY_PORT));
             if wait_for("the gateway", Duration::from_secs(60), || tls::probe(addr, tls::GATEWAY_DNS, &ca).is_ok()) {
                 say("the gateway answers with verified TLS on 127.0.0.1");
                 if plan.adapter.is_some() {
                     let again = changed[LABEL_BACKEND] || adapter_config_changed;
-                    macos::bootstrap(user.uid, LABEL_BACKEND, &l.plist(LABEL_BACKEND), again)?;
+                    os::bootstrap(user.uid, LABEL_BACKEND, &l.plist(LABEL_BACKEND), again)?;
                 }
             } else {
                 out.pending.push(format!("the gateway did not answer; see {}", l.logs().join("gateway.log").display()));
@@ -576,16 +701,25 @@ pub fn run(args: &Args) -> Result<Outcome> {
         }
     }
 
-    println!("== the memory meter");
-    out.changes.extend(meter::replace(&docker, &pins.meter_image)?);
-    say(format!("a fresh {} runs on your Docker Desktop", meter::NAME));
+    if cfg!(target_os = "macos") {
+        println!("== the memory meter");
+        out.changes.extend(meter::replace(&docker, &pins.meter_image)?);
+        say(format!("a fresh {} runs on your Docker Desktop", meter::NAME));
+    }
+
+    #[cfg(target_os = "linux")]
+    match publish_person_backend(&l, &want.env, registration.as_ref().and_then(|r| r.verify(&binding).ok()).as_ref()) {
+        Ok(Some(c)) => out.changes.push(c),
+        Ok(None) => {}
+        Err(e) => out.pending.push(format!("the desk backend file for people on this server: {}", e.reason)),
+    }
 
     println!("== the gateway's one-time setup");
     match crate::gateway_setup::check(&l, owners) {
         Ok(()) => say("done: the gateway read back the desks workspace, its two members and every profile"),
         Err(why) => out.pending.push(format!(
-            "the gateway's one-time setup: {why}. ekka desk setup --this-mac opens a one-time authorization at Govern \
-             and passes it to ekka-desk-host gateway-setup on stdin"
+            "the gateway's one-time setup: {why}. ekka desk setup opens a one-time authorization at Govern and passes \
+             it to ekka-desk-host gateway-setup on stdin"
         )),
     }
     Ok(out)
@@ -760,12 +894,23 @@ mod tests {
 
     #[test]
     fn a_developer_mac_gets_no_desk_limit_and_asking_for_one_is_refused_plainly() {
-        assert_eq!(desk_limits(crate::binding::PROFILE, None, None, &vm()).unwrap(), None);
-        let e = desk_limits(crate::binding::PROFILE, Some(2000), Some(4096), &vm()).unwrap_err();
+        assert_eq!(desk_limits("developer-native", None, None, &vm()).unwrap(), None);
+        let e = desk_limits("developer-native", Some(2000), Some(4096), &vm()).unwrap_err();
         assert!(e.reason.contains("desks on this Mac have no CPU or memory limit of their own"), "{e}");
         assert!(e.reason.contains("(8 CPUs, 16384 MiB)") && e.reason.contains("a later release"), "{e}");
-        // The same shape stays for a profile that sets one.
-        assert!(desk_limits("server", None, None, &vm()).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_server_always_gets_a_desk_limit_half_of_the_machine_or_the_one_asked_for() {
+        // Half of 8 CPUs and 16 GiB when none is asked for, and a server's own profile is never limit-free.
+        let half = Resources { max_cpu_millicores: 4000, max_memory_mib: 8192 };
+        assert_eq!(desk_limits("server", None, None, &vm()).unwrap(), Some(half));
+        #[cfg(target_os = "linux")]
+        assert_eq!(desk_limits(crate::binding::PROFILE, None, None, &vm()).unwrap(), Some(half));
+        let asked = Resources { max_cpu_millicores: 2000, max_memory_mib: 4096 };
+        assert_eq!(desk_limits("server", Some(2000), Some(4096), &vm()).unwrap(), Some(asked));
+        assert!(desk_limits("server", Some(2000), None, &vm()).is_err(), "both or neither");
+        assert!(desk_limits("server", Some(9000), Some(4096), &vm()).is_err(), "more than the machine has");
     }
 
     #[test]

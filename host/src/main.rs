@@ -30,17 +30,47 @@ mod release;
 mod runtime;
 #[cfg(test)]
 mod schema_check;
+#[cfg(target_os = "linux")]
+mod server;
 mod sigstore;
 mod status;
 mod tls;
 mod util;
 
+#[cfg(target_os = "macos")]
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use error::{refused, usage, Error, Result};
 
+#[cfg(target_os = "linux")]
+const HELP: &str =
+    "ekka-desk-host: installs and checks one EKKA desk server on Linux. With `ekka`, it is one of the two
+programs an EKKA server runs: no shell script, no Python, no Compose.
+
+  sudo ekka-desk-host install --env <env> --org <tenant id> [--local-build <dir>] [--no-setup]
+      Installs everything, from a clean server with Docker Engine: two service users (ekka runs the Enclave and
+      the adapter; ekka-gateway runs NVIDIA's gateway and alone may use Docker), the programs by their pinned
+      sha256, the installation's CA, the records, and three confined systemd services. The gateway listens on
+      127.0.0.1 only. Then, as the ekka user, it signs you in once (a code and a link on this terminal), enrolls
+      the Enclave, registers the gateway with Govern, sets it up, and makes the desks agent, its plans, grants,
+      connection and first desk; then signs you out of that account. Run it again any time: it changes only what
+      differs. --no-setup stops after the machine part. --local-build <dir> (--env dev only) installs the builds
+      <dir>/local-build.json names, by their sha256.
+
+  ekka-desk-host status [--json]     what this server observes, with a reason for each failure (any user)
+  ekka-desk-host doctor [--json]     status, and live probes that change nothing
+  sudo ekka-desk-host uninstall [--purge]
+      Stops and removes the services and programs, keeping the Enclave, keys, gateway state and desks; --purge
+      removes those too, and the service users.
+  ekka-desk-host version
+
+A person on this server uses desks as themselves, never with sudo:
+  ekka login;  ekka desk backend set /etc/ekka-desk-host/backend.json;  ekka desk login --gateway <id>
+";
+
+#[cfg(target_os = "macos")]
 const HELP: &str = "ekka-desk-host: installs and checks one EKKA desk host (this release: a native Apple Silicon Mac).
 
   ekka-desk-host install --profile developer-native --runtime docker-desktop \\
@@ -93,16 +123,27 @@ fn parse_install(args: &[String]) -> Result<install::Args> {
             "--rotate-adapter-key" => a.rotate_adapter_key = true,
             "--local-build" => a.local_build = Some(PathBuf::from(value(args, &mut i, "--local-build")?)),
             "--raise-ceiling" => a.raise_ceiling = true,
+            "--no-setup" if cfg!(target_os = "linux") => a.no_setup = true,
             other => return Err(usage(format!("install does not take {other:?}"))),
         }
         i += 1;
     }
-    for (flag, v) in [("--profile", &a.profile), ("--runtime", &a.runtime), ("--env", &a.env), ("--org", &a.org)] {
+    // A Linux server has one profile and runtime and a fixed identity profile: only --env and --org are needed.
+    let required: &[(&str, &String)] = if cfg!(target_os = "linux") {
+        &[("--env", &a.env), ("--org", &a.org)]
+    } else {
+        &[("--profile", &a.profile), ("--runtime", &a.runtime), ("--env", &a.env), ("--org", &a.org)]
+    };
+    for (flag, v) in required {
         if v.is_empty() {
             return Err(usage(format!("install needs {flag}")));
         }
     }
-    a.identity_profile = identity.ok_or_else(|| usage("install needs --identity-profile <file>"))?;
+    a.identity_profile = match identity {
+        Some(p) => p,
+        None if cfg!(target_os = "linux") => PathBuf::new(),
+        None => return Err(usage("install needs --identity-profile <file>")),
+    };
     Ok(a)
 }
 
@@ -115,10 +156,50 @@ fn json_flag(args: &[String], cmd: &str) -> Result<bool> {
     }
 }
 
-fn developer_layout() -> Result<platform::macos::Layout> {
+#[cfg(target_os = "macos")]
+fn developer_layout() -> Result<platform::os::Layout> {
     let uid = rustix::process::getuid().as_raw();
-    let user = platform::macos::user_by_uid(uid)?;
-    Ok(platform::macos::Layout::system(uid, user.home))
+    let user = platform::os::user_by_uid(uid)?;
+    Ok(platform::os::Layout::system(uid, user.home))
+}
+
+/// A Linux server's layout, for any user: the service user's.
+#[cfg(target_os = "linux")]
+fn developer_layout() -> Result<platform::os::Layout> {
+    let user = platform::os::service_user()?;
+    Ok(platform::os::Layout::system(user.uid, user.home))
+}
+
+fn print_outcome(out: &install::Outcome) {
+    println!("== done");
+    for c in &out.changes {
+        println!("   changed: {c}");
+    }
+    if out.changes.is_empty() {
+        println!("   nothing changed");
+    }
+    for p in &out.pending {
+        println!("   waiting: {p}");
+    }
+}
+
+/// `install` on a Linux server: the machine part, then the EKKA part as the service user (`server::finish`), then the
+/// machine part once more so it reports the final state. Exit 0 when nothing waits.
+#[cfg(target_os = "linux")]
+fn install_server(a: &install::Args) -> Result<ExitCode> {
+    let out = install::run(a)?;
+    if !a.no_setup {
+        let user = platform::os::service_user()?;
+        let l = platform::os::Layout::system(user.uid, user.home.clone());
+        let profile = l.run_dir().join("identity-profile.json");
+        let mut again = || install::run(a).map(|o| print_outcome(&o));
+        server::finish(&l, &a.env, &a.org, &profile, &mut again)?;
+        let last = install::run(a)?;
+        print_outcome(&last);
+        return Ok(if last.pending.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(4) });
+    }
+    print_outcome(&out);
+    Ok(if out.pending.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(4) })
 }
 
 fn print_checks(ok: bool, checks: &[status::Check]) {
@@ -131,18 +212,20 @@ fn print_checks(ok: bool, checks: &[status::Check]) {
     println!("{}", if ok { "ready" } else { "not ready" });
 }
 
-/// The root step: only through `install`'s own sudo, for the developer who ran it.
+/// The root step: only through `install`'s own sudo, for the developer who ran it. A Linux server's install runs as
+/// root already and makes this step in-process: there is no separate root step to call.
+#[cfg(target_os = "linux")]
+fn apply_root() -> Result<()> {
+    Err(refused("the root step runs only as root, from install"))
+}
+
+#[cfg(target_os = "macos")]
 fn apply_root() -> Result<()> {
     if rustix::process::geteuid().as_raw() != 0 {
         return Err(refused("the root step runs only as root, from install"));
     }
     let exe = std::env::current_exe().map_err(|e| refused(format!("finding this program: {e}")))?;
-    platform::macos::trusted_self(
-        &exe,
-        std::path::Path::new(platform::macos::HOST_BINARY),
-        std::path::Path::new("/"),
-        0,
-    )?;
+    platform::os::trusted_self(&exe, std::path::Path::new(platform::os::HOST_BINARY), std::path::Path::new("/"), 0)?;
     let mut input = Vec::new();
     std::io::stdin()
         .take(1024 * 1024 + 1)
@@ -154,10 +237,13 @@ fn apply_root() -> Result<()> {
     if caller != Some(plan.want.uid) {
         return Err(refused("the root step is for the developer who ran install with sudo, and no one else"));
     }
-    let user = platform::macos::user_by_uid(plan.want.uid)?;
-    let layout = platform::macos::Layout::system(user.uid, user.home.clone());
-    let owners =
-        apply::Owners { root: fsx::Owner { uid: 0, gid: 0 }, dev: fsx::Owner { uid: user.uid, gid: user.gid } };
+    let user = platform::os::user_by_uid(plan.want.uid)?;
+    let layout = platform::os::Layout::system(user.uid, user.home.clone());
+    let owners = apply::Owners {
+        root: fsx::Owner { uid: 0, gid: 0 },
+        dev: fsx::Owner { uid: user.uid, gid: user.gid },
+        gateway: fsx::Owner { uid: user.uid, gid: user.gid },
+    };
     let roots =
         std::fs::read(net::system_roots_path()).map_err(|e| refused(format!("the system's public roots: {e}")))?;
     let pins = release::Pins::embedded()?;
@@ -177,18 +263,26 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
     match cmd {
         "install" => {
             let a = parse_install(rest)?;
-            let out = install::run(&a)?;
-            println!("== done");
-            for c in &out.changes {
-                println!("   changed: {c}");
+            #[cfg(target_os = "linux")]
+            return install_server(&a);
+            #[cfg(target_os = "macos")]
+            {
+                let out = install::run(&a)?;
+                print_outcome(&out);
+                Ok(if out.pending.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(4) })
             }
-            if out.changes.is_empty() {
-                println!("   nothing changed");
+        }
+        #[cfg(target_os = "linux")]
+        "uninstall" => {
+            let purge = match rest {
+                [] => false,
+                [p] if p == "--purge" => true,
+                _ => return Err(usage("uninstall takes only --purge")),
+            };
+            for c in server::uninstall(purge)? {
+                println!("   {c}");
             }
-            for p in &out.pending {
-                println!("   waiting: {p}");
-            }
-            Ok(if out.pending.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(4) })
+            Ok(ExitCode::SUCCESS)
         }
         "status" => {
             let json = json_flag(rest, "status")?;

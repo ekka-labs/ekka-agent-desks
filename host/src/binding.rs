@@ -12,8 +12,7 @@ use crate::error::{refused, Result};
 use crate::util::{is_uuid, new_uuid};
 
 pub const SCHEMA: &str = "ekka-desk-host.binding/v1";
-pub const PROFILE: &str = "developer-native";
-pub const RUNTIME: &str = "docker-desktop";
+pub use crate::platform::os::{PROFILE, RUNTIME};
 
 /// What the binding must say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

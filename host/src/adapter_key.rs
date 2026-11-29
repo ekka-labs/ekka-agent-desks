@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use crate::apply::Owners;
 use crate::error::{failed, refused, Result};
 use crate::fsx::{self, Walk, Wrote};
-use crate::platform::macos::Layout;
+use crate::platform::os::Layout;
 
 pub const KEY_FILE: &str = "adapter-key.pem";
 const MAX_KEY: u64 = 16 * 1024;

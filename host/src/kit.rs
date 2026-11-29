@@ -8,6 +8,7 @@ pub const PINS_JSON: &str = include_str!("../../deploy/pins.json");
 pub const GATEWAY_TEMPLATE: &str = include_str!("../../deploy/gateway/gateway.toml.template");
 
 /// The per-user LaunchAgent every Mac service is written from.
+#[cfg(target_os = "macos")]
 pub const LAUNCH_AGENT_TEMPLATE: &str = include_str!("../../deploy/macos/launch-agent.plist.template");
 
 /// Sigstore's public trusted root: Fulcio's certificate authorities and Rekor's keys, pinned as fetched.
