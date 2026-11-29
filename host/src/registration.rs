@@ -92,7 +92,7 @@ impl Registration {
                 "its roles are not Govern's",
             ),
             (self.oidc.jwks_ttl_secs == want.jwks_ttl_secs, "its key-set lifetime is not Govern's"),
-            (self.endpoint == format!("https://{GATEWAY_DNS}:{GATEWAY_PORT}"), "it names another gateway address"),
+            (self.endpoint == gateway_endpoint(), "it names another gateway address"),
             (self.workspace == WORKSPACE, "it names another workspace"),
         ];
         match checks.iter().find(|(ok, _)| !ok) {
@@ -134,6 +134,15 @@ impl Record {
 /// A digest of everything the gateway trusts: its configuration, its registration record, its certificate, the CA
 /// and its token key, read through the folders root has already checked (`d`, `tls`, `jwt`): never through a link,
 /// only regular files, at most 1 MiB each. When the root step changes it, a running gateway must restart (or stop).
+/// The address desks in Docker's VM reach this Mac's gateway by, as a registration must name it and as `status`
+/// reports it for `ekka desk setup --this-mac` to register. One source, so the two can never disagree.
+pub fn gateway_endpoint() -> String {
+    format!("https://{GATEWAY_DNS}:{GATEWAY_PORT}")
+}
+
+/// The gateway workspace desks live in, as a registration must name it and as `status` reports it.
+pub const GATEWAY_WORKSPACE: &str = WORKSPACE;
+
 pub fn trust_digest_at(
     d: Option<&std::os::fd::OwnedFd>,
     tls: Option<&std::os::fd::OwnedFd>,
