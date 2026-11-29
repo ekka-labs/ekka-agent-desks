@@ -67,6 +67,15 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: rustup toolchain install 1.92.0 --profile minimal --component clippy,rustfmt --target "$TARGET"
 
+      - name: A temporary folder only this user can write (Linux's /tmp is anyone's, and the ekka checks refuse a program below it)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          d="$HOME/host-test-tmp"
+          mkdir -p -m 0700 "$d"
+          for p in "$d" "$HOME" /home /; do stat -c '%a %U %n' "$p"; done
+          echo "TMPDIR=$d" >> "$GITHUB_ENV"
+
       - name: Test, build and pack
         working-directory: host
         env:
