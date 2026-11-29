@@ -115,20 +115,33 @@ Any user may run `status` and `doctor`. Add `--json` for a machine-readable answ
 
 **Why:** each person signs in with their own EKKA account. Nobody needs `sudo` or the Enclave's files to read desks.
 
-On the server, as yourself:
+Who may read the server's desks is decided in EKKA, not on the server. An owner or administrator of the organization
+grants a member, from any computer signed in to EKKA whose desk backend is this server's:
+
+```sh
+ekka desk access add colleague@example.com      # a member of your organization
+ekka desk access remove colleague@example.com   # takes it away
+```
+
+The server follows on its next `sudo ekka-desk-host install`: the gateway's members become exactly the Enclave, the
+backend adapter and the people granted. A person removed in EKKA gets no new desk pass from EKKA at once, before the
+server runs again. The person who runs the install is granted each time it runs.
+
+Then, on the server, as yourself:
 
 ```sh
 ekka login
 ekka desk backend set /etc/ekka-desk-host/backend.json
-ekka desk login
-ekka enclave list                                   # the server's Enclave, by name
-ekka plan run ekka.desk.read.v1 --enclave <name> --input path=/v1/desks/<desk>
+ekka desk list
+ekka desk logs <desk>
 ```
 
-`ekka desk login` gets an EKKA desk pass from EKKA for the gateway that `backend.json` names. No password is kept on
-the server. A desk read or change is a plan run on the server's Enclave, so EKKA checks it, records it and signs its
-receipts ([Commands](COMMANDS.md#desks)). In this release a person is not a member of the gateway's workspace, so
-`ekka desk list` and `ekka desk logs`, which read the gateway as you, are refused; see below.
+Each command gets an EKKA desk pass for the gateway that `backend.json` names; no password is kept on the server. A
+desk change is a plan run on the server's Enclave, so EKKA checks it, records it and signs its receipts
+([Commands](COMMANDS.md#desks)).
+
+Someone granted in EKKA but not yet applied on the server is told so: "not a member of this desk backend's workspace",
+with the grant and the server's install as the way in.
 
 ## 8. Remove it
 
@@ -152,9 +165,6 @@ Plainly, these are not part of this release on a Linux server:
   service user can read.
 - **`ekka desk show` and `ekka desk repin` as a person.** They use the Enclave's own desk records, in the same home.
   So a desk that was replaced, or whose policy changed, waits for an approval no person can give yet.
-- **Reading the gateway directly as a person** (`ekka desk list`, `ekka desk logs`). Only the Enclave and the adapter
-  are members of the gateway's workspace; there is no command yet that adds a person. Use plan runs on the server's
-  Enclave, as in step 7.
 - **Remote desk reads from a laptop.** The gateway listens on `127.0.0.1` only.
 - **Backup and restore.**
 - **Project desks, private registries and the discovery window.**
