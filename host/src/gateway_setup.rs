@@ -35,7 +35,7 @@ use crate::bootstrap::{self, Desired, GatewayAdmin, Member, Pass, ProviderProfil
 use crate::error::{failed, refused, usage, Result};
 use crate::fsx::{self, Owner, Walk};
 use crate::net::FormPost;
-use crate::platform::macos::{self, Layout};
+use crate::platform::os::{self, Layout};
 use crate::registration;
 
 pub const RECORD: &str = "setup.json";
@@ -46,7 +46,8 @@ pub const SETUP_TOKEN_TYPE: &str = "urn:ekka:params:oauth:token-type:desk-setup-
 const PREFIX: &str = "ekds_";
 /// A setup pass lives at most this long (Govern's contract); a longer `expires_in` is not believed.
 const PASS_SECONDS: u64 = 120;
-const MAX_STDIN: u64 = 512;
+/// The authorization line and at most `bootstrap::MAX_PEOPLE` person lines of 44 bytes each.
+const MAX_STDIN: u64 = 64 * 1024;
 
 /// The one-time setup authorization, zeroed when dropped. `Debug` never shows it.
 pub struct Authorization(Zeroizing<String>);
@@ -74,21 +75,31 @@ pub fn parse_args(args: &[String]) -> Result<bool> {
     match args {
         [] => Ok(false),
         [j] if j == "--json" => Ok(true),
-        _ if args.iter().any(|a| a.contains(PREFIX)) => Err(refused(
+        _ if args.iter().any(|a| a.contains(PREFIX)) => Err(refused(format!(
             "the setup authorization is read from stdin only, never from the command line, where every process on \
-             this Mac can read it; nothing was sent. Open a new one, it may have been seen",
-        )),
+             this {} can read it; nothing was sent. Open a new one, it may have been seen",
+            os::MACHINE
+        ))),
         _ => Err(usage("gateway-setup takes only --json; the setup authorization comes on stdin")),
     }
 }
 
-/// The authorization, from stdin only: refused when an environment variable holds one (named, never shown), when
-/// stdin is a terminal (it would be on the screen), and unless stdin holds exactly one, with at most a newline.
-pub fn read_authorization(
+/// What `gateway-setup` reads on stdin: the one-time authorization on the first line, then the people Govern grants
+/// the gateway, one `person/{user}` per line (none on a Mac, where the developer works through the adapter).
+#[derive(Debug)]
+pub struct Input {
+    pub authorization: Authorization,
+    pub people: Vec<String>,
+}
+
+/// The input, from stdin only: refused when an environment variable holds an authorization (named, never shown),
+/// when stdin is a terminal (it would be on the screen), and unless the first line is exactly one authorization and
+/// every other line one person's subject. A line that is not is never repeated: it might be a secret.
+pub fn read_input(
     env: impl Iterator<Item = (OsString, OsString)>,
     stdin: &mut dyn Read,
     terminal: bool,
-) -> Result<Authorization> {
+) -> Result<Input> {
     let found: Vec<String> = env
         .filter(|(_, v)| v.as_encoded_bytes().windows(PREFIX.len()).any(|w| w == PREFIX.as_bytes()))
         .map(|(k, _)| k.to_string_lossy().into_owned())
@@ -102,25 +113,40 @@ pub fn read_authorization(
     }
     if terminal {
         return Err(refused(
-            "the setup authorization comes on stdin from a pipe, never typed at a terminal: ekka desk setup --this-mac \
-             passes it",
+            "the setup authorization comes on stdin from a pipe, never typed at a terminal: ekka desk setup passes \
+             it",
         ));
     }
     let mut raw = Zeroizing::new(Vec::new());
     stdin.take(MAX_STDIN + 1).read_to_end(&mut raw).map_err(|e| failed(format!("reading stdin: {e}")))?;
-    let mut text = Zeroizing::new(String::from_utf8(raw.to_vec()).unwrap_or_default());
-    if text.ends_with('\n') {
-        text.pop();
-        if text.ends_with('\r') {
-            text.pop();
-        }
+    let text = Zeroizing::new(String::from_utf8(raw.to_vec()).unwrap_or_default());
+    let not_one = || {
+        refused(
+            "stdin does not start with one setup authorization (ekds_ and 43 base64url characters); nothing was sent",
+        )
+    };
+    if raw.len() as u64 > MAX_STDIN {
+        return Err(not_one());
     }
-    if raw.len() as u64 > MAX_STDIN || !is_authorization(&text) {
-        return Err(refused(
-            "stdin does not hold one setup authorization (ekds_ and 43 base64url characters); nothing was sent",
-        ));
+    let mut lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    if lines.len() > 1 && lines.last() == Some(&"") {
+        lines.pop();
     }
-    Ok(Authorization(text))
+    let first = lines.first().copied().unwrap_or_default();
+    if !is_authorization(first) {
+        return Err(not_one());
+    }
+    let people: Vec<String> = lines[1..].iter().map(|l| l.to_string()).collect();
+    if people.len() > bootstrap::MAX_PEOPLE {
+        return Err(refused(format!("stdin names more than {} people; nothing was sent", bootstrap::MAX_PEOPLE)));
+    }
+    if let Some(n) = people.iter().position(|p| !bootstrap::is_person_subject(p)) {
+        return Err(refused(format!(
+            "line {} of stdin is not a person's subject (person/ and a lowercase UUID); nothing was sent",
+            n + 2
+        )));
+    }
+    Ok(Input { authorization: Authorization(Zeroizing::new(first.to_string())), people })
 }
 
 /// What setup needs to know about this installation, read and checked before the authorization is touched.
@@ -136,23 +162,32 @@ pub struct Context {
 fn d_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
     match fsx::walk_trusted(&l.d(), &l.top, owners.root.uid, None)? {
         Walk::Found(fd, _) => Ok(fd),
-        Walk::Missing(_) => Err(refused("this Mac's desk host is not installed for you: run ekka-desk-host install")),
+        Walk::Missing(_) => Err(refused(format!(
+            "this {}'s desk host is not installed for you: run ekka-desk-host install",
+            os::MACHINE
+        ))),
     }
 }
 
 impl Context {
     pub fn load(l: &Layout, owners: Owners) -> Result<Self> {
-        let binding = Binding::read(&l.binding())?
-            .ok_or_else(|| refused("this Mac's desk host is not installed: run ekka-desk-host install"))?;
+        let binding = Binding::read(&l.binding())?.ok_or_else(|| {
+            refused(format!("this {}'s desk host is not installed: run ekka-desk-host install", os::MACHINE))
+        })?;
         if binding.uid != owners.dev.uid {
-            return Err(refused(format!("this Mac's desk host is installed for uid {}, not you", binding.uid)));
+            return Err(refused(format!(
+                "this {}'s desk host is installed for uid {}, not you",
+                os::MACHINE,
+                binding.uid
+            )));
         }
         let d = d_dir(l, owners)?;
         let not_registered = || {
-            refused(
-                "the gateway is not registered for this installation: register it (ekka desk setup --this-mac), put \
+            refused(format!(
+                "the gateway is not registered for this installation: register it ({}), put \
                  Govern's answer in the identity profile, and run install again",
-            )
+                os::SETUP_COMMAND
+            ))
         };
         let record = fsx::read_at(&d, registration::RECORD, 64 * 1024)?.ok_or_else(not_registered)?;
         let record: registration::Record = serde_json::from_slice(&record).map_err(|_| not_registered())?;
@@ -162,7 +197,10 @@ impl Context {
         }
         crate::identity::gateway_class(&record.gateway_id)?;
         let enclave = adapter::read_enclave_values(&adapter::enclave_env_path(l, &binding.env))?.ok_or_else(|| {
-            refused("the Enclave is not enrolled yet: enroll it (ekka desk setup --this-mac), then run install again")
+            refused(format!(
+                "the Enclave is not enrolled yet: enroll it ({}), then run install again",
+                os::SETUP_COMMAND
+            ))
         })?;
         if enclave.tenant_id != binding.org {
             return Err(refused("the Enclave is enrolled in another organization than this host is bound to"));
@@ -220,7 +258,7 @@ struct TokenAnswer {
 pub fn pass_from(status: u16, body: &[u8], sent_at: SystemTime) -> std::result::Result<Pass, Stop> {
     // Only a refusal's body is read for its code: an answer holding a pass is read once, into the pass.
     let code = if status == 200 { String::new() } else { code_of(body) };
-    let fresh = "open a new setup authorization (ekka desk setup --this-mac)";
+    let fresh = format!("open a new setup authorization ({})", os::SETUP_COMMAND);
     match status {
         200 => {}
         400 => {
@@ -284,8 +322,9 @@ impl SetupPass for GovernExchange<'_> {
         let (status, body) = answer.map_err(|e| {
             Stop::Pending(format!(
                 "Govern's token endpoint did not answer ({}); nothing was changed at the gateway. The authorization \
-                 may have been used: open a new one (ekka desk setup --this-mac)",
-                e.reason
+                 may have been used: open a new one ({})",
+                e.reason,
+                os::SETUP_COMMAND
             ))
         })?;
         let pass = pass_from(status, &body, sent_at)?;
@@ -314,6 +353,9 @@ impl GatewayAdmin for Unavailable {
     fn add_member(&mut self, _: &Pass, _: &str, _: &Member) -> std::result::Result<(), Stop> {
         Err(Stop::Pending(self.0.clone()))
     }
+    fn remove_member(&mut self, _: &Pass, _: &str, _: &str) -> std::result::Result<(), Stop> {
+        Err(Stop::Pending(self.0.clone()))
+    }
     fn profiles(&mut self, _: &Pass) -> std::result::Result<Vec<ProviderProfile>, Stop> {
         Err(Stop::Pending(self.0.clone()))
     }
@@ -333,6 +375,9 @@ pub struct SetupRecord {
     pub desired_sha256: String,
     /// The gateway read back exactly what was wanted.
     pub ready: bool,
+    /// The people this setup made members (`person/{user}`, sorted): Govern's grants when it ran.
+    #[serde(default)]
+    pub people: Vec<String>,
     pub changed: Vec<String>,
     pub problems: Vec<String>,
     pub finished_at_unix: u64,
@@ -430,9 +475,11 @@ pub fn setup(
             let (state, why) = match stop {
                 Stop::Expired => (
                     State::Waiting,
-                    "the setup pass ended part way; what was done stays done. Run setup again with a fresh \
-                     authorization (ekka desk setup --this-mac) to finish it"
-                        .to_string(),
+                    format!(
+                        "the setup pass ended part way; what was done stays done. Run setup again with a fresh \
+                         authorization ({}) to finish it",
+                        os::SETUP_COMMAND
+                    ),
                 ),
                 Stop::Pending(why) => (State::Waiting, why),
                 Stop::Refused(why) => (State::Refused, why),
@@ -453,6 +500,7 @@ pub fn setup(
             installation_id: ctx.binding.installation_id.clone(),
             desired_sha256: ctx.want.digest(),
             ready,
+            people: ctx.want.people.clone(),
             changed,
             problems,
             finished_at_unix: secs(now()),
@@ -466,10 +514,13 @@ pub fn setup(
     out
 }
 
-/// `D/gateway`, the developer's own folder.
+/// The folder the setup record is kept in, the developer's own (`Layout::gateway_setup_dir`): `D/gateway` on a Mac,
+/// `D/run` on a Linux server, where the gateway's own folder is another user's.
 fn gateway_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
-    fsx::private_dir(&d_dir(l, owners)?, "gateway", &l.gateway_dir(), owners.dev.uid)?
-        .ok_or_else(|| refused(format!("{} is not there: run ekka-desk-host install", l.gateway_dir().display())))
+    let dir = l.gateway_setup_dir();
+    let name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| failed("the setup folder has no name"))?;
+    fsx::private_dir(&d_dir(l, owners)?, name, &dir, owners.dev.uid)?
+        .ok_or_else(|| refused(format!("{} is not there: run ekka-desk-host install", dir.display())))
 }
 
 /// Saves the record in `D/gateway/setup.json`, the developer's, 0600, atomically.
@@ -480,13 +531,13 @@ pub fn keep_record(l: &Layout, owners: Owners, r: &SetupRecord) -> Result<()> {
 }
 
 /// Whether the gateway was set up for this installation, its Enclave and this release's profiles, by what the last
-/// setup read back; why not when it was not.
-pub fn check(l: &Layout, owners: Owners) -> std::result::Result<(), String> {
+/// setup read back, and the people it made members; why not when it was not.
+pub fn check(l: &Layout, owners: Owners) -> std::result::Result<Vec<String>, String> {
     let ctx = Context::load(l, owners).map_err(|e| format!("not done: {}", e.reason))?;
-    let again = "run it again (ekka desk setup --this-mac)";
+    let again = format!("run it again ({})", os::SETUP_COMMAND);
     let bytes = fsx::read_at(&gateway_dir(l, owners).map_err(|e| e.reason)?, RECORD, 256 * 1024)
         .map_err(|e| e.reason)?
-        .ok_or("not done: the gateway's one-time setup has not run; ekka desk setup --this-mac runs it")?;
+        .ok_or_else(|| format!("not done: the gateway's one-time setup has not run; {} runs it", os::SETUP_COMMAND))?;
     let r: SetupRecord =
         serde_json::from_slice(&bytes).map_err(|_| format!("{} is not a setup record; {again}", RECORD))?;
     if r.schema != RECORD_SCHEMA || r.gateway_id != ctx.gateway_id || r.installation_id != ctx.binding.installation_id {
@@ -498,7 +549,7 @@ pub fn check(l: &Layout, owners: Owners) -> std::result::Result<(), String> {
     if !r.ready {
         return Err(format!("the last setup did not finish: {}; {again}", r.problems.join("; ")));
     }
-    Ok(())
+    Ok(r.people)
 }
 
 /// The command: as the developer, never root.
@@ -508,15 +559,22 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     if uid == 0 || rustix::process::geteuid().as_raw() == 0 {
         return Err(usage("run gateway-setup as yourself, not as root"));
     }
-    let user = macos::user_by_uid(uid)?;
+    let user = os::user_by_uid(uid)?;
     let l = Layout::system(uid, user.home.clone());
-    let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev: Owner { uid, gid: user.gid } };
+    let dev = Owner { uid, gid: user.gid };
+    // The gateway's own folder and keys are never read here: only the developer's (`ekka`'s) and root's.
+    let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway: dev };
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     // Everything about this installation is checked before the authorization is read.
     let ctx = Context::load(&l, owners)?;
-    let authorization = read_authorization(std::env::vars_os(), &mut std::io::stdin().lock(), terminal)?;
-    let ca = std::fs::read(l.tls_dir().join(macos::CA_CERT)).unwrap_or_default();
-    let addr = std::net::SocketAddr::from((crate::tls::GATEWAY_IP, macos::GATEWAY_PORT));
+    let input = read_input(std::env::vars_os(), &mut std::io::stdin().lock(), terminal)?;
+    let want = ctx.want.clone().with_people(input.people).map_err(|s| match s {
+        Stop::Failed(why) | Stop::Pending(why) | Stop::Refused(why) => refused(why),
+        Stop::Expired => refused("the people could not be taken"),
+    })?;
+    let ctx = Context { want, ..ctx };
+    let ca = std::fs::read(l.tls_dir().join(os::CA_CERT)).unwrap_or_default();
+    let addr = std::net::SocketAddr::from((crate::tls::GATEWAY_IP, os::GATEWAY_PORT));
     // The gateway's admin API over TLS that trusts this installation's CA only, by the gateway's own name.
     let mut gateway: Box<dyn GatewayAdmin> =
         match crate::gateway_grpc::GatewayGrpc::new(&format!("https://{addr}"), &ca, crate::tls::GATEWAY_DNS) {
@@ -525,7 +583,7 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
         };
     let result = setup(
         &ctx,
-        authorization,
+        input.authorization,
         &mut crate::net::Https,
         gateway.as_mut(),
         &mut || crate::tls::probe(addr, crate::tls::GATEWAY_DNS, &ca).map_err(|e| e.reason),
@@ -559,7 +617,7 @@ mod tests {
     const AUTH: &str = "ekds_Q2xhdWRlIGRvZXMgbm90IGtub3cgdGhpcyBvbmUuIEd";
 
     fn auth() -> Authorization {
-        read_authorization(std::iter::empty(), &mut format!("{AUTH}\n").as_bytes(), false).unwrap()
+        read_input(std::iter::empty(), &mut format!("{AUTH}\n").as_bytes(), false).unwrap().authorization
     }
 
     /// Govern's token endpoint: the answers it gives, in order, and every form it was sent.
@@ -629,24 +687,62 @@ mod tests {
         assert!(parse_args(&["--json".into()]).unwrap());
         let env =
             vec![(OsString::from("PATH"), OsString::from("/usr/bin")), (OsString::from("EKDS"), OsString::from(AUTH))];
-        let e = read_authorization(env.into_iter(), &mut format!("{AUTH}\n").as_bytes(), false).unwrap_err();
+        let e = read_input(env.into_iter(), &mut format!("{AUTH}\n").as_bytes(), false).unwrap_err();
         assert!(e.reason.contains("EKDS") && !e.reason.contains(AUTH), "{e}");
-        let e = read_authorization(std::iter::empty(), &mut format!("{AUTH}\n").as_bytes(), true).unwrap_err();
+        let e = read_input(std::iter::empty(), &mut format!("{AUTH}\n").as_bytes(), true).unwrap_err();
         assert!(e.reason.contains("never typed at a terminal"), "{e}");
         for bad in [
             String::new(),
-            format!("{AUTH}\n{AUTH}\n"),
+            "\n".into(),
             format!(" {AUTH}"),
             AUTH.replace("ekds_", "ekda_"),
             format!("{AUTH}x"),
-            "x".repeat(600),
+            format!("{PERSON}\n{AUTH}\n"),
+            "x".repeat(70_000),
         ] {
-            let e = read_authorization(std::iter::empty(), &mut bad.as_bytes(), false).unwrap_err();
-            assert!(e.reason.contains("does not hold one setup authorization") && !e.reason.contains(AUTH), "{e}");
+            let e = read_input(std::iter::empty(), &mut bad.as_bytes(), false).unwrap_err();
+            assert!(
+                e.reason.contains("does not start with one setup authorization") && !e.reason.contains(AUTH),
+                "{e}"
+            );
         }
-        let a = read_authorization(std::iter::empty(), &mut format!("{AUTH}\r\n").as_bytes(), false).unwrap();
-        assert_eq!(a.secret(), AUTH);
-        assert!(!format!("{a:?}").contains(AUTH));
+        let i = read_input(std::iter::empty(), &mut format!("{AUTH}\r\n").as_bytes(), false).unwrap();
+        assert_eq!(i.authorization.secret(), AUTH);
+        assert!(i.people.is_empty(), "a Mac sends the authorization alone");
+        assert!(!format!("{i:?}").contains(AUTH));
+    }
+
+    const PERSON: &str = "person/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    const PERSON_2: &str = "person/1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e";
+
+    #[test]
+    fn the_people_come_after_the_authorization_one_per_line_and_a_bad_line_is_never_repeated() {
+        let i =
+            read_input(std::iter::empty(), &mut format!("{AUTH}\n{PERSON}\r\n{PERSON_2}\n").as_bytes(), false).unwrap();
+        assert_eq!(i.authorization.secret(), AUTH);
+        assert_eq!(i.people, [PERSON, PERSON_2]);
+        for (bad, line) in [
+            (format!("{AUTH}\n{AUTH}\n"), 2),
+            (format!("{AUTH}\n{PERSON}\n\n{PERSON_2}\n"), 3),
+            (format!("{AUTH}\nenclave/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d\n"), 2),
+            (format!("{AUTH}\n{PERSON} \n"), 2),
+        ] {
+            let e = read_input(std::iter::empty(), &mut bad.as_bytes(), false).unwrap_err();
+            assert_eq!(e.kind, crate::error::Kind::Refused);
+            assert_eq!(
+                e.reason,
+                format!(
+                    "line {line} of stdin is not a person's subject (person/ and a lowercase UUID); nothing was sent"
+                )
+            );
+            assert!(!e.reason.contains(AUTH) && !e.reason.contains("enclave/"), "{e}");
+        }
+        let many: String = std::iter::once(AUTH.to_string())
+            .chain((0..=bootstrap::MAX_PEOPLE).map(|_| PERSON.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let e = read_input(std::iter::empty(), &mut many.as_bytes(), false).unwrap_err();
+        assert!(e.reason.contains("more than 1000 people"), "{e}");
     }
 
     #[test]
@@ -678,14 +774,37 @@ mod tests {
         let mut gw = FakeGateway::default();
         let first = run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw);
         assert_eq!((first.state, first.changed.len()), (State::Done, 1 + 2 + 4), "{first:?}");
-        assert_eq!(check(&r.layout, owners()), Ok(()));
+        assert_eq!(check(&r.layout, owners()), Ok(vec![]));
         let second = run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw);
         assert_eq!(second.state, State::Done);
         assert!(second.changed.is_empty(), "a second run is a no-op: {:?}", second.changed);
         assert_eq!(gw.workspaces, ["desks"]);
         assert_eq!(gw.members, ctx.want.members);
         assert!(gw.bearers_seen.iter().all(|b| b == "the-setup-pass-NEVER-SHOWN"));
-        assert_eq!(check(&r.layout, owners()), Ok(()));
+        assert_eq!(check(&r.layout, owners()), Ok(vec![]));
+    }
+
+    #[test]
+    fn the_record_names_the_people_a_setup_made_members_and_a_revocation_is_applied_next_time() {
+        let (r, ctx) = installed();
+        let mut gw = FakeGateway::default();
+        let both = Context {
+            want: ctx.want.clone().with_people(vec![PERSON_2.into(), PERSON.into()]).unwrap(),
+            ..ctx.clone()
+        };
+        let first = run(&r, &both, &mut FakeGovern::passes(1), &mut gw);
+        assert_eq!(first.state, State::Done, "{first:?}");
+        assert_eq!(check(&r.layout, owners()), Ok(vec![PERSON.to_string(), PERSON_2.to_string()]));
+        assert_eq!(gw.members, both.want.all_members());
+
+        let one = Context { want: ctx.want.clone().with_people(vec![PERSON.into()]).unwrap(), ..ctx.clone() };
+        let second = run(&r, &one, &mut FakeGovern::passes(1), &mut gw);
+        assert_eq!(
+            (second.state, second.changed.clone()),
+            (State::Done, vec![format!("removed {PERSON_2} from desks")])
+        );
+        assert_eq!(check(&r.layout, owners()), Ok(vec![PERSON.to_string()]));
+        assert!(!gw.members.iter().any(|m| m.subject == PERSON_2), "the revoked person left the workspace");
     }
 
     #[test]
@@ -700,7 +819,7 @@ mod tests {
         let resumed = run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw);
         assert_eq!(resumed.state, State::Done, "{resumed:?}");
         assert_eq!(gw.members, ctx.want.members, "never a duplicate member");
-        assert_eq!(check(&r.layout, owners()), Ok(()));
+        assert_eq!(check(&r.layout, owners()), Ok(vec![]));
     }
 
     #[test]
@@ -803,12 +922,12 @@ mod tests {
         let mut out = vec![serde_json::to_string(&run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw)).unwrap()];
         gw.fail_add_after = None;
         out.push(serde_json::to_string(&run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw)).unwrap());
-        out.push(std::fs::read_to_string(r.layout.gateway_dir().join(RECORD)).unwrap());
+        out.push(std::fs::read_to_string(r.layout.gateway_setup_dir().join(RECORD)).unwrap());
         for text in out {
             assert!(!text.contains(AUTH) && !text.contains("NEVER-SHOWN"), "{text}");
         }
         let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(r.layout.gateway_dir().join(RECORD)).unwrap().permissions(),
+            &std::fs::metadata(r.layout.gateway_setup_dir().join(RECORD)).unwrap().permissions(),
         );
         assert_eq!(mode & 0o777, 0o600);
     }
@@ -845,7 +964,7 @@ mod tests {
             );
             assert_eq!((res.state, res.exit_code(), res.authorization_used), (State::Done, 0, true), "{res:?}");
             assert_eq!(res.changed.is_empty(), round == 1, "{round}: {:?}", res.changed);
-            assert_eq!(check(&r.layout, owners()), Ok(()));
+            assert_eq!(check(&r.layout, owners()), Ok(vec![]));
         }
         let st = served.fake.0.lock().unwrap();
         assert_eq!((st.workspaces.len(), st.members.len(), st.profiles.len()), (1, 2, 4));
@@ -867,7 +986,7 @@ mod tests {
     fn status_says_a_setup_for_another_enclave_is_not_this_ones() {
         let (r, ctx) = installed();
         run(&r, &ctx, &mut FakeGovern::passes(1), &mut FakeGateway::default());
-        assert_eq!(check(&r.layout, owners()), Ok(()));
+        assert_eq!(check(&r.layout, owners()), Ok(vec![]));
         std::fs::write(
             adapter::enclave_env_path(&r.layout, "prod"),
             format!(

@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::binding::Binding;
 use crate::error::{refused, Result};
 use crate::identity::{self, Gateway};
-use crate::platform::macos::{GATEWAY_PORT, WORKSPACE};
+use crate::platform::os::{GATEWAY_PORT, WORKSPACE};
 use crate::tls::GATEWAY_DNS;
 
 /// The sign-in part of Govern's answer.
@@ -82,7 +82,7 @@ impl Registration {
         let checks = [
             (self.installation_id == binding.installation_id, "it is another installation's"),
             (self.tenant_id == binding.org, "it is another organization's"),
-            (self.class == "development", "it is not a development gateway"),
+            (self.class == crate::platform::os::GATEWAY_CLASS, "its class is not this machine's"),
             (self.oidc.issuer == want.issuer, "it names another issuer than EKKA's for this organization"),
             (self.oidc.audience == self.gateway_id, "its audience is not its gateway id"),
             (self.oidc.roles_claim == want.roles_claim, "its roles claim does not follow its class"),
@@ -137,8 +137,14 @@ impl Record {
 /// The address desks in Docker's VM reach this Mac's gateway by, as a registration must name it and as `status`
 /// reports it for `ekka desk setup --this-mac` to register. One source, so the two can never disagree.
 pub fn gateway_endpoint() -> String {
-    format!("https://{GATEWAY_DNS}:{GATEWAY_PORT}")
+    format!("https://{}:{GATEWAY_PORT}", crate::platform::os::GATEWAY_HOST)
 }
+
+/// The name clients verify the gateway's certificate by, as `status` reports it for `ekka desk setup`.
+pub const GATEWAY_TLS_DOMAIN: &str = GATEWAY_DNS;
+
+/// The class a registration of this machine has, as `status` reports it.
+pub const GATEWAY_CLASS: &str = crate::platform::os::GATEWAY_CLASS;
 
 /// The gateway workspace desks live in, as a registration must name it and as `status` reports it.
 pub const GATEWAY_WORKSPACE: &str = WORKSPACE;
@@ -148,7 +154,7 @@ pub fn trust_digest_at(
     tls: Option<&std::os::fd::OwnedFd>,
     jwt: Option<&std::os::fd::OwnedFd>,
 ) -> Result<String> {
-    use crate::platform::macos::{CA_CERT, JWT_PUBLIC, LEAF_CERT};
+    use crate::platform::os::{CA_CERT, JWT_PUBLIC, LEAF_CERT};
     let files = [(d, "gateway.toml"), (d, RECORD), (tls, LEAF_CERT), (tls, CA_CERT), (jwt, JWT_PUBLIC)];
     let mut all = Vec::new();
     for (dir, name) in files {
@@ -198,7 +204,7 @@ impl RestartPending {
 
 /// What finishing a restart needs from launchd, so it can be checked without one.
 pub trait Launchd {
-    fn state(&self) -> crate::platform::macos::ServiceState;
+    fn state(&self) -> crate::platform::os::ServiceState;
     fn restart(&self) -> Result<()>;
     fn start(&self) -> Result<()>;
     fn stop(&self) -> Result<()>;
@@ -263,17 +269,32 @@ pub(crate) mod tests {
     use super::*;
     use crate::binding::Want;
 
+    /// A gateway id of this platform's class (a Mac's development, a server's production).
+    #[cfg(target_os = "macos")]
     pub(crate) const GATEWAY: &str = "urn:ekka:desk-gateway:development:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+    #[cfg(target_os = "linux")]
+    pub(crate) const GATEWAY: &str = "urn:ekka:desk-gateway:production:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+    /// Another id of the same class, for "another registration of this installation".
+    #[cfg(target_os = "macos")]
+    pub(crate) const OTHER_GATEWAY: &str = "urn:ekka:desk-gateway:development:1b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+    #[cfg(target_os = "linux")]
+    pub(crate) const OTHER_GATEWAY: &str = "urn:ekka:desk-gateway:production:1b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+
+    /// The class this platform's gateway is never.
+    #[cfg(target_os = "macos")]
+    pub(crate) const OTHER_CLASS: &str = "production";
+    #[cfg(target_os = "linux")]
+    pub(crate) const OTHER_CLASS: &str = "development";
 
     /// Govern's answer for `b`'s installation, as its contract writes it.
     pub(crate) fn answer(b: &Binding) -> Value {
         let issuer = identity::issuer(&b.env, &b.org).unwrap();
         serde_json::json!({"gateway": {
             "gateway_id": GATEWAY, "tenant_id": b.org, "node_id": "2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19",
-            "installation_id": b.installation_id, "class": "development", "endpoint": "https://host.docker.internal:8080",
+            "installation_id": b.installation_id, "class": GATEWAY_CLASS, "endpoint": gateway_endpoint(),
             "workspace": "desks", "adapter_kid": "x", "registered_at": "2026-11-28T00:00:00Z",
             "oidc": {"issuer": issuer, "audience": GATEWAY, "jwks_uri": "x", "token_endpoint": "x",
-                     "roles_claim": "ekka_roles.development", "scopes_claim": "scope", "admin_role": "openshell-admin",
+                     "roles_claim": format!("ekka_roles.{GATEWAY_CLASS}"), "scopes_claim": "scope", "admin_role": "openshell-admin",
                      "user_role": "openshell-user", "jwks_ttl_secs": 300}}, "created": true})
     }
 
@@ -300,7 +321,7 @@ pub(crate) mod tests {
             ("/gateway/tenant_id", serde_json::json!("0d0e0f10-1112-4314-8516-171819202122")),
             ("/gateway/oidc/issuer", serde_json::json!("https://attacker.example.com/oidc/orgs/x")),
             ("/gateway/oidc/audience", serde_json::json!("urn:ekka:desk-gateway:development:other")),
-            ("/gateway/oidc/roles_claim", serde_json::json!("ekka_roles.production")),
+            ("/gateway/oidc/roles_claim", serde_json::json!(format!("ekka_roles.{OTHER_CLASS}"))),
             ("/gateway/endpoint", serde_json::json!("https://0.0.0.0:8080")),
         ] {
             let mut a = answer(&b);
@@ -310,7 +331,7 @@ pub(crate) mod tests {
         }
     }
 
-    use crate::platform::macos::ServiceState;
+    use crate::platform::os::ServiceState;
     use std::cell::RefCell;
 
     /// A launchd in memory: what `state` answers after each call.

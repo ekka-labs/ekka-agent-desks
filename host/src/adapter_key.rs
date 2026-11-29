@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use crate::apply::Owners;
 use crate::error::{failed, refused, Result};
 use crate::fsx::{self, Walk, Wrote};
-use crate::platform::macos::Layout;
+use crate::platform::os::Layout;
 
 pub const KEY_FILE: &str = "adapter-key.pem";
 const MAX_KEY: u64 = 16 * 1024;
@@ -178,7 +178,7 @@ pub fn ensure(l: &Layout, owners: Owners, rotate: bool, registered_kid: Option<&
         .ok_or_else(|| failed(format!("{} is not there; install's root step makes it", l.backend_dir().display())))?;
     let path = l.backend_dir().join(KEY_FILE);
     let now = read_key(&dir, &path, owners.dev.uid);
-    let register = "register it with Govern (ekka desk setup --this-mac), then run install again";
+    let register = format!("register it with Govern ({}), then run install again", crate::platform::os::SETUP_COMMAND);
     if rotate || now == KeyState::Absent {
         let (pem, jwk) = generate()?;
         let kid = jwk.thumbprint();
@@ -299,7 +299,7 @@ mod tests {
         let rotated = ensure(&r.layout, owners(), true, Some(other)).unwrap();
         assert!(rotated.changed.as_deref().unwrap().starts_with("replaced the adapter's signing key"));
         assert!(
-            rotated.problem.as_deref().unwrap().contains("ekka desk setup --this-mac"),
+            rotated.problem.as_deref().unwrap().contains(crate::platform::os::SETUP_COMMAND),
             "the new key needs registering"
         );
         assert_ne!(rotated.state.kid(), Some(kid.as_str()));

@@ -22,7 +22,7 @@ use crate::fsx::{self, ensure_dir, walk_trusted, Owner, Walk, Wrote, DIR_FLAGS};
 use crate::gateway_config;
 use crate::identity;
 use crate::local_build::{self, LocalBuild};
-use crate::platform::macos::{
+use crate::platform::os::{
     Layout, BUNDLE, CA_CERT, CA_KEY, JWT_KID, JWT_PUBLIC, JWT_SIGNING, LEAF_CERT, LEAF_KEY, LEAF_META,
 };
 use crate::records::{self, Resources};
@@ -242,11 +242,24 @@ fn read(dir: Option<&OwnedFd>, name: &str, max: u64) -> Result<Option<Vec<u8>>> 
     }
 }
 
-/// Who owns what: root owns the trusted parts, the developer their own folders and the keys their services read.
+/// Who owns what: root owns the trusted parts, the developer (on Linux the `ekka` service user) their own folders
+/// and the keys their services read, and the gateway's user the gateway's folder and keys. On a Mac the developer
+/// runs the gateway too, so `gateway` is the developer.
 #[derive(Debug, Clone, Copy)]
 pub struct Owners {
     pub root: Owner,
     pub dev: Owner,
+    pub gateway: Owner,
+}
+
+/// The `ekka` program a Linux server runs for everyone: where install found it, its sha256 (what install verified:
+/// the signed release, or the local build's pin), and whose it may be (root, or the administrator who ran sudo).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EkkaProgram {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub owner_uid: u32,
 }
 
 /// Everything the root step needs from the developer's side. Root re-checks every value: it is input, not trust.
@@ -281,6 +294,13 @@ pub struct RootPlan {
     /// since the runner sends it to the gateway, and refuses any other value: the plan cannot name an image.
     #[serde(default)]
     pub desk_image_id: Option<String>,
+    /// Linux only: the `ekka` program root installs into the release and links as `/usr/local/bin/ekka`.
+    #[serde(default)]
+    pub ekka: Option<EkkaProgram>,
+    /// Linux only: whose a local build's files may be (root, or the administrator who ran sudo). On a Mac they are
+    /// the developer's.
+    #[serde(default)]
+    pub local_owner: Option<u32>,
 }
 
 pub const PLAN_SCHEMA: &str = "ekka-desk-host.root-plan/v2";
@@ -292,7 +312,7 @@ impl RootPlan {
         }
         self.want.check()?;
         if let Some(r) = &self.resources {
-            if self.want.profile == crate::binding::PROFILE {
+            if self.want.profile == crate::binding::DEVELOPER_PROFILE {
                 return Err(refused(
                     "a developer's Mac gives a desk no CPU or memory limit of its own in this release; the plan names one",
                 ));
@@ -368,6 +388,38 @@ fn program(
     };
     verify_binary(pin, &bytes)?;
     ctx.file(bin, bin_path, &pin.binary, &bytes, 0o755, root)
+}
+
+/// Puts the verified `ekka` in the release's `bin` (Linux). Already right: unchanged. Otherwise it is read as root
+/// from where install found it (one folder at a time from `/`, never through a link, each folder root's or the
+/// administrator's), its sha256 must be the one install verified, it must be this machine's executable format, and
+/// that same copy is written, root's, 0755.
+fn ekka_program(ctx: &mut Ctx, bin: Option<&OwnedFd>, bin_path: &Path, e: &EkkaProgram, root: Owner) -> Result<()> {
+    if !crate::util::is_digest(&format!("sha256:{}", e.sha256)) {
+        return Err(refused("the plan's ekka sha256 is not 64 lowercase hex"));
+    }
+    if let Some(have) = read(bin, "ekka", MAX_PROGRAM)? {
+        if crate::util::sha256_hex(&have) == e.sha256
+            && fsx::holds(bin.expect("read found it"), "ekka", &have, 0o755, root)?
+        {
+            return Ok(());
+        }
+    }
+    if ctx.checking() {
+        ctx.note(format!("install {}", bin_path.join("ekka").display()));
+        return Ok(());
+    }
+    let bytes = fsx::read_regular(fsx::open_owned_path(&e.path, e.owner_uid)?, "ekka", MAX_PROGRAM)?;
+    let got = crate::util::sha256_hex(&bytes);
+    if got != e.sha256 {
+        return Err(refused(format!(
+            "{} hashes to {got}, not the {} install verified; nothing was installed",
+            e.path.display(),
+            e.sha256
+        )));
+    }
+    crate::release::check_program_format(&bytes)?;
+    ctx.file(bin, bin_path, "ekka", &bytes, 0o755, root)
 }
 
 #[derive(Serialize)]
@@ -487,7 +539,9 @@ pub fn root_apply(
     plan.check(pins)?;
     let (root, dev) = (owners.root, owners.dev);
     let local_adapter = match (&pins.adapter, &plan.adapter_staged) {
-        (Some(pin), Some(staged)) if pins.adapter_local => Some(local_adapter(pin, staged, dev.uid)?),
+        (Some(pin), Some(staged)) if pins.adapter_local => {
+            Some(local_adapter(pin, staged, plan.local_owner.unwrap_or(dev.uid))?)
+        }
         _ => None,
     };
     let top = &l.top;
@@ -536,9 +590,10 @@ pub fn root_apply(
     for b in &legacy {
         b.check_same(&plan.want)?;
         if existing.as_ref().is_some_and(|e| e.installation_id != b.installation_id) {
-            return Err(refused(
-                "this Mac holds two different installations' bindings; nothing was changed. Retire one first",
-            ));
+            return Err(refused(format!(
+                "this {} holds two different installations' bindings; nothing was changed. Retire one first",
+                crate::platform::os::MACHINE
+            )));
         }
     }
     let migrated = existing.is_none() && !legacy.is_empty();
@@ -590,14 +645,21 @@ pub fn root_apply(
 
     // The developer's folders, each 0700: the services' state and their sockets.
     ctx.sub_dir(dfd.as_ref(), &d, "enclave", 0o700, dev)?;
-    let gw = ctx.sub_dir(dfd.as_ref(), &d, "gateway", 0o700, dev)?;
+    let gwo = owners.gateway;
+    let gw = ctx.sub_dir(dfd.as_ref(), &d, "gateway", 0o700, gwo)?;
     for name in ["config", "data", "state", "cache"] {
-        ctx.sub_dir(gw.as_ref(), &l.gateway_dir(), name, 0o700, dev)?;
+        ctx.sub_dir(gw.as_ref(), &l.gateway_dir(), name, 0o700, gwo)?;
     }
     let be = ctx.sub_dir(dfd.as_ref(), &d, "backend", 0o700, dev)?;
     ctx.sub_dir(be.as_ref(), &l.backend_dir(), "permits", 0o700, dev)?;
     let run = ctx.sub_dir(dfd.as_ref(), &d, "run", 0o700, dev)?;
     ctx.sub_dir(run.as_ref(), &l.run_dir(), "backend", 0o700, dev)?;
+    // Where the gateway reaches the Enclave's interceptor. On a Linux server they are two users: the folder is the
+    // Enclave's, its group the gateway's, 0750, and nobody else's. On a Mac it is the developer's own run folder.
+    if l.interceptor_dir() != l.run_dir() {
+        let shared = Owner { uid: dev.uid, gid: gwo.gid };
+        ctx.sub_dir(dfd.as_ref(), &d, "interceptor", 0o750, shared)?;
+    }
 
     // Certificates: the CA key root's alone; the gateway's key the developer's, who runs the gateway. A CA key
     // that is not root's alone any more is never used again: it is refused, or replaced with --rotate-ca.
@@ -693,7 +755,7 @@ pub fn root_apply(
             (Some(ca), Some(pem)) if !ctx.checking() => {
                 let pem_text = std::str::from_utf8(pem).map_err(|_| refused("the CA certificate is not PEM"))?;
                 let (cert, key, meta) = ca.leaf(pem_text)?;
-                ctx.file(tls.as_ref(), &tls_path, LEAF_KEY, key.as_bytes(), 0o600, dev)?;
+                ctx.file(tls.as_ref(), &tls_path, LEAF_KEY, key.as_bytes(), 0o600, owners.gateway)?;
                 ctx.file(tls.as_ref(), &tls_path, LEAF_CERT, cert.as_bytes(), 0o644, root)?;
                 let mut m = serde_json::to_vec_pretty(&meta).map_err(|e| failed(e.to_string()))?;
                 m.push(b'\n');
@@ -707,7 +769,7 @@ pub fn root_apply(
         None if ctx.checking() => ctx.note(format!("make the gateway's token keys in {}", jwt_path.display())),
         None => {
             let k = JwtKeys::generate()?;
-            ctx.file(jwt.as_ref(), &jwt_path, JWT_SIGNING, k.signing_pem.as_bytes(), 0o600, dev)?;
+            ctx.file(jwt.as_ref(), &jwt_path, JWT_SIGNING, k.signing_pem.as_bytes(), 0o600, owners.gateway)?;
             ctx.file(jwt.as_ref(), &jwt_path, JWT_PUBLIC, k.public_pem.as_bytes(), 0o644, root)?;
             ctx.file(jwt.as_ref(), &jwt_path, JWT_KID, k.kid.as_bytes(), 0o644, root)?;
         }
@@ -779,8 +841,12 @@ pub fn root_apply(
         ctx.file(dfd.as_ref(), &d, "backend-config.json", &cfg, 0o644, root)?;
     }
 
-    // The verified programs, then the `current` link.
-    let release = pins.release_id();
+    // The verified programs, then the `current` link. A Linux server's `ekka` is part of the release, so a new
+    // `ekka` is a new release (and the services restart onto it).
+    let release = match &plan.ekka {
+        Some(e) => format!("{}-{}", pins.release_id(), &e.sha256[..12.min(e.sha256.len())]),
+        None => pins.release_id(),
+    };
     let opt = l.opt();
     let ofd = ctx.trusted_dir(top, &opt, root.uid, 0o755)?;
     let rels = ctx.sub_dir(ofd.as_ref(), &opt, "releases", 0o755, root)?;
@@ -791,6 +857,9 @@ pub fn root_apply(
     program(ctx, bin.as_ref(), &bin_path, &pins.gateway, &plan.gateway_staged, owners, None)?;
     if let (Some(pin), Some(staged)) = (&pins.adapter, &plan.adapter_staged) {
         program(ctx, bin.as_ref(), &bin_path, pin, staged, owners, local_adapter.as_deref())?;
+    }
+    if let Some(e) = &plan.ekka {
+        ekka_program(ctx, bin.as_ref(), &bin_path, e, root)?;
     }
     let record = ReleaseRecord {
         schema: "ekka-desk-host.release/v1",
@@ -804,6 +873,21 @@ pub fn root_apply(
     rec.push(b'\n');
     ctx.file(rel.as_ref(), &rel_path, "release.json", &rec, 0o644, root)?;
     ctx.link(ofd.as_ref(), &opt, "current", &format!("releases/{release}"))?;
+    if plan.ekka.is_some() {
+        // `ekka` for everyone on this server: a root-owned link to the current release's program.
+        let link = Path::new(crate::platform::os::EKKA_LINK);
+        let (parent, name) = (link.parent().expect("an absolute path"), "ekka");
+        let pfd = ctx.trusted_dir(top, parent, root.uid, 0o755)?;
+        ctx.link(pfd.as_ref(), parent, name, &l.current_bin("ekka").display().to_string())?;
+        // And on a server, `ekka-desk-host` itself on root's PATH.
+        #[cfg(target_os = "linux")]
+        {
+            let link = Path::new(crate::platform::os::HOST_LINK);
+            let parent = link.parent().expect("an absolute path");
+            let pfd = ctx.trusted_dir(top, parent, root.uid, 0o755)?;
+            ctx.link(pfd.as_ref(), parent, "ekka-desk-host", crate::platform::os::HOST_BINARY)?;
+        }
+    }
 
     // The records EKKA's desk commands build a grant from. The desk image only by a published, pinned digest.
     // A raise is logged (and saved to disk) before the raised ceiling is written: never a raise without its record.
@@ -866,8 +950,10 @@ pub(crate) mod tests {
         Owner { uid: rustix::process::getuid().as_raw(), gid: rustix::process::getgid().as_raw() }
     }
 
-    fn fake_program() -> Vec<u8> {
-        let mut b = vec![0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x02, 0, 0, 0];
+    /// A stand-in program in this platform's executable format (an arm64 Mach-O on a Mac, this architecture's ELF
+    /// on Linux), as the root step checks it.
+    pub(crate) fn fake_program() -> Vec<u8> {
+        let mut b = crate::release::tests::native_header();
         b.extend_from_slice(b"a stand-in for NVIDIA's gateway");
         b
     }
@@ -916,13 +1002,15 @@ pub(crate) mod tests {
             rotate_adapter_key: false,
             local_build: None,
             desk_image_id: None,
+            ekka: None,
+            local_owner: None,
         };
         let roots = std::fs::read(crate::net::system_roots_path()).unwrap();
         Rig { dir, layout, pins, plan, roots }
     }
 
     pub(crate) fn owners() -> Owners {
-        Owners { root: me(), dev: me() }
+        Owners { root: me(), dev: me(), gateway: me() }
     }
 
     /// Every path under `p` with its size, mode and modification time.
@@ -1038,6 +1126,7 @@ pub(crate) mod tests {
         assert!(root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).is_err());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn an_acl_on_an_existing_release_folder_is_a_change_in_the_preflight_and_root_clears_it() {
         let r = rig();
@@ -1304,8 +1393,31 @@ pub(crate) mod tests {
         assert!(adapter_config(&r)["backend_gateway"]["signin"].is_null());
     }
 
+    /// On a server the adapter's key is in the host's own folder, and the configuration names exactly that path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_adapter_key_path_is_the_host_folders_own() {
+        let l = Layout::system(0, PathBuf::new());
+        let mut r = rig();
+        with_adapter(&mut r, "0.3.0");
+        let b = registered(&mut r, owners());
+        let mut reg = r.plan.registration.clone().unwrap();
+        reg.adapter_kid = Some("oKIywvGUpTVTyxMQ3bwIIeQUudfr_CkLMjCE19ECD-U".into());
+        r.pins.adapter_signin_from = Some("0.3.0".into());
+        let s = crate::adapter::signin(&l, &b, Some(&reg), reg.adapter_kid.as_deref(), &r.pins).unwrap();
+        assert_eq!(s.key_path, "/var/lib/ekka-desk-host/backend/adapter-key.pem");
+        let issuer = identity::issuer("prod", ORG).unwrap();
+        let cfg = crate::adapter::config_bytes(&l, ORG, r.plan.adapter.as_ref().unwrap(), &issuer, Some(&s)).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&cfg).unwrap();
+        assert_eq!(v["backend_gateway"]["signin"]["key_path"], "/var/lib/ekka-desk-host/backend/adapter-key.pem");
+        let mut wrong = s.clone();
+        wrong.key_path = "/tmp/adapter-key.pem".into();
+        assert!(crate::adapter::config_bytes(&l, ORG, r.plan.adapter.as_ref().unwrap(), &issuer, Some(&wrong)).is_err());
+    }
+
     /// The adapter opens its key one folder at a time from `/`, refusing a link: `/var` is one on a Mac, so the
     /// path written is the real one.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_adapter_key_path_is_the_real_private_var_path() {
         let l = Layout::system(501, PathBuf::from("/Users/dev"));
@@ -1388,17 +1500,23 @@ pub(crate) mod tests {
         none.registration = None;
         root_apply(&none, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
         assert_eq!(read().action, "stop");
-        // A malformed or production registration stops it the same way, with no error before the cleanup.
+        // A malformed registration, or one of the other class, stops it the same way, with no error before the
+        // cleanup.
         registered(&mut r, owners());
-        let mut prod = crate::registration::tests::answer(&Binding::read(&r.layout.binding()).unwrap().unwrap());
-        prod["gateway"]["gateway_id"] = "urn:ekka:desk-gateway:production:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b".into();
+        let mut other = crate::registration::tests::answer(&Binding::read(&r.layout.binding()).unwrap().unwrap());
+        other["gateway"]["gateway_id"] = format!(
+            "urn:ekka:desk-gateway:{}:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b",
+            crate::registration::tests::OTHER_CLASS
+        )
+        .into();
         let mut bad = r.plan.clone();
-        bad.registration = Some(Registration::from_answer(&prod).unwrap());
+        bad.registration = Some(Registration::from_answer(&other).unwrap());
         root_apply(&bad, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
         assert!(!r.layout.gateway_toml().exists());
         assert_eq!(read().action, "stop");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_legacy_binding_anyone_else_could_have_written_is_refused() {
         let r = rig();
@@ -1432,6 +1550,26 @@ pub(crate) mod tests {
         bytes
     }
 
+    /// A server's plan names its desks' limit, and root writes it into the ceiling the runner reads; a limit
+    /// outside the compiled-in range is refused before any write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_plan_writes_its_desk_limit_into_the_ceiling() {
+        let r = rig();
+        let mut limited = r.plan.clone();
+        limited.resources = Some(Resources { max_cpu_millicores: 2000, max_memory_mib: 4096 });
+        root_apply(&limited, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let c: records::Ceiling =
+            serde_json::from_slice(&std::fs::read(r.layout.records().join(records::CEILING)).unwrap()).unwrap();
+        assert_eq!(c.resources, limited.resources);
+        let before = snapshot(r.dir.path());
+        let mut huge = r.plan.clone();
+        huge.resources = Some(Resources { max_cpu_millicores: 64_000, max_memory_mib: 4096 });
+        assert!(root_apply(&huge, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).is_err());
+        assert_eq!(snapshot(r.dir.path()), before);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_developer_mac_plan_naming_a_desk_limit_is_refused_before_any_write() {
         let r = rig();
@@ -1480,7 +1618,7 @@ pub(crate) mod tests {
         std::fs::remove_file(&marker).unwrap(); // the developer's side confirmed the first start
                                                 // Another valid registration for this installation: the record changes, then the step stops.
         let mut other = crate::registration::tests::answer(&b);
-        let id = "urn:ekka:desk-gateway:development:1b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+        let id = crate::registration::tests::OTHER_GATEWAY;
         other["gateway"]["gateway_id"] = id.into();
         other["gateway"]["oidc"]["audience"] = id.into();
         let mut next = r.plan.clone();
@@ -1512,6 +1650,7 @@ pub(crate) mod tests {
     }
 
     /// A binding as the first release wrote it, in `ekka-dev/<uid>/`.
+    #[cfg(target_os = "macos")]
     fn plant_legacy(l: &Layout, uid: u32, org: &str) -> Binding {
         let dir = l.ekka_dev().join(uid.to_string());
         std::fs::create_dir_all(&dir).unwrap();
@@ -1527,6 +1666,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_legacy_binding_for_another_developer_or_organization_is_refused_before_any_change() {
         for (uid, org) in [(me().uid + 1, ORG), (me().uid, FOREIGN)] {
             let r = rig();
@@ -1546,6 +1686,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn this_developers_legacy_binding_is_carried_over_and_retired() {
         let r = rig();
         let old = plant_legacy(&r.layout, me().uid, ORG);
@@ -1616,7 +1757,10 @@ pub(crate) mod tests {
         let o = oidc_of(&r.layout);
         assert_eq!(o["issuer"].as_str(), Some(format!("https://govern.ekka.ai/oidc/orgs/{ORG}").as_str()));
         assert_eq!(o["audience"].as_str(), Some(GATEWAY));
-        assert_eq!(o["roles_claim"].as_str(), Some("ekka_roles.development"));
+        assert_eq!(
+            o["roles_claim"].as_str(),
+            Some(format!("ekka_roles.{}", crate::platform::os::GATEWAY_CLASS).as_str())
+        );
         let before = std::fs::read(r.layout.gateway_toml()).unwrap();
         // A plan carrying its own issuer, as the previous plan format did, is not a plan root reads.
         let mut forged = serde_json::to_value(&r.plan).unwrap();
@@ -1717,13 +1861,14 @@ pub(crate) mod tests {
             for mut ctx in [Ctx::check(), Ctx::apply()] {
                 let e = root_apply(&second, &layout, owners(), &r.pins, &r.roots, &mut ctx).unwrap_err();
                 assert_eq!(e.kind, crate::error::Kind::Refused, "{e}");
-                assert!(e.reason.contains("One installation per Mac"), "{e}");
+                assert!(e.reason.contains(&format!("One installation per {}", crate::platform::os::MACHINE)), "{e}");
                 assert!(ctx.changes.is_empty());
             }
         }
         assert_eq!(snapshot(r.dir.path()), before, "no shared record, release or link changed");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn an_exposed_ca_key_is_never_used_again_and_rotation_replaces_ca_and_certificate() {
         let r = rig();
@@ -1769,7 +1914,7 @@ pub(crate) mod tests {
         use std::os::unix::process::CommandExt;
         assert_eq!(rustix::process::geteuid().as_raw(), 0, "run with sudo");
         let dev_uid: u32 = std::env::var("SUDO_UID").expect("run with sudo").parse().unwrap();
-        let dev = crate::platform::macos::user_by_uid(dev_uid).unwrap();
+        let dev = crate::platform::os::user_by_uid(dev_uid).unwrap();
         // Under /private/tmp, not root's own temporary folder, which the developer cannot enter: a refusal must
         // come from what install wrote, never from a folder above it. The two allowed reads below prove that.
         let dir = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
@@ -1780,7 +1925,8 @@ pub(crate) mod tests {
         std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o755)).unwrap();
         r.layout = Layout { top, uid: dev.uid, home: dev.home.clone() };
         r.plan.want.uid = dev.uid;
-        let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev: Owner { uid: dev.uid, gid: dev.gid } };
+        let dev = Owner { uid: dev.uid, gid: dev.gid };
+        let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway: dev };
         registered(&mut r, owners);
 
         let as_dev = |prog: &str, args: &[&std::path::Path]| {

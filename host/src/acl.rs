@@ -7,7 +7,9 @@
 
 use std::os::fd::AsFd;
 
-use crate::error::{failed, refused, Result};
+use crate::error::Result;
+#[cfg(target_os = "macos")]
+use crate::error::{failed, refused};
 
 /// What an ACL must not grant to anyone but root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

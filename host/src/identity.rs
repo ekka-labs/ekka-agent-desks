@@ -70,7 +70,8 @@ pub fn issuer(env: &str, org: &str) -> Result<String> {
     Ok(format!("{}/oidc/orgs/{org}", govern_origin(env)?))
 }
 
-/// The machine class a gateway id names. A Mac is a development machine: a production gateway is refused.
+/// The machine class a gateway id names, which must be this platform's: a developer's Mac takes only a development
+/// gateway, an org-controlled Linux server only a production one.
 pub fn gateway_class(gateway_id: &str) -> Result<&str> {
     let rest = gateway_id
         .strip_prefix(GATEWAY_ID_PREFIX)
@@ -81,8 +82,11 @@ pub fn gateway_class(gateway_id: &str) -> Result<&str> {
         return Err(refused("the gateway id does not end in a lowercase uuid"));
     }
     match class {
-        "development" => Ok(class),
+        c if c == crate::platform::os::GATEWAY_CLASS => Ok(class),
         "production" => Err(refused("a production gateway is never installed on a developer Mac")),
+        "development" => {
+            Err(refused("a development gateway is never installed on a server: a server takes production work"))
+        }
         _ => Err(refused("the gateway id names no machine class this release knows")),
     }
 }
@@ -138,15 +142,24 @@ impl Profile {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const SAMPLE: &str = include_str!("../../deploy/macos/identity-profile.sample.json");
+    /// The shipped sample profile, as this platform's registration would read: a server's is production, at
+    /// 127.0.0.1.
+    pub(crate) fn sample() -> String {
+        let s = include_str!("../../deploy/macos/identity-profile.sample.json");
+        if cfg!(target_os = "macos") {
+            return s.to_string();
+        }
+        s.replace("development", crate::platform::os::GATEWAY_CLASS)
+            .replace("https://host.docker.internal:8080", &crate::registration::gateway_endpoint())
+    }
     const ORG: &str = "7c1e2a3b-4d5e-4f60-8a71-92b3c4d5e6f7";
 
     #[test]
     fn the_sample_profile_is_accepted() {
-        let p = Profile::parse(SAMPLE).unwrap();
+        let p = Profile::parse(&sample()).unwrap();
         assert_eq!(p.org, ORG);
         assert!(p.registration.is_some());
     }
@@ -156,10 +169,11 @@ mod tests {
         assert_eq!(issuer("prod", ORG).unwrap(), format!("https://govern.ekka.ai/oidc/orgs/{ORG}"));
         assert_eq!(issuer("dev", ORG).unwrap(), format!("https://govern.dev.ekka.ai/oidc/orgs/{ORG}"));
         assert!(issuer("local", ORG).is_err(), "no Govern origin for local");
-        let id = "urn:ekka:desk-gateway:development:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+        let id = crate::registration::tests::GATEWAY;
         let g = gateway_oidc("staging", ORG, id).unwrap();
         assert_eq!(g.issuer, format!("https://govern.staging.ekka.ai/oidc/orgs/{ORG}"));
-        assert_eq!((g.audience.as_str(), g.roles_claim.as_str()), (id, "ekka_roles.development"));
+        let roles = format!("ekka_roles.{}", crate::platform::os::GATEWAY_CLASS);
+        assert_eq!((g.audience.as_str(), g.roles_claim.as_str()), (id, roles.as_str()));
         assert_eq!(
             (g.admin_role.as_str(), g.user_role.as_str(), g.jwks_ttl_secs),
             ("openshell-admin", "openshell-user", 300)
@@ -174,18 +188,21 @@ mod tests {
             ("gateway", serde_json::json!({"issuer": "https://attacker.example.com"})),
             ("callers", serde_json::json!({"adapter": {"subject": "attacker"}})),
         ] {
-            let mut p: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+            let mut p: serde_json::Value = serde_json::from_str(&sample()).unwrap();
             p[k] = v;
             assert!(Profile::parse(&p.to_string()).is_err(), "{k} must be refused");
         }
     }
 
     #[test]
-    fn only_a_development_gateway_is_accepted_on_a_mac() {
-        assert!(gateway_class("urn:ekka:desk-gateway:production:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b").is_err());
+    fn only_this_platforms_class_of_gateway_is_accepted() {
+        // A Mac takes only development gateways, a server only production ones.
+        let other = if cfg!(target_os = "macos") { "production" } else { "development" };
+        assert!(gateway_class(&format!("urn:ekka:desk-gateway:{other}:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b")).is_err());
+        assert!(gateway_class(crate::registration::tests::GATEWAY).is_ok());
         assert!(gateway_class("urn:ekka:desk-gateway:development:not-a-uuid").is_err());
         assert!(gateway_class("ekka-desks").is_err());
-        let mut p: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+        let mut p: serde_json::Value = serde_json::from_str(&sample()).unwrap();
         p.as_object_mut().unwrap().remove("registration");
         assert_eq!(Profile::parse(&p.to_string()).unwrap().registration, None, "before registration");
     }

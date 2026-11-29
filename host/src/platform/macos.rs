@@ -24,9 +24,30 @@ pub const LABEL_BACKEND: &str = "com.ekka.desks.backend";
 pub const GATEWAY_NAME: &str = "ekka-desks";
 /// The gateway workspace that holds this organization's desks.
 pub const WORKSPACE: &str = "desks";
+/// What this machine is called in what the host says.
+pub const MACHINE: &str = "Mac";
+/// The command that registers, enrolls and sets up this machine's desks, run by the developer.
+pub const SETUP_COMMAND: &str = "ekka desk setup --this-mac";
 pub const GATEWAY_PORT: u16 = 8080;
 pub const HEALTH_PORT: u16 = 8081;
 pub const INTERCEPTOR_AUDIENCE: &str = "urn:ekka:openshell:interceptor";
+/// The name desk supervisors and EKKA verify the gateway's certificate by; Docker Desktop resolves it to the Mac.
+pub const GATEWAY_DNS: &str = "host.docker.internal";
+/// What a desk supervisor dials (Docker Desktop's name for the Mac).
+pub const GATEWAY_HOST: &str = GATEWAY_DNS;
+/// OpenShell's supervisor network mode on a Mac: bridge, inside Docker Desktop's VM.
+pub const SUPERVISOR_NETWORK_MODE: &str = "bridge";
+/// Where a Linux server links `ekka` for everyone. A Mac never installs it (the developer's own `ekka` runs): the
+/// root plan never names one there.
+pub const EKKA_LINK: &str = "/usr/local/bin/ekka";
+/// Where the adapter reads the installation's baseline policy (`/etc/ekka-backend/baseline-policy.json`, compiled
+/// into ekka-backend), relative to `/` and without a link on the way.
+pub const ADAPTER_BASELINE_DIR: &str = "private/etc/ekka-backend";
+/// A developer's Mac never takes production work.
+pub const GATEWAY_CLASS: &str = "development";
+/// The binding's profile and runtime for this platform.
+pub const PROFILE: &str = "developer-native";
+pub const RUNTIME: &str = "docker-desktop";
 
 pub const CA_KEY: &str = "ca.key";
 pub const CA_CERT: &str = "ca.crt";
@@ -77,6 +98,14 @@ impl Layout {
     }
     pub fn run_dir(&self) -> PathBuf {
         self.d().join("run")
+    }
+    /// Where `gateway-setup` keeps its record: the developer runs both the gateway and the setup.
+    pub fn gateway_setup_dir(&self) -> PathBuf {
+        self.gateway_dir()
+    }
+    /// The folder of the Enclave's interceptor socket: the developer's run folder (one user runs everything).
+    pub fn interceptor_dir(&self) -> PathBuf {
+        self.run_dir()
     }
     /// The digest of the executor settings the Enclave was last started with (`adapter::ExecutorSettings`), the
     /// developer's own file in the developer's own run folder.
@@ -194,6 +223,11 @@ pub fn developer() -> Result<User> {
         )));
     }
     user_by_uid(uid)
+}
+
+/// A Mac runs everything as the developer: no service user to make.
+pub fn ensure_service_users() -> Result<Vec<String>> {
+    Ok(Vec::new())
 }
 
 /// One LaunchAgent's contents.

@@ -188,6 +188,23 @@ impl GatewayAdmin for GatewayGrpc {
         }
     }
 
+    fn remove_member(&mut self, pass: &Pass, workspace: &str, subject: &str) -> std::result::Result<(), Stop> {
+        let req = with_pass(
+            api::RemoveWorkspaceMemberRequest {
+                workspace_scope: named(workspace),
+                principal_subject: subject.into(),
+                allow_missing: true,
+                ..Default::default()
+            },
+            pass,
+        )?;
+        match self.rt.block_on(self.client.remove_workspace_member(req)) {
+            Ok(_) => Ok(()),
+            Err(s) if s.code() == tonic::Code::NotFound => Ok(()),
+            Err(s) => Err(refused_by("RemoveWorkspaceMember", &format!("removing {subject} from {workspace}"), &s)),
+        }
+    }
+
     fn profiles(&mut self, pass: &Pass) -> std::result::Result<Vec<ProviderProfile>, Stop> {
         let mut out = Vec::new();
         let mut token = String::new();

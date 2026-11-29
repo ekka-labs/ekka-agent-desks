@@ -567,6 +567,7 @@ mod tests {
         assert!(ensure_dir(&top, "gateway", 0o700, me(), "gateway").is_err());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_trusted_folder_whose_acl_lets_another_user_add_or_delete_is_refused() {
         let t = tempfile::tempdir().unwrap();
@@ -579,6 +580,7 @@ mod tests {
         assert!(e.reason.contains("access control list"), "{e}");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_record_with_an_acl_is_rewritten_clean_and_a_new_file_inherits_nothing() {
         let t = tempfile::tempdir().unwrap();
@@ -599,6 +601,7 @@ mod tests {
         assert!(!crate::acl::has_entries(&sub).unwrap(), "a new folder inherits nothing either");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_secret_must_be_its_owners_alone() {
         let t = tempfile::tempdir().unwrap();

@@ -24,7 +24,7 @@ use crate::fsx;
 use crate::gateway_config;
 use crate::local_build::{self, LocalBuild};
 use crate::meter;
-use crate::platform::macos::{
+use crate::platform::os::{
     self, Layout, BUNDLE, CA_CERT, CA_KEY, GATEWAY_PORT, LABEL_BACKEND, LABEL_ENCLAVE, LABEL_GATEWAY, LEAF_KEY,
     LEAF_META,
 };
@@ -109,9 +109,17 @@ pub struct Status {
     pub gateway_endpoint: String,
     /// The gateway workspace desks live in (`gateway_workspace`).
     pub gateway_workspace: &'static str,
+    /// The name clients verify the gateway's certificate by (`gateway_tls_domain`).
+    pub gateway_tls_domain: &'static str,
+    /// The class a registration of this machine must have (`gateway_class`): a Mac's is development, a server's
+    /// production.
+    pub gateway_class: &'static str,
     pub services: Vec<Service>,
     /// The gateway's one-time setup (`gateway-setup`): ok when the last setup read back what this installation needs.
     pub bootstrap: Check,
+    /// The people that setup made members of the gateway's workspace (`person/{user}`, sorted), as Govern granted
+    /// them when it ran; empty until it finished. `ekka desk setup` runs setup again when Govern's grants differ.
+    pub gateway_people: Vec<String>,
     /// Said plainly: a developer's Mac gives a desk no CPU or memory limit of its own in this release.
     pub desk_limits: String,
     pub checks: Vec<Check>,
@@ -148,7 +156,12 @@ fn check_binding(l: &Layout) -> (Check, Option<Binding>) {
             Ok(()) => (
                 fail(
                     "binding",
-                    format!("this Mac's desk host is installed for uid {}, not {} (one per Mac)", b.uid, l.uid),
+                    format!(
+                        "this {m}'s desk host is installed for uid {}, not {} (one per {m})",
+                        b.uid,
+                        l.uid,
+                        m = crate::platform::os::MACHINE
+                    ),
                 ),
                 Some(b),
             ),
@@ -161,18 +174,22 @@ fn check_binding(l: &Layout) -> (Check, Option<Binding>) {
 
 fn check_release(l: &Layout, pins: &Pins) -> Check {
     let want = format!("releases/{}", pins.release_id());
-    match std::fs::read_link(l.opt().join("current")) {
-        Ok(t) if t == Path::new(&want) => {}
+    // A Linux server's release also names its `ekka` (`<release>-<ekka sha256 prefix>`).
+    let release = match std::fs::read_link(l.opt().join("current")) {
+        Ok(t) if t == Path::new(&want) => pins.release_id(),
+        Ok(t) if cfg!(target_os = "linux") && t.to_string_lossy().starts_with(&format!("{want}-")) => {
+            t.to_string_lossy().trim_start_matches("releases/").to_string()
+        }
         Ok(t) => return fail("release", format!("current is {}, not {want}", t.display())),
         Err(_) => return fail("release", "no current release"),
-    }
+    };
     if let Err(e) = expect(&l.opt(), 0, 0o755) {
         return fail("release", e);
     }
     let mut programs = vec![&pins.gateway];
     programs.extend(pins.adapter.as_ref());
     for p in programs {
-        let path = l.release_dir(&pins.release_id()).join("bin").join(&p.binary);
+        let path = l.release_dir(&release).join("bin").join(&p.binary);
         if let Err(e) = expect(&path, 0, 0o755) {
             return fail("release", e);
         }
@@ -239,27 +256,28 @@ fn check_records(l: &Layout, pins: &Pins, local: Option<&LocalBuild>) -> Check {
     )
 }
 
-fn check_folders(l: &Layout) -> Check {
+fn check_folders(l: &Layout, owners: Owners) -> Check {
     from(
         "folders",
         (|| {
             expect(&l.d(), 0, 0o755)?;
-            for p in [
-                l.enclave_home(),
-                l.gateway_dir(),
-                l.backend_dir(),
-                l.run_dir(),
-                l.backend_socket_dir(),
-                l.permits_dir(),
-            ] {
+            for p in [l.enclave_home(), l.backend_dir(), l.run_dir(), l.backend_socket_dir(), l.permits_dir()] {
                 expect(&p, l.uid, 0o700)?;
+            }
+            expect(&l.gateway_dir(), owners.gateway.uid, 0o700)?;
+            if l.interceptor_dir() != l.run_dir() {
+                expect(&l.interceptor_dir(), l.uid, 0o750)?;
+                let g = std::fs::symlink_metadata(l.interceptor_dir()).map_err(|e| e.to_string())?.gid();
+                if g != owners.gateway.gid {
+                    return Err(format!("{} must have the gateway's group", l.interceptor_dir().display()));
+                }
             }
             Ok(())
         })(),
     )
 }
 
-fn check_tls(l: &Layout) -> Check {
+fn check_tls(l: &Layout, owners: Owners) -> Check {
     from(
         "certificates",
         (|| {
@@ -271,7 +289,7 @@ fn check_tls(l: &Layout) -> Check {
                 return Err(format!("{}: {why}; run install --rotate-ca", t.join(CA_KEY).display()));
             }
             expect(&t.join(CA_CERT), 0, 0o644)?;
-            expect(&t.join(LEAF_KEY), l.uid, 0o600)?;
+            expect(&t.join(LEAF_KEY), owners.gateway.uid, 0o600)?;
             expect(&t.join(BUNDLE), 0, 0o644)?;
             let ca = std::fs::read(t.join(CA_CERT)).map_err(|e| e.to_string())?;
             let meta: Option<LeafMeta> =
@@ -326,13 +344,13 @@ fn services(l: &Layout, pins: &Pins) -> Vec<Service> {
     labels
         .into_iter()
         .map(|label| {
-            let s = macos::service_state(l.uid, label);
+            let s = os::service_state(l.uid, label);
             Service { label, loaded: s.loaded, running: s.running, pid: s.pid }
         })
         .collect()
 }
 
-fn check_socket(id: &'static str, p: &Path, uid: u32) -> Check {
+fn check_socket(id: &'static str, p: &Path, uid: u32, mode: u32) -> Check {
     from(
         id,
         (|| {
@@ -341,8 +359,8 @@ fn check_socket(id: &'static str, p: &Path, uid: u32) -> Check {
             if !m.file_type().is_socket() {
                 return Err(format!("{} is not a socket", p.display()));
             }
-            if m.uid() != uid || m.permissions().mode() & 0o777 != 0o600 {
-                return Err(format!("{} must be owned by uid {uid} with mode 600", p.display()));
+            if m.uid() != uid || m.permissions().mode() & 0o777 != mode {
+                return Err(format!("{} must be owned by uid {uid} with mode {mode:o}", p.display()));
             }
             Ok(())
         })(),
@@ -382,9 +400,20 @@ fn check_docker(docker: &Docker) -> Check {
     from(
         "docker",
         (|| {
+            // On a server only root and the gateway's own user may reach Docker. The Enclave's user (the only other
+            // one status runs as there) cannot, by design: say so, rather than tell it to start a running Docker.
+            #[cfg(target_os = "linux")]
+            if rustix::process::geteuid().as_raw() != 0 {
+                return Err(
+                    "not checked: only root and the gateway's user may reach Docker on this server; sudo ekka-desk-host \
+                     status checks it"
+                        .to_string(),
+                );
+            }
             let i = docker.info().map_err(|e| e.reason)?;
-            if i.os_type != "linux" || i.arch != "aarch64" {
-                return Err(format!("Docker's VM is {}/{}, not linux/aarch64", i.os_type, i.arch));
+            let arch = crate::runtime::docker::ENGINE_ARCH;
+            if i.os_type != "linux" || i.arch != arch {
+                return Err(format!("Docker is {}/{}, not linux/{arch}", i.os_type, i.arch));
             }
             Ok(())
         })(),
@@ -396,7 +425,7 @@ fn check_host_binary() -> Check {
     from(
         "host_binary",
         std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
-            macos::trusted_self(&exe, Path::new(macos::HOST_BINARY), Path::new("/"), 0).map_err(|e| e.reason)
+            os::trusted_self(&exe, Path::new(os::HOST_BINARY), Path::new("/"), 0).map_err(|e| e.reason)
         }),
     )
 }
@@ -464,10 +493,15 @@ fn check_adapter_signin(l: &Layout, pins: &Pins, binding: &Binding, key: &KeySta
 
 /// The status of this Mac's desk host for the developer `l.uid`.
 pub fn status(l: &Layout, pins: &Pins, env: Option<&str>) -> Status {
-    let owners = Owners {
-        root: crate::fsx::Owner { uid: 0, gid: 0 },
-        dev: crate::fsx::Owner { uid: l.uid, gid: rustix::process::getgid().as_raw() },
-    };
+    let dev = crate::fsx::Owner { uid: l.uid, gid: rustix::process::getgid().as_raw() };
+    // On a Linux server the gateway is its own user's; on a Mac it is the developer's.
+    #[cfg(target_os = "linux")]
+    let gateway = os::gateway_user()
+        .map(|u| crate::fsx::Owner { uid: u.uid, gid: u.gid })
+        .unwrap_or(crate::fsx::Owner { uid: u32::MAX, gid: u32::MAX });
+    #[cfg(target_os = "macos")]
+    let gateway = dev;
+    let owners = Owners { root: crate::fsx::Owner { uid: 0, gid: 0 }, dev, gateway };
     status_with(l, pins, env, owners)
 }
 
@@ -487,15 +521,18 @@ pub fn status_with(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners) -
         checks.extend([
             check_release(l, pins),
             check_records(l, pins, local.as_ref()),
-            check_folders(l),
-            check_tls(l),
+            check_folders(l, owners),
+            check_tls(l, owners),
             check_gateway_config(l, binding.as_ref()),
         ]);
     }
     let docker = Docker::new(&l.docker_socket());
     let vm = docker.info().ok().map(|i| (i.cpus, i.memory_bytes >> 20));
     checks.push(check_docker(&docker));
-    checks.push(check_meter(&docker, pins));
+    // Only a Mac runs the memory meter; a Linux server's Enclave reads its own /proc.
+    if cfg!(target_os = "macos") {
+        checks.push(check_meter(&docker, pins));
+    }
     let env = env.or(binding.as_ref().map(|b| b.env.as_str())).unwrap_or("prod");
     let enrolled = adapter::read_enclave_values(&adapter::enclave_env_path(l, env)).ok().flatten();
     if let (Some(e), Some(b)) = (&enrolled, &binding) {
@@ -515,7 +552,9 @@ pub fn status_with(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners) -
         checks.push(check_adapter_key(&key));
         checks.push(check_adapter_signin(l, pins, b, &key));
     }
-    let bootstrap = from("bootstrap", crate::gateway_setup::check(l, owners));
+    let setup = crate::gateway_setup::check(l, owners);
+    let bootstrap = from("bootstrap", setup.as_ref().map(|_| ()).map_err(Clone::clone));
+    let gateway_people = setup.unwrap_or_default();
     let ok = checks.iter().all(|c| c.ok) && bootstrap.ok;
     Status {
         schema: STATUS_SCHEMA,
@@ -530,10 +569,30 @@ pub fn status_with(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners) -
         adapter_kid: key.kid().map(str::to_string),
         gateway_endpoint: crate::registration::gateway_endpoint(),
         gateway_workspace: crate::registration::GATEWAY_WORKSPACE,
+        gateway_tls_domain: crate::registration::GATEWAY_TLS_DOMAIN,
+        gateway_class: crate::registration::GATEWAY_CLASS,
         services,
         bootstrap,
-        desk_limits: crate::install::no_desk_limits(vm),
+        gateway_people,
+        desk_limits: desk_limits_line(l, vm),
         checks,
+    }
+}
+
+/// What bounds one desk: on a Mac, Docker Desktop's VM (no limit of its own in this release); on a server, the
+/// ceiling install wrote into the records.
+fn desk_limits_line(l: &Layout, vm: Option<(u64, u64)>) -> String {
+    if cfg!(target_os = "macos") {
+        return crate::install::no_desk_limits(vm);
+    }
+    let ceiling = std::fs::read(l.records().join(crate::records::CEILING))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<crate::records::Ceiling>(&b).ok());
+    match ceiling.and_then(|c| c.resources) {
+        Some(r) => {
+            format!("each desk may use at most {} millicores and {} MiB", r.max_cpu_millicores, r.max_memory_mib)
+        }
+        None => "no desk limit is written yet: run sudo ekka-desk-host install".into(),
     }
 }
 
@@ -552,7 +611,9 @@ pub fn doctor(l: &Layout, pins: &Pins) -> Doctor {
     let local_build = s.local_build.clone();
     let pins = &pins.with_local(local_build.as_ref().map(|lb| &lb.parts));
     let mut checks = s.checks;
-    checks.push(check_socket("interceptor_socket", &l.interceptor_socket(), l.uid));
+    // The interceptor's socket is shared with the gateway's group on a Linux server (0660); every other is 0600.
+    let interceptor_mode = if l.interceptor_dir() == l.run_dir() { 0o600 } else { 0o660 };
+    checks.push(check_socket("interceptor_socket", &l.interceptor_socket(), l.uid, interceptor_mode));
     checks.push(from(
         "interceptor_answers",
         std::os::unix::net::UnixStream::connect(l.interceptor_socket())
@@ -560,8 +621,8 @@ pub fn doctor(l: &Layout, pins: &Pins) -> Doctor {
             .map_err(|e| format!("the Enclave's interceptor does not answer: {e}")),
     ));
     if pins.adapter.is_some() {
-        checks.push(check_socket("adapter_socket", &l.adapter_socket(), l.uid));
-        checks.push(check_socket("claim_socket", &l.claim_socket(), l.uid));
+        checks.push(check_socket("adapter_socket", &l.adapter_socket(), l.uid, 0o600));
+        checks.push(check_socket("claim_socket", &l.claim_socket(), l.uid, 0o600));
     }
     let gw = SocketAddr::from((GATEWAY_IP, GATEWAY_PORT));
     checks.push(from(
@@ -619,10 +680,15 @@ mod tests {
         assert!(s.checks.iter().all(|c| c.ok || c.reason.is_some()), "every failure has a reason");
         let by_id = |id: &str| s.checks.iter().find(|c| c.id == id).unwrap();
         assert_eq!(by_id("binding").reason.as_deref(), Some("not installed: run ekka-desk-host install"));
-        assert!(by_id("host_binary").reason.as_deref().unwrap().contains(macos::HOST_BINARY));
+        assert!(by_id("host_binary").reason.as_deref().unwrap().contains(os::HOST_BINARY));
         assert!(!s.bootstrap.ok && s.bootstrap.reason.as_deref().unwrap().starts_with("not done"), "{:?}", s.bootstrap);
-        assert!(s.desk_limits.starts_with("desks on this Mac have no CPU or memory limit of their own"));
-        assert!(s.desk_limits.contains("the room check still holds jobs when the VM is short of memory"));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(s.desk_limits.starts_with("desks on this Mac have no CPU or memory limit of their own"));
+            assert!(s.desk_limits.contains("the room check still holds jobs when the VM is short of memory"));
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(s.desk_limits, "no desk limit is written yet: run sudo ekka-desk-host install");
     }
 
     #[test]
@@ -660,8 +726,14 @@ mod tests {
         assert_eq!((jwk["kty"].as_str(), jwk["crv"].as_str()), (Some("EC"), Some("P-256")));
         assert_eq!(jwk.as_object().unwrap().len(), 4, "only kty, crv, x and y: never d");
         assert_eq!(json["adapter_kid"].as_str(), made.state.kid());
-        // What `ekka desk setup --this-mac` registers: the same values a registration is checked against.
-        assert_eq!(json["gateway_endpoint"].as_str(), Some("https://host.docker.internal:8080"));
+        // What `ekka desk setup` registers: the same values a registration is checked against.
+        #[cfg(target_os = "macos")]
+        let want = ("https://host.docker.internal:8080", "host.docker.internal", "development");
+        #[cfg(target_os = "linux")]
+        let want = ("https://127.0.0.1:8080", "localhost", "production");
+        assert_eq!(json["gateway_endpoint"].as_str(), Some(want.0));
+        assert_eq!(json["gateway_tls_domain"].as_str(), Some(want.1));
+        assert_eq!(json["gateway_class"].as_str(), Some(want.2));
         assert_eq!(json["gateway_workspace"].as_str(), Some("desks"));
         let pem = std::fs::read_to_string(r.layout.backend_dir().join(adapter_key::KEY_FILE)).unwrap();
         let text = json.to_string();
@@ -677,9 +749,9 @@ mod tests {
         let _l = std::os::unix::net::UnixListener::bind(&p).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         let me = rustix::process::getuid().as_raw();
-        assert!(check_socket("s", &p, me).ok);
+        assert!(check_socket("s", &p, me, 0o600).ok);
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(!check_socket("s", &p, me).ok);
-        assert!(!check_socket("s", &t.path().join("none.sock"), me).ok);
+        assert!(!check_socket("s", &p, me, 0o600).ok);
+        assert!(!check_socket("s", &t.path().join("none.sock"), me, 0o600).ok);
     }
 }

@@ -12,8 +12,11 @@ use crate::error::{refused, Result};
 use crate::util::{is_uuid, new_uuid};
 
 pub const SCHEMA: &str = "ekka-desk-host.binding/v1";
-pub const PROFILE: &str = "developer-native";
-pub const RUNTIME: &str = "docker-desktop";
+pub use crate::platform::os::{PROFILE, RUNTIME};
+
+/// A developer's Mac: the one profile whose desks have no CPU or memory limit of their own in this release. Every
+/// other profile (a server's) has one. Named here once, so no check reads "this platform's profile" as "no limit".
+pub const DEVELOPER_PROFILE: &str = "developer-native";
 
 /// What the binding must say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,10 +86,17 @@ impl Want {
 
 impl Binding {
     pub fn parse(data: &[u8]) -> Result<Self> {
-        let b: Binding = serde_json::from_slice(data)
-            .map_err(|_| refused("this Mac's installation binding is unreadable; it was not changed"))?;
+        let b: Binding = serde_json::from_slice(data).map_err(|_| {
+            refused(format!(
+                "this {}'s installation binding is unreadable; it was not changed",
+                crate::platform::os::MACHINE
+            ))
+        })?;
         if b.schema != SCHEMA || !is_uuid(&b.installation_id) || !is_uuid(&b.org) {
-            return Err(refused("this Mac's installation binding is not one this release reads; it was not changed"));
+            return Err(refused(format!(
+                "this {}'s installation binding is not one this release reads; it was not changed",
+                crate::platform::os::MACHINE
+            )));
         }
         Ok(b)
     }
@@ -109,9 +119,13 @@ impl Binding {
     pub fn check_same(&self, want: &Want) -> Result<()> {
         if self.org != want.org {
             return Err(refused(format!(
-                "this Mac's desk host (uid {}) is bound to organization {}; refusing organization {} before any \
-                 change. One installation per Mac, for one organization",
-                self.uid, self.org, want.org
+                "this {m}'s desk host (uid {}) is bound to organization {}; refusing organization {} before any \
+                 change. One installation per {m}, for one organization. To install for another organization, remove \
+                 this one first with sudo ekka-desk-host uninstall --purge, which removes its desks and data too",
+                self.uid,
+                self.org,
+                want.org,
+                m = crate::platform::os::MACHINE
             )));
         }
         let mut differ = Vec::new();
@@ -129,8 +143,9 @@ impl Binding {
         }
         if !differ.is_empty() {
             return Err(refused(format!(
-                "this Mac's desk host is bound to {}; nothing was changed. One installation per Mac",
-                differ.join(", ")
+                "this {m}'s desk host is bound to {}; nothing was changed. One installation per {m}",
+                differ.join(", "),
+                m = crate::platform::os::MACHINE
             )));
         }
         Ok(())
