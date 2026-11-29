@@ -89,9 +89,9 @@
       "image": "docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
     },
     "desk_image": {
-      "todo": "No kit release has published the desk image yet. From the first vX.Y.Z release's desk-image.yml summary, pin image as ghcr.io/ekka-labs/ekka-desk@<index digest> and image_id as the linux/arm64 config digest. CI's pins job then checks the signature and that config. Until then the host writes no desk-image record and desks wait, closed. An image built on the Mac is never recorded, except a dev --local-build.",
-      "image": null,
-      "image_id": null
+      "about": "The kit's v0.1.0 desk image, published and signed keyless by .github/workflows/desk-image.yml: its multi-platform index by digest, and image_id the linux/arm64 image's config digest. CI's pins job checks that the index is signed by this kit's release workflow on a version tag and that image_id is its linux/arm64 config. The host accepts the pulled image when Docker names it by either digest, and records the one Docker reports.",
+      "image": "ghcr.io/ekka-labs/ekka-desk@sha256:81ab2ca93a0ef7eae9ab51a3fc9207813d3d35af595c29521c020577c2b6ba1b",
+      "image_id": "sha256:c6964529d18e27f96213607d267446702790f99578803a6ca00fab109e566636"
     }
   }
 }

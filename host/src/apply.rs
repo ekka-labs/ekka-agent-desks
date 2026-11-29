@@ -893,6 +893,9 @@ pub(crate) mod tests {
         std::fs::write(&staged, fake_program()).unwrap();
         let mut pins = Pins::embedded().unwrap();
         pins.gateway.binary_sha256 = crate::util::sha256_hex(&fake_program());
+        // No desk image here: the record it makes is the subject of its own cases (`pinned_desk_image`), which use
+        // the embedded pin with the id Docker reports for it.
+        pins.desk_image = None;
         let layout = Layout { top, uid: me().uid, home };
         let plan = RootPlan {
             schema: PLAN_SCHEMA.into(),
@@ -1644,14 +1647,12 @@ pub(crate) mod tests {
         assert!(!r.layout.records().join(records::IMAGE).exists());
     }
 
-    /// A pinned desk image, with an index digest and a linux/arm64 config digest.
+    /// The embedded desk image pin (the kit's published release), with its index digest and linux/arm64 config digest.
     fn pinned_desk_image(r: &Rig) -> (crate::release::Pins, String, String) {
-        let (index, config) = (format!("sha256:{}", "1".repeat(64)), format!("sha256:{}", "2".repeat(64)));
+        let pin = Pins::embedded().unwrap().desk_image.expect("the kit's desk image is pinned");
+        let (index, config) = (pin.index_digest().to_string(), pin.image_id.clone());
         let mut pins = r.pins.clone();
-        pins.desk_image = Some(crate::release::DeskImagePin {
-            image: format!("ghcr.io/ekka-labs/ekka-desk@{index}"),
-            image_id: config.clone(),
-        });
+        pins.desk_image = Some(pin);
         (pins, index, config)
     }
 

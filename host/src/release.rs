@@ -461,7 +461,13 @@ mod tests {
         assert_eq!(p.gateway.archive_sha256, "b348a57b97dc755d6a668631d328dd03fa88dc1b3565f16a094c9c59a420c51a");
         assert!(p.adapter.is_none(), "the Darwin adapter is not published yet; pin it when it is");
         assert_eq!(p.adapter_version, None);
-        assert!(p.desk_image.is_none(), "no published desk image for a Mac yet; pin it when there is");
+        // The kit's v0.1.0 desk image: its index, and the linux/arm64 image's config.
+        let desk = p.desk_image.as_ref().unwrap();
+        assert_eq!(
+            desk.image,
+            "ghcr.io/ekka-labs/ekka-desk@sha256:81ab2ca93a0ef7eae9ab51a3fc9207813d3d35af595c29521c020577c2b6ba1b"
+        );
+        assert_eq!(desk.image_id, "sha256:c6964529d18e27f96213607d267446702790f99578803a6ca00fab109e566636");
         assert_eq!(
             p.meter_image,
             "docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
@@ -574,7 +580,11 @@ mod tests {
     fn a_pinned_desk_image_is_parsed_and_its_index_and_config_are_never_one_digest() {
         let mut p: Value = serde_json::from_str(kit::PINS_JSON).unwrap();
         p["macos"]["desk_image"]["image"] = format!("ghcr.io/ekka-labs/ekka-desk:v1.2.3@{INDEX}").into();
+        p["macos"]["desk_image"]["image_id"] = Value::Null;
         assert!(Pins::parse(&p.to_string()).is_err(), "half pinned");
+        p["macos"]["desk_image"]["image"] = Value::Null;
+        assert!(Pins::parse(&p.to_string()).unwrap().desk_image.is_none(), "nothing pinned: desks wait");
+        p["macos"]["desk_image"]["image"] = format!("ghcr.io/ekka-labs/ekka-desk:v1.2.3@{INDEX}").into();
         p["macos"]["desk_image"]["image_id"] = CONFIG.into();
         let pin = Pins::parse(&p.to_string()).unwrap().desk_image.unwrap();
         assert_eq!(pin, desk_pin(), "the tag beside the digest is dropped");
