@@ -247,7 +247,7 @@ pub fn verify(program: &Path, release: &dyn RunnerRelease, trust: &Trust, rekor:
         .into_iter()
         .flatten()
         .find(|a| a["target"] == TARGET)
-        .ok_or_else(|| refused(format!("ekka {version} has no Apple Silicon release")))?;
+        .ok_or_else(|| refused(format!("ekka {version} has no release for {TARGET}")))?;
     let name = format!("ekka-{version}-{TARGET}.tar.gz");
     if artifact["filename"] != name.as_str() {
         return Err(refused(format!("ekka {version}'s manifest names an unexpected archive")));

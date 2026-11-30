@@ -101,9 +101,9 @@ impl Launchd for GatewayLaunchd {
 pub fn read_pending(marker: &Path, uid: u32) -> Result<Option<RestartPending>> {
     let fix = |why: String| {
         refused(format!(
-            "{} {why}. Restart the gateway yourself (launchctl kickstart -k gui/{uid}/{LABEL_GATEWAY}), remove the \
-             file, and run install again",
-            marker.display()
+            "{} {why}. Restart the gateway yourself ({}), remove the file, and run install again",
+            marker.display(),
+            os::restart_hint(uid, LABEL_GATEWAY)
         ))
     };
     let meta = match std::fs::symlink_metadata(marker) {
@@ -130,6 +130,25 @@ fn clear_pending(marker: &Path, confirmed: &RestartPending, uid: u32) -> Result<
         Some(_) => Ok(false),
         None => Ok(true),
     }
+}
+
+/// What install says when the pinned desk image is in Docker: on this machine (a Mac or a server), never another's.
+fn pinned_image_line(image: &str, id: &str) -> String {
+    format!("the desk image {image} is the pinned one, {id} to Docker on this {}", os::MACHINE)
+}
+
+/// What install leaves pending when no backend adapter release is pinned for this kind of machine.
+fn no_adapter_pinned_line() -> String {
+    format!("the backend adapter: no release for a {} is pinned in this release yet", os::MACHINE)
+}
+
+/// What install leaves pending when no published desk image is pinned for this kind of machine.
+fn no_pinned_image_line() -> String {
+    let m = os::MACHINE;
+    format!(
+        "desks: no published desk image is pinned for a {m} yet, so no desk-image record is written and desks wait \
+         (closed). An image built on this {m} is never recorded"
+    )
 }
 
 /// What status, doctor and install say about desk limits on a developer's Mac.
@@ -448,7 +467,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
             Some(p)
         }
         None => {
-            out.pending.push("the backend adapter: its macOS release is not pinned in this release yet".into());
+            out.pending.push(no_adapter_pinned_line());
             None
         }
     };
@@ -478,15 +497,11 @@ pub fn run(args: &Args) -> Result<Outcome> {
             let img = docker.image(&pin.image)?.ok_or_else(|| failed(format!("Docker does not have {}", pin.image)))?;
             // Its id (the index digest or the pinned config digest), its RepoDigests and its platform.
             let id = pin.check_pulled(&img)?;
-            say(format!("the desk image {} is the pinned one, {id} to Docker on this Mac", pin.image));
+            say(pinned_image_line(&pin.image, &id));
             Some(id)
         }
         (None, None) => {
-            out.pending.push(
-                "desks: no published desk image is pinned for a Mac yet, so no desk-image record is written and desks \
-             wait (closed). An image built on this Mac is never recorded"
-                    .into(),
-            );
+            out.pending.push(no_pinned_image_line());
             None
         }
     };
@@ -634,8 +649,9 @@ pub fn run(args: &Args) -> Result<Outcome> {
                     }
                 }
             } else {
-                out.pending
-                    .push("the gateway: launchd did not confirm it stopped; install finishes it next time".into());
+                out.pending.push(
+                    "the gateway: the service manager did not confirm it stopped; install finishes it next time".into(),
+                );
             }
         }
         if std::fs::symlink_metadata(l.plist(LABEL_GATEWAY)).is_ok() {
@@ -736,8 +752,10 @@ pub fn run(args: &Args) -> Result<Outcome> {
                 GatewayAction::Unload | GatewayAction::Keep => {}
             }
             if pending.is_some() {
-                out.pending
-                    .push("the gateway: launchd did not confirm its restart; install finishes it next time".into());
+                out.pending.push(
+                    "the gateway: the service manager did not confirm its restart; install finishes it next time"
+                        .into(),
+                );
             }
             let ca = std::fs::read(l.tls_dir().join(os::CA_CERT)).unwrap_or_default();
             let addr = std::net::SocketAddr::from((tls::GATEWAY_IP, os::GATEWAY_PORT));
@@ -867,6 +885,29 @@ fn write_executor_record(path: &Path, digest: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    // Install speaks of the machine it runs on: a server is never told about "this Mac".
+    #[test]
+    fn install_names_the_machine_it_runs_on() {
+        let lines = [
+            pinned_image_line("ghcr.io/ekka-labs/ekka-desk@sha256:00", "sha256:00"),
+            no_pinned_image_line(),
+            no_adapter_pinned_line(),
+            crate::status::gateway_on_network("192.0.2.1"),
+            crate::status::no_image_pinned(),
+            crate::status::no_adapter_pinned_no_config(),
+            crate::release::signin_support(None, None).unwrap_err(),
+        ];
+        for line in &lines {
+            #[cfg(target_os = "linux")]
+            assert!((line.contains("this server") || line.contains("a server")) && !line.contains("Mac"), "{line}");
+            #[cfg(target_os = "macos")]
+            assert!((line.contains("this Mac") || line.contains("a Mac")) && !line.contains("server"), "{line}");
+        }
+        // Every machine joins the same environments: the refusal names no kind of machine.
+        let e = crate::identity::govern_origin("nowhere").unwrap_err();
+        assert!(!e.reason.contains("Mac") && !e.reason.contains("server"), "{e}");
+    }
+
     #[test]
     fn the_enclave_is_restarted_only_when_its_executor_settings_changed() {
         let (a, b) = ("a".repeat(64), "b".repeat(64));
@@ -989,7 +1030,14 @@ mod tests {
         assert_eq!(read_pending(&m, 501).unwrap(), None);
         std::fs::write(&m, b"not a marker").unwrap();
         let e = read_pending(&m, 501).unwrap_err();
-        assert!(e.reason.contains("is not a restart marker") && e.reason.contains("kickstart -k"), "{e}");
+        assert!(e.reason.contains("is not a restart marker"), "{e}");
+        #[cfg(target_os = "macos")]
+        assert!(e.reason.contains("launchctl kickstart -k gui/501/com.ekka.desks.gateway"), "{e}");
+        #[cfg(target_os = "linux")]
+        assert!(
+            e.reason.contains("sudo systemctl restart ekka-gateway.service") && !e.reason.contains("launchctl"),
+            "{e}"
+        );
         std::fs::remove_file(&m).unwrap();
         std::fs::create_dir(&m).unwrap();
         assert!(read_pending(&m, 501).is_err(), "a folder is not absence");

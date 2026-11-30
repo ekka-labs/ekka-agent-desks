@@ -58,7 +58,7 @@ pub struct Gateway {
 /// Govern's origin for `env`; refused for any environment without one.
 pub fn govern_origin(env: &str) -> Result<&'static str> {
     GOVERN_ORIGINS.iter().find(|(e, _)| *e == env).map(|(_, o)| *o).ok_or_else(|| {
-        refused(format!("a Mac desk host joins dev, staging or prod; {env:?} has no Govern origin compiled in"))
+        refused(format!("a desk host joins dev, staging or prod; {env:?} has no Govern origin compiled in"))
     })
 }
 

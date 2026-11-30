@@ -954,6 +954,11 @@ pub fn bootstrap(_uid: u32, label: &str, _unit: &Path, changed: bool) -> Result<
     }
 }
 
+/// The command an operator runs to restart a service by hand, as this machine's service manager takes it.
+pub fn restart_hint(_uid: u32, label: &str) -> String {
+    format!("sudo systemctl restart {label}.service")
+}
+
 /// Stops one service and disables it at boot.
 pub fn bootout(_uid: u32, label: &str) -> Result<()> {
     systemctl(&["disable", "--now", "--", &format!("{label}.service")], &format!("stopping {label}"))

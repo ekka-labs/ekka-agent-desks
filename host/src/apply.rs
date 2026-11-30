@@ -341,9 +341,10 @@ impl RootPlan {
             (Some(_), None, None) => return Err(refused("the plan names a desk image id but none is pinned")),
             (Some(id), Some(pin), None) => {
                 if id != pin.index_digest() && id != &pin.image_id {
-                    return Err(refused(
-                        "the plan's desk image id is neither the pinned index digest nor its linux/arm64 config digest",
-                    ));
+                    return Err(refused(format!(
+                        "the plan's desk image id is neither the pinned index digest nor its {} config digest",
+                        crate::runtime::docker::PLATFORM
+                    )));
                 }
             }
         }
@@ -1830,7 +1831,12 @@ pub(crate) mod tests {
         for id in [Some(format!("sha256:{}", "3".repeat(64))), Some("ekka-desk:local".into()), None] {
             plan.desk_image_id = id.clone();
             for mut ctx in [Ctx::check(), Ctx::apply()] {
-                assert!(root_apply(&plan, &r.layout, owners(), &pins, &r.roots, &mut ctx).is_err(), "{id:?}");
+                let e = root_apply(&plan, &r.layout, owners(), &pins, &r.roots, &mut ctx).unwrap_err();
+                // A digest that is neither pinned id is named against this machine's own platform.
+                if id.as_deref().is_some_and(|i| i.starts_with("sha256:")) {
+                    let platform = format!("its {} config digest", crate::runtime::docker::PLATFORM);
+                    assert!(e.reason.contains(&platform), "{id:?}: {e}");
+                }
             }
             assert!(!r.layout.records().join(records::IMAGE).exists(), "{id:?}");
         }
