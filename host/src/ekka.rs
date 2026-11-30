@@ -61,7 +61,60 @@ fn is_version(v: &str) -> bool {
 
 /// The version the program reports for `--version` (`ekka X.Y.Z`), run as the developer for at most 10 seconds.
 pub fn reported_version(program: &Path) -> Result<String> {
-    let mut child = Command::new(program)
+    run_version(Command::new(program), program)
+}
+
+/// The version that exactly `bytes` report, asked as root on a Linux server without running anything a non-root
+/// process could change: the bytes are written into a new folder under /run (root's), and that copy is run as
+/// `nobody`, with no groups and an empty environment. Elsewhere (a Mac, run as the developer) `program` is asked.
+fn version_of(program: &Path, bytes: &[u8]) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    if rustix::process::geteuid().as_raw() == 0 {
+        return probe_as_nobody(program, bytes);
+    }
+    let _ = bytes;
+    reported_version(program)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_as_nobody(program: &Path, bytes: &[u8]) -> Result<String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::process::CommandExt;
+    let nobody = crate::platform::os::user_by_name("nobody")?
+        .ok_or_else(|| refused("this server has no `nobody` account to ask ekka its version as; it was not run"))?;
+    let mut tag = [0u8; 8];
+    getrandom::getrandom(&mut tag).map_err(|e| failed(format!("random name: {e}")))?;
+    let dir = PathBuf::from(format!("/run/ekka-desk-host-probe-{}", crate::util::hex(&tag)));
+    // A new folder only root can change: an existing one is never used.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| failed(format!("making {}: {e}", dir.display())))?;
+    let result = (|| {
+        let copy = dir.join("ekka");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&copy)
+            .map_err(|e| failed(format!("writing {}: {e}", copy.display())))?;
+        f.write_all(bytes).map_err(|e| failed(format!("writing {}: {e}", copy.display())))?;
+        drop(f);
+        // `nobody` may enter to run it, and change nothing.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711))
+            .map_err(|e| failed(format!("{}: {e}", dir.display())))?;
+        let mut cmd = Command::new(&copy);
+        cmd.env_clear().current_dir("/").uid(nobody.uid).gid(nobody.gid);
+        run_version(cmd, program)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// Runs `cmd --version` for at most 10 seconds; `shown` names the program in a refusal.
+fn run_version(mut cmd: Command, program: &Path) -> Result<String> {
+    let mut child = cmd
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -155,7 +208,7 @@ pub fn verify_local(program: &Path, sha256: &str) -> Result<Verified> {
             real.display()
         )));
     }
-    let version = reported_version(&real)?;
+    let version = version_of(&real, &installed)?;
     Ok(Verified { path: real, version, sha256: have })
 }
 

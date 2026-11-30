@@ -119,7 +119,8 @@ pub fn read_input(
     }
     let mut raw = Zeroizing::new(Vec::new());
     stdin.take(MAX_STDIN + 1).read_to_end(&mut raw).map_err(|e| failed(format!("reading stdin: {e}")))?;
-    let text = Zeroizing::new(String::from_utf8(raw.to_vec()).unwrap_or_default());
+    // Checked in place, then copied once into memory that is wiped: bytes that are not UTF-8 are never copied at all.
+    let text = Zeroizing::new(std::str::from_utf8(&raw).map(str::to_owned).unwrap_or_default());
     let not_one = || {
         refused(
             "stdin does not start with one setup authorization (ekds_ and 43 base64url characters); nothing was sent",

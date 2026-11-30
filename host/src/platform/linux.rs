@@ -283,33 +283,185 @@ fn require_root() -> Result<()> {
     Ok(())
 }
 
-/// The two service users and their groups, made once (system accounts, no login, no password, homes under `D`
-/// that the install makes), with exactly the memberships they need: `ekka-gateway` in `docker`, `ekka` in
-/// `ekka-gateway` (so the Enclave can give its interceptor socket that group), and `ekka` never in `docker`.
-/// Returns what changed.
-pub fn ensure_service_users() -> Result<Vec<String>> {
+/// The home install gives a service user (under `D`).
+pub fn service_home(name: &str) -> PathBuf {
+    let d = Path::new("/var/lib/ekka-desk-host");
+    if name == GATEWAY_USER {
+        d.join("gateway")
+    } else {
+        d.join("enclave")
+    }
+}
+
+/// What the system says about an existing account, read as root: what decides whether it is this installer's own
+/// service account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountFacts {
+    pub uid: u32,
+    pub gid: u32,
+    pub home: PathBuf,
+    pub shell: String,
+    /// Its password is locked (`!` or `*`), or it has no shadow entry at all.
+    pub locked: bool,
+    /// Every group it is in, by id: its primary group and each supplementary one.
+    pub groups: Vec<u32>,
+    /// The id of the group named like the account, when there is one.
+    pub own_group: Option<u32>,
+}
+
+const NO_LOGIN: [&str; 4] = ["/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"];
+
+/// Why an existing account is NOT this installer's service account, or `None` when it is. Install makes each as a
+/// system account (uid 1 to 999) with the home it names, no login shell, a locked password and its own group as its
+/// primary group, in no other group but `extra` (the one membership install gives it). An account that differs in
+/// any of these was made by someone else: install never gives it Docker or a socket, and purge never removes it.
+pub fn not_our_account(f: &AccountFacts, home: &Path, extra: &[u32]) -> Option<String> {
+    if f.uid == 0 || f.uid >= 1000 {
+        return Some(format!("it is not a system account (uid {})", f.uid));
+    }
+    if f.home != home {
+        return Some(format!("its home is {}, not {}", f.home.display(), home.display()));
+    }
+    if !NO_LOGIN.contains(&f.shell.as_str()) {
+        return Some(format!("it can log in (shell {})", f.shell));
+    }
+    if !f.locked {
+        return Some("it has a password".into());
+    }
+    if f.own_group != Some(f.gid) {
+        return Some("its primary group is not its own group".into());
+    }
+    let others: Vec<u32> = f.groups.iter().copied().filter(|g| *g != f.gid && !extra.contains(g)).collect();
+    if !others.is_empty() {
+        return Some(format!("it is also in other groups (gids {others:?})"));
+    }
+    None
+}
+
+/// The facts about an existing account, or `None` when there is none. Root only (it reads /etc/shadow).
+pub fn account_facts(name: &str) -> Result<Option<AccountFacts>> {
+    let c = CString::new(name).map_err(|_| usage("an account name has a NUL in it"))?;
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is to memory owned here and sized as passed; `out` is checked before use.
+    let rc = unsafe { libc::getpwnam_r(c.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut out) };
+    if rc != 0 || out.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: from a successful getpwnam_r, these are NUL-terminated strings in `buf`.
+    let (home, shell) = unsafe {
+        (
+            CStr::from_ptr(pwd.pw_dir).to_string_lossy().into_owned(),
+            CStr::from_ptr(pwd.pw_shell).to_string_lossy().into_owned(),
+        )
+    };
+    let mut groups = vec![0 as libc::gid_t; 256];
+    let mut n: libc::c_int = groups.len() as libc::c_int;
+    // SAFETY: `groups` holds `n` entries; getgrouplist writes at most `n` and sets `n` to the count.
+    if unsafe { libc::getgrouplist(c.as_ptr(), pwd.pw_gid, groups.as_mut_ptr(), &mut n) } < 0 {
+        return Err(refused(format!("the account {name} is in more than 256 groups")));
+    }
+    groups.truncate(n.max(0) as usize);
+    Ok(Some(AccountFacts {
+        uid: pwd.pw_uid,
+        gid: pwd.pw_gid,
+        home: PathBuf::from(home),
+        shell,
+        locked: shadow_locked(name)?,
+        groups,
+        own_group: group_by_name(name)?.map(|(gid, _)| gid),
+    }))
+}
+
+/// Whether the account's password is locked in /etc/shadow (`!` or `*`), or it has no shadow entry.
+fn shadow_locked(name: &str) -> Result<bool> {
+    let text = match std::fs::read_to_string("/etc/shadow") {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(failed(format!("reading /etc/shadow: {e}"))),
+    };
+    let prefix = format!("{name}:");
+    Ok(match text.lines().find(|l| l.starts_with(&prefix)).and_then(|l| l.split(':').nth(1)) {
+        Some(field) => field.starts_with('!') || field.starts_with('*'),
+        None => true,
+    })
+}
+
+/// The groups install gives a service user besides its own: `docker` for the gateway's, `ekka-gateway` for the
+/// Enclave's (and `docker` there too, which install then takes away, so an earlier mistake is repaired, not refused).
+fn allowed_groups(name: &str) -> Result<Vec<u32>> {
+    let docker = group_by_name("docker")?.map(|(g, _)| g);
+    Ok(if name == GATEWAY_USER {
+        docker.into_iter().collect()
+    } else {
+        group_by_name(GATEWAY_USER)?.map(|(g, _)| g).into_iter().chain(docker).collect()
+    })
+}
+
+/// Whether a service account is there and this installer's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Account {
+    Missing,
+    Installers,
+    Stranger(String),
+}
+
+/// Checks the account named `name` against what install makes. Root only.
+pub fn check_ours(name: &str) -> Result<Account> {
+    Ok(match account_facts(name)? {
+        None => Account::Missing,
+        Some(f) => match not_our_account(&f, &service_home(name), &allowed_groups(name)?) {
+            None => Account::Installers,
+            Some(why) => Account::Stranger(why),
+        },
+    })
+}
+
+/// What install will do to the two service users, decided before anything changes.
+#[derive(Debug, Default)]
+pub struct UsersPlan {
+    make: Vec<(&'static str, PathBuf, GroupFor)>,
+}
+
+/// Read only: every service user that exists must be this installer's (an account someone else made by the same name
+/// is refused by name and never given Docker or a socket), and every missing one has a safe group. Nothing changes.
+pub fn plan_service_users() -> Result<UsersPlan> {
     require_root()?;
-    let mut changes = Vec::new();
     if group_by_name("docker")?.is_none() {
         return Err(refused(
             "Docker Engine is not installed (no `docker` group). Install Docker Engine from Docker's own packages \
              (https://docs.docker.com/engine/install/), then run install again; nothing was changed",
         ));
     }
-    let d = "/var/lib/ekka-desk-host";
-    // Every missing user is decided before any is made, so a refusal changes nothing.
     let mut make = Vec::new();
-    for (name, home, may_hold) in
-        [(SERVICE_USER, format!("{d}/enclave"), &[][..]), (GATEWAY_USER, format!("{d}/gateway"), &[SERVICE_USER][..])]
-    {
-        if user_by_name(name)?.is_none() {
-            match group_for(name, group_by_name(name)?, may_hold) {
-                GroupFor::Refuse(why) => return Err(refused(why)),
-                g => make.push((name, home, g)),
+    for (name, may_hold) in [(SERVICE_USER, &[][..]), (GATEWAY_USER, &[SERVICE_USER][..])] {
+        match check_ours(name)? {
+            Account::Installers => {}
+            Account::Stranger(why) => {
+                return Err(refused(format!(
+                    "an account named {name} already exists and is not this installer's service account: {why}. \
+                     Remove or rename it, then run install again; nothing was changed"
+                )))
             }
+            Account::Missing => match group_for(name, group_by_name(name)?, may_hold) {
+                GroupFor::Refuse(why) => return Err(refused(why)),
+                g => make.push((name, service_home(name), g)),
+            },
         }
     }
-    for (name, home, g) in make {
+    Ok(UsersPlan { make })
+}
+
+/// The two service users and their groups, made once (system accounts, no login, no password, homes under `D`
+/// that the install makes), with exactly the memberships they need: `ekka-gateway` in `docker`, `ekka` in
+/// `ekka-gateway` (so the Enclave can give its interceptor socket that group), and `ekka` never in `docker`.
+/// Run only with the plan `plan_service_users` made. Returns what changed.
+pub fn apply_service_users(plan: UsersPlan) -> Result<Vec<String>> {
+    require_root()?;
+    let mut changes = Vec::new();
+    for (name, home, g) in plan.make {
+        let home = home.display().to_string();
         let mut args = vec!["--system", "--no-create-home", "--home-dir", &home, "--shell", "/usr/sbin/nologin"];
         match g {
             GroupFor::Reuse => args.extend(["--gid", name]),
@@ -321,6 +473,12 @@ pub fn ensure_service_users() -> Result<Vec<String>> {
             GroupFor::Reuse => format!("made the service user {name}, in the group {name} an earlier install left"),
             _ => format!("made the service user {name}"),
         });
+    }
+    // Each account is checked again now it exists: the memberships below go only to accounts that are ours.
+    for name in [SERVICE_USER, GATEWAY_USER] {
+        if let Account::Stranger(why) = check_ours(name)? {
+            return Err(refused(format!("the service account {name} is not as install made it: {why}")));
+        }
     }
     let member = |group: &str, user: &str| -> Result<bool> {
         Ok(group_by_name(group)?.is_some_and(|(_, m)| m.iter().any(|u| u == user)))
@@ -384,6 +542,18 @@ pub fn group_for(name: &str, existing: Option<(u32, Vec<String>)>, may_hold: &[&
 pub fn developer() -> Result<User> {
     require_root()?;
     service_user()
+}
+
+/// The `ekka` service user when it exists (root only): install reads with it before it makes anything.
+pub fn existing_developer() -> Result<Option<User>> {
+    require_root()?;
+    user_by_name(SERVICE_USER)
+}
+
+/// The `ekka` service user a first install is about to make: its paths only, for the read-only checks before it
+/// exists. Its uid and gid are never used to own anything.
+pub fn future_developer() -> User {
+    User { uid: u32::MAX, gid: u32::MAX, name: SERVICE_USER.to_string(), home: service_home(SERVICE_USER) }
 }
 
 /// The `ekka` service user, for any caller (status, doctor): read only.
@@ -658,46 +828,46 @@ pub fn remove_unit(path: &Path) -> Result<bool> {
 /// Where `ekka-desk-host` must be, root's, before it may act as root.
 pub const HOST_BINARY: &str = "/usr/local/libexec/ekka-desk-host/ekka-desk-host";
 
-/// The target triple of this build, for release names.
-pub fn target() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "aarch64-unknown-linux-musl"
-    } else {
-        "x86_64-unknown-linux-musl"
-    }
-}
-
-/// The one root command that places this program. Everything happens as root inside a folder root makes for it
-/// (mode 0700), using only the system's own programs and a cosign fetched into that same folder and checked
-/// against its pinned sha256: the release archive is checked against its sha256 file and its keyless signature by
-/// this kit's release workflow for exactly that tag, and the program is installed from those very bytes.
+/// The one root command that places this program: word for word the command in host/README.md ("Place it, once",
+/// "On a Linux server"), with this release's version, so what the program prints never checks less than what the
+/// guide teaches (a test holds the two equal). As root, from an empty environment: every folder down to the
+/// program's own is a real folder only root can change, with no access list; the build for this machine and the
+/// cosign for it, fetched into a folder root makes and checked against its pinned sha256; the release archive
+/// checked against its sha256 file and its keyless signature by this kit's release workflow for exactly that tag;
+/// the program installed from those very bytes.
 pub fn bootstrap_command(version: &str) -> String {
-    let (cosign, cosign_sha) = if cfg!(target_arch = "aarch64") {
-        ("cosign-linux-arm64", COSIGN_SHA256_ARM64)
-    } else {
-        ("cosign-linux-amd64", COSIGN_SHA256_AMD64)
-    };
-    let t = target();
     format!(
-        "sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root /bin/sh -euc '\n\
-         v={version}\n\
-         L=/usr/local/libexec/ekka-desk-host\n\
-         /usr/bin/install -d -o root -g root -m 0755 /usr/local/libexec \"$L\"\n\
-         d=$(/usr/bin/mktemp -d /tmp/ekka-desk-host.XXXXXXXX); cd \"$d\"\n\
-         r=https://github.com/ekka-labs/ekka-agent-desks/releases/download/host-v$v\n\
-         f=ekka-desk-host-$v-{t}.tar.gz\n\
-         for x in \"$f\" \"$f.sha256\" \"$f.sig\" \"$f.crt\"; do /usr/bin/curl -q --proto =https -fsSLo \"$x\" \"$r/$x\"; done\n\
-         /usr/bin/curl -q --proto =https -fsSLo cosign https://github.com/sigstore/cosign/releases/download/{COSIGN_VERSION}/{cosign}\n\
-         echo \"{cosign_sha}  cosign\" | /usr/bin/sha256sum -c -\n\
-         /bin/chmod 0700 cosign\n\
-         /usr/bin/sha256sum -c \"$f.sha256\"\n\
-         ./cosign verify-blob --certificate \"$f.crt\" --signature \"$f.sig\" \\\n\
-         \x20 --certificate-oidc-issuer https://token.actions.githubusercontent.com \\\n\
-         \x20 --certificate-identity \"{HOST_SIGNER}$v\" \"$f\"\n\
-         /usr/bin/tar -xzf \"$f\" ekka-desk-host\n\
-         /usr/bin/install -o root -g root -m 0755 ekka-desk-host \"$L/.ekka-desk-host.new\"\n\
-         /bin/mv -f \"$L/.ekka-desk-host.new\" {HOST_BINARY}\n\
-         cd /; /bin/rm -rf \"$d\"'"
+        r#"/usr/bin/sudo /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root /bin/sh -euc '
+v={version}
+case "$(/usr/bin/uname -m)" in
+  x86_64) t=x86_64-unknown-linux-musl; c=cosign-linux-amd64; s={COSIGN_SHA256_AMD64} ;;
+  aarch64) t=aarch64-unknown-linux-musl; c=cosign-linux-arm64; s={COSIGN_SHA256_ARM64} ;;
+  *) echo "there is no ekka-desk-host for $(/usr/bin/uname -m)" >&2; exit 1 ;;
+esac
+L=/usr/local/libexec/ekka-desk-host
+for p in /usr /usr/local /usr/local/libexec "$L"; do
+  [ -e "$p" ] || /usr/bin/mkdir -m 0755 "$p"
+  if [ -L "$p" ] || [ ! -d "$p" ]; then echo "$p is a link or not a folder; make it a real folder" >&2; exit 1; fi
+  m=$(/usr/bin/stat -c %a "$p")
+  if [ "$(/usr/bin/stat -c %u "$p")" != 0 ] || [ $((0$m & 022)) != 0 ]; then
+    echo "$p must be root-owned and writable only by root: chown root:root $p; chmod go-w $p" >&2; exit 1; fi
+  if [ "$(/usr/bin/ls -ld "$p" | /usr/bin/cut -c11)" = + ]; then echo "$p has an access control list; remove it: setfacl -b $p" >&2; exit 1; fi
+done
+d=$(/usr/bin/mktemp -d /tmp/ekka-desk-host.XXXXXXXX); cd "$d"
+r=https://github.com/ekka-labs/ekka-agent-desks/releases/download/host-v$v
+f=ekka-desk-host-$v-$t.tar.gz
+for x in "$f" "$f.sha256" "$f.sig" "$f.crt"; do /usr/bin/curl -q --proto =https -fsSLo "$x" "$r/$x"; done
+/usr/bin/curl -q --proto =https -fsSLo cosign "https://github.com/sigstore/cosign/releases/download/{COSIGN_VERSION}/$c"
+echo "$s  cosign" | /usr/bin/sha256sum -c -
+/usr/bin/chmod 0700 cosign
+/usr/bin/sha256sum -c "$f.sha256"
+./cosign verify-blob --certificate "$f.crt" --signature "$f.sig" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "{HOST_SIGNER}$v" "$f"
+/usr/bin/tar -xzf "$f" ekka-desk-host
+/usr/bin/install -o root -g root -m 0755 ekka-desk-host "$L/.ekka-desk-host.new"
+/usr/bin/mv -f "$L/.ekka-desk-host.new" "$L/ekka-desk-host"
+cd /; /usr/bin/rm -rf "$d"'"#
     )
 }
 
@@ -844,9 +1014,67 @@ mod tests {
     #[test]
     fn the_placement_command_verifies_and_installs_only_bytes_root_fetched_into_its_own_folder() {
         let c = bootstrap_command("1.2.3");
-        assert!(c.starts_with("sudo /usr/bin/env -i PATH="), "{c}");
-        assert!(c.contains(&format!("ekka-desk-host-$v-{}.tar.gz", target())), "{c}");
+        assert!(c.starts_with("/usr/bin/sudo /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root"), "{c}");
+        assert!(c.contains("v=1.2.3") && c.contains("ekka-desk-host-$v-$t.tar.gz"), "{c}");
+        assert!(c.contains("x86_64-unknown-linux-musl") && c.contains("aarch64-unknown-linux-musl"), "{c}");
+        // Every folder down to the program's: root's, writable by root only, no access list, never a link.
+        assert!(c.contains("stat -c %u") && c.contains("$((0$m & 022))") && c.contains("cut -c11"), "{c}");
+        assert!(c.contains("[ -L \"$p\" ]"), "{c}");
         assert!(c.contains("sha256sum -c \"$f.sha256\"") && c.contains("cosign verify-blob"), "{c}");
-        assert!(c.contains(&format!("--certificate-identity \"{HOST_SIGNER}$v\"")) && c.contains("v=1.2.3"), "{c}");
+        assert!(c.contains(&format!("--certificate-identity \"{HOST_SIGNER}$v\"")), "{c}");
+    }
+
+    fn gateway_facts() -> AccountFacts {
+        AccountFacts {
+            uid: 998,
+            gid: 998,
+            home: PathBuf::from("/var/lib/ekka-desk-host/gateway"),
+            shell: "/usr/sbin/nologin".into(),
+            locked: true,
+            groups: vec![998, 999],
+            own_group: Some(998),
+        }
+    }
+
+    /// An account by a service user's name is this installer's only when it is exactly what install makes; every
+    /// difference is named, so install never gives a stranger's account Docker and purge never removes it.
+    #[test]
+    fn an_existing_account_is_ours_only_when_it_is_what_install_makes() {
+        let home = Path::new("/var/lib/ekka-desk-host/gateway");
+        assert_eq!(not_our_account(&gateway_facts(), home, &[999]), None);
+        type Change = fn(&mut AccountFacts);
+        let cases: [(&str, Change); 7] = [
+            ("not a system account", |f| f.uid = 1001),
+            ("not a system account", |f| f.uid = 0),
+            ("its home is", |f| f.home = PathBuf::from("/home/ekka-gateway")),
+            ("it can log in", |f| f.shell = "/bin/bash".into()),
+            ("it has a password", |f| f.locked = false),
+            ("its primary group is not its own", |f| f.own_group = Some(5)),
+            ("other groups", |f| f.groups.push(27)),
+        ];
+        for (why, change) in cases {
+            let mut f = gateway_facts();
+            change(&mut f);
+            let got = not_our_account(&f, home, &[999]);
+            assert!(got.as_deref().is_some_and(|g| g.contains(why)), "{why}: {got:?}");
+        }
+    }
+
+    /// What the program prints when it refuses to run from anywhere but its root-owned copy is the README's command,
+    /// character for character: the guide and the program can never teach two different placements.
+    #[test]
+    fn the_printed_placement_command_is_the_readmes_word_for_word() {
+        let readme = include_str!("../../README.md");
+        let block = readme
+            .split("### On a Linux server")
+            .nth(1)
+            .and_then(|r| r.split("```sh\n").nth(1))
+            .and_then(|r| r.split("\n```").next())
+            .expect("host/README.md has the Linux placement block");
+        assert_eq!(
+            bootstrap_command(env!("CARGO_PKG_VERSION")),
+            block,
+            "host/README.md and the printed command differ"
+        );
     }
 }

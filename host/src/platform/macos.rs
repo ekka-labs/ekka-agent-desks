@@ -225,8 +225,27 @@ pub fn developer() -> Result<User> {
     user_by_uid(uid)
 }
 
+/// The developer, who always exists on a Mac.
+pub fn existing_developer() -> Result<Option<User>> {
+    developer().map(Some)
+}
+
+/// Never needed on a Mac (the developer always exists); paths only.
+pub fn future_developer() -> User {
+    User { uid: u32::MAX, gid: u32::MAX, name: String::new(), home: PathBuf::new() }
+}
+
 /// A Mac runs everything as the developer: no service user to make.
-pub fn ensure_service_users() -> Result<Vec<String>> {
+#[derive(Debug, Default)]
+pub struct UsersPlan;
+
+/// A Mac runs everything as the developer: nothing to check.
+pub fn plan_service_users() -> Result<UsersPlan> {
+    Ok(UsersPlan)
+}
+
+/// A Mac runs everything as the developer: nothing to make.
+pub fn apply_service_users(_plan: UsersPlan) -> Result<Vec<String>> {
     Ok(Vec::new())
 }
 

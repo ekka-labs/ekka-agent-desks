@@ -292,12 +292,9 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
             done.push(format!("removed {}", l.plist(label).display()));
         }
     }
-    for link in [Path::new(os::EKKA_LINK), Path::new(os::HOST_LINK)] {
-        if std::fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink()) {
-            std::fs::remove_file(link).map_err(|e| failed(format!("removing {}: {e}", link.display())))?;
-            done.push(format!("removed {}", link.display()));
-        }
-    }
+    // Each link only when it points where install points it: an administrator's own `ekka` link is never touched.
+    remove_our_link(Path::new(os::EKKA_LINK), &l.current_bin("ekka"), &mut done)?;
+    remove_our_link(Path::new(os::HOST_LINK), Path::new(os::HOST_BINARY), &mut done)?;
     if std::fs::symlink_metadata(l.opt()).is_ok() {
         std::fs::remove_dir_all(l.opt()).map_err(|e| failed(format!("removing {}: {e}", l.opt().display())))?;
         done.push(format!("removed {}", l.opt().display()));
@@ -315,21 +312,23 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
         Ok(_) => {}
         Err(e) => done.push(format!("desk containers were not removed: {}", e.reason)),
     }
-    for p in [
-        l.d(),
-        l.records(),
-        l.logs(),
-        l.top.join("var/cache/ekka-desk-host"),
-        l.person_backend(),
-        l.top.join(os::ADAPTER_BASELINE_DIR),
-    ] {
+    // The folders that are install's alone go whole.
+    for p in [l.d(), l.records(), l.logs(), l.top.join("var/cache/ekka-desk-host")] {
         if std::fs::symlink_metadata(&p).is_ok() {
             let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
             r.map_err(|e| failed(format!("removing {}: {e}", p.display())))?;
             done.push(format!("removed {}", p.display()));
         }
     }
+    // In the shared /etc folders, only the files install wrote; each folder goes only when nothing else is in it.
+    let backend = l.person_backend();
+    remove_our_files(backend.parent().expect("an absolute path"), &["backend.json"], &mut done)?;
+    remove_our_files(&l.top.join(os::ADAPTER_BASELINE_DIR), &[crate::records::BASELINE], &mut done)?;
     for user in [os::GATEWAY_USER, os::SERVICE_USER] {
+        if let os::Account::Stranger(why) = os::check_ours(user)? {
+            done.push(format!("kept the account {user}: it is not this installer's ({why})"));
+            continue;
+        }
         if os::user_by_name(user)?.is_some() {
             let o = Command::new("userdel")
                 .arg(user)
@@ -348,7 +347,11 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
     // `ekka-gateway` first left that group behind, and the next install could not make the user again. Each service
     // group goes once nobody is in it.
     for group in [os::GATEWAY_USER, os::SERVICE_USER] {
-        if let Some((_, members)) = os::group_by_name(group)? {
+        if let Some((gid, members)) = os::group_by_name(group)? {
+            if gid == 0 || gid >= 1000 {
+                done.push(format!("kept the group {group}: it is not a system group (gid {gid}), so not install's"));
+                continue;
+            }
             if !members.is_empty() {
                 done.push(format!("the group {group} was kept: it still holds {}", members.join(", ")));
                 continue;
@@ -369,9 +372,76 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
     Ok(done)
 }
 
+/// Removes `link` only when it is a symbolic link to exactly `target`; any other link there is kept and named.
+fn remove_our_link(link: &Path, target: &Path, done: &mut Vec<String>) -> Result<()> {
+    if !std::fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(());
+    }
+    let to = std::fs::read_link(link).map_err(|e| failed(format!("reading {}: {e}", link.display())))?;
+    if to != target {
+        done.push(format!("kept {}: it points to {}, not to this installation", link.display(), to.display()));
+        return Ok(());
+    }
+    std::fs::remove_file(link).map_err(|e| failed(format!("removing {}: {e}", link.display())))?;
+    done.push(format!("removed {}", link.display()));
+    Ok(())
+}
+
+/// Removes the named files install wrote in a shared folder, then the folder only when nothing else is left in it.
+fn remove_our_files(dir: &Path, names: &[&str], done: &mut Vec<String>) -> Result<()> {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
+    for name in names {
+        let p = dir.join(name);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+            std::fs::remove_file(&p).map_err(|e| failed(format!("removing {}: {e}", p.display())))?;
+            done.push(format!("removed {}", p.display()));
+        }
+    }
+    let left = std::fs::read_dir(dir).map_err(|e| failed(format!("reading {}: {e}", dir.display())))?.count();
+    if left == 0 {
+        std::fs::remove_dir(dir).map_err(|e| failed(format!("removing {}: {e}", dir.display())))?;
+        done.push(format!("removed {}", dir.display()));
+    } else {
+        done.push(format!("kept {}: it holds files install did not write", dir.display()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Uninstall removes a link only when it points where install points it, and purge removes only the files it
+    /// wrote in a shared folder, keeping the folder while anything else is in it.
+    #[test]
+    fn uninstall_and_purge_remove_only_what_install_made() {
+        let t = tempfile::tempdir().unwrap();
+        let target = Path::new("/opt/ekka-desk-host/current/bin/ekka");
+        let ours = t.path().join("ours");
+        let theirs = t.path().join("theirs");
+        std::os::unix::fs::symlink(target, &ours).unwrap();
+        std::os::unix::fs::symlink("/usr/lib/someone-else/ekka", &theirs).unwrap();
+        let mut done = Vec::new();
+        remove_our_link(&ours, target, &mut done).unwrap();
+        remove_our_link(&theirs, target, &mut done).unwrap();
+        assert!(std::fs::symlink_metadata(&ours).is_err(), "{done:?}");
+        assert!(std::fs::symlink_metadata(&theirs).is_ok(), "an administrator's own link is kept: {done:?}");
+
+        let shared = t.path().join("ekka-backend");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(shared.join("baseline-policy.json"), b"{}").unwrap();
+        std::fs::write(shared.join("admin-notes.txt"), b"mine").unwrap();
+        remove_our_files(&shared, &["baseline-policy.json"], &mut done).unwrap();
+        assert!(!shared.join("baseline-policy.json").exists() && shared.join("admin-notes.txt").exists(), "{done:?}");
+
+        let alone = t.path().join("ekka-desk-host");
+        std::fs::create_dir(&alone).unwrap();
+        std::fs::write(alone.join("backend.json"), b"{}").unwrap();
+        remove_our_files(&alone, &["backend.json"], &mut done).unwrap();
+        assert!(!alone.exists(), "a folder holding only install's files goes: {done:?}");
+    }
 
     #[test]
     fn setup_is_complete_only_when_the_gateway_is_set_up_and_setup_says_it_is_finished() {

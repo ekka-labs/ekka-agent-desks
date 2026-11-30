@@ -177,6 +177,18 @@ pub fn desk_limits(
 /// The identity profile: the one named, or on a Linux server its fixed place, `D/run/identity-profile.json`,
 /// made on the first install with only this organization in it. It is the `ekka` service user's (0600): `ekka desk
 /// setup`, run as that user, writes Govern's registration answer into it.
+/// The identity profile install will read, when it is already there: the one named, or a server's own. Read only.
+fn existing_identity_profile(args: &Args, user: &os::User) -> Result<Option<PathBuf>> {
+    if !args.identity_profile.as_os_str().is_empty() {
+        return Ok(Some(args.identity_profile.clone()));
+    }
+    if cfg!(target_os = "macos") {
+        return Err(usage("install needs --identity-profile <file>"));
+    }
+    let path = Layout::system(user.uid, user.home.clone()).run_dir().join("identity-profile.json");
+    Ok(std::fs::symlink_metadata(&path).is_ok().then_some(path))
+}
+
 fn identity_profile_path(args: &Args, user: &os::User) -> Result<PathBuf> {
     if !args.identity_profile.as_os_str().is_empty() {
         return Ok(args.identity_profile.clone());
@@ -285,30 +297,45 @@ pub fn run(args: &Args) -> Result<Outcome> {
     // developer's processes can change.
     let exe = std::env::current_exe().map_err(|e| failed(format!("finding this program: {e}")))?;
     os::trusted_self(&exe, Path::new(os::HOST_BINARY), Path::new("/"), 0)?;
-    // A Linux server's two service users, made once (a Mac runs everything as the developer: nothing to make).
-    out.changes.extend(os::ensure_service_users()?);
-    let user = os::developer()?;
+    // A Linux server's two service users: checked first (an account someone else made by the same name is refused),
+    // made only after every read-only refusal below, so a refusal changes nothing at all. A Mac runs everything as the
+    // developer: nothing to check or make.
+    let users = os::plan_service_users()?;
+    // Who runs the services: on a server the `ekka` service user, which a first install has not made yet. Until it is
+    // made, only paths are read, and a server's paths never depend on it.
+    let known = os::existing_developer()?;
+    let pre = known.clone().unwrap_or_else(os::future_developer);
     let or = |given: &str, default: &str| if given.is_empty() { default.to_string() } else { given.to_string() };
-    let want = Want {
+    let mut want = Want {
         org: args.org.clone(),
-        uid: user.uid,
+        uid: pre.uid,
         env: args.env.clone(),
         profile: or(&args.profile, os::PROFILE),
         runtime: or(&args.runtime, os::RUNTIME),
     };
     want.check()?;
-    let identity_profile = identity_profile_path(args, &user)?;
-    let profile = Profile::load(&identity_profile)?;
-    if profile.org != want.org {
-        return Err(refused(format!(
-            "the identity profile is for organization {}, not --org {}; nothing was changed",
-            profile.org, want.org
-        )));
+    // An identity profile already there (the one named, or a server's own) must be for this organization.
+    if let Some(path) = existing_identity_profile(args, &pre)? {
+        let profile = Profile::load(&path)?;
+        if profile.org != want.org {
+            return Err(refused(format!(
+                "the identity profile is for organization {}, not --org {}; nothing was changed",
+                profile.org, want.org
+            )));
+        }
     }
-    let l = Layout::system(user.uid, user.home.clone());
+    let l = Layout::system(pre.uid, pre.home.clone());
 
     println!("== the installation's binding");
     if let Some(b) = Binding::read(&l.binding())? {
+        if known.is_none() {
+            return Err(refused(format!(
+                "{} names an installation, but its service user is gone: this {} is half removed. Run sudo \
+                 ekka-desk-host uninstall --purge, then install; nothing was changed",
+                l.binding().display(),
+                os::MACHINE
+            )));
+        }
         b.check_same(&want)?;
         say(format!("bound to organization {} (installation {}): the same, continuing", b.org, b.installation_id));
     }
@@ -361,6 +388,20 @@ pub fn run(args: &Args) -> Result<Outcome> {
     let ekka_sha256 = ekka.sha256.clone();
     let ekka = ekka.path;
     say(format!("the gateway trusts sign-in from {} only", identity::issuer(&want.env, &want.org)?));
+
+    // Every read-only refusal has passed: from here on, install changes things, first the service users.
+    out.changes.extend(os::apply_service_users(users)?);
+    let user = os::developer()?;
+    want.uid = user.uid;
+    let identity_profile = identity_profile_path(args, &user)?;
+    let profile = Profile::load(&identity_profile)?;
+    if profile.org != want.org {
+        return Err(refused(format!(
+            "the identity profile is for organization {}, not --org {}",
+            profile.org, want.org
+        )));
+    }
+    let l = Layout::system(user.uid, user.home.clone());
 
     println!("== Docker");
     let docker = Docker::new(&l.docker_socket());
