@@ -316,6 +316,13 @@ impl RootPlan {
         if self.schema != PLAN_SCHEMA {
             return Err(refused(format!("the root plan is not {PLAN_SCHEMA}")));
         }
+        // A Mac's root step installs no `ekka`: the developer's own is checked against EKKA's release and stays theirs.
+        // A plan from the developer's side that names one is refused before anything changes, never installed by root.
+        if cfg!(target_os = "macos") && self.ekka.is_some() {
+            return Err(refused(
+                "the root plan names an ekka to install; on a Mac root installs none. Nothing was changed",
+            ));
+        }
         self.want.check()?;
         if let Some(r) = &self.resources {
             if self.want.profile == crate::binding::DEVELOPER_PROFILE {
@@ -884,20 +891,18 @@ pub fn root_apply(
     rec.push(b'\n');
     ctx.file(rel.as_ref(), &rel_path, "release.json", &rec, 0o644, root)?;
     ctx.link(ofd.as_ref(), &opt, "current", &format!("releases/{release}"))?;
+    // A server's `ekka` for everyone: a root-owned link to the current release's program, and `ekka-desk-host` itself
+    // on root's PATH. Both under the layout's own root.
+    #[cfg(target_os = "linux")]
     if plan.ekka.is_some() {
-        // `ekka` for everyone on this server: a root-owned link to the current release's program.
-        let link = Path::new(crate::platform::os::EKKA_LINK);
-        let (parent, name) = (link.parent().expect("an absolute path"), "ekka");
+        let link = l.ekka_link();
+        let parent = link.parent().expect("an absolute path");
         let pfd = ctx.trusted_dir(top, parent, root.uid, 0o755)?;
-        ctx.link(pfd.as_ref(), parent, name, &l.current_bin("ekka").display().to_string())?;
-        // And on a server, `ekka-desk-host` itself on root's PATH.
-        #[cfg(target_os = "linux")]
-        {
-            let link = Path::new(crate::platform::os::HOST_LINK);
-            let parent = link.parent().expect("an absolute path");
-            let pfd = ctx.trusted_dir(top, parent, root.uid, 0o755)?;
-            ctx.link(pfd.as_ref(), parent, "ekka-desk-host", crate::platform::os::HOST_BINARY)?;
-        }
+        ctx.link(pfd.as_ref(), parent, "ekka", &l.current_bin("ekka").display().to_string())?;
+        let link = l.host_link();
+        let parent = link.parent().expect("an absolute path");
+        let pfd = ctx.trusted_dir(top, parent, root.uid, 0o755)?;
+        ctx.link(pfd.as_ref(), parent, "ekka-desk-host", crate::platform::os::HOST_BINARY)?;
     }
 
     // The records EKKA's desk commands build a grant from. The desk image only by a published, pinned digest.
@@ -1336,6 +1341,26 @@ pub(crate) mod tests {
         root_apply(&release_plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
         assert!(!r.layout.records().join(local_build::MARKER).exists());
         assert!(!r.layout.records().join(records::IMAGE).exists());
+    }
+
+    /// A Mac's root step never installs an `ekka` a plan names: the plan comes from the developer's side, and root
+    /// installing a program it names would put that program on everyone's PATH.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_root_step_refuses_a_plan_that_names_an_ekka() {
+        let r = rig();
+        let mut plan = r.plan.clone();
+        plan.ekka = Some(EkkaProgram {
+            path: PathBuf::from("/Users/someone/ekka"),
+            sha256: "a".repeat(64),
+            owner_uid: 501,
+            bytes: None,
+        });
+        let back: RootPlan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        let before = snapshot(r.dir.path());
+        let e = root_apply(&back, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("on a Mac root installs none"), "{e}");
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
     }
 
     /// EKKA's pinned `ekka`, fetched and checked by install, reaches root's step as bytes: those bytes are installed

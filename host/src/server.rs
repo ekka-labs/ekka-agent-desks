@@ -296,8 +296,8 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
         }
     }
     // Each link only when it points where install points it: an administrator's own `ekka` link is never touched.
-    remove_our_link(Path::new(os::EKKA_LINK), &l.current_bin("ekka"), &mut done)?;
-    remove_our_link(Path::new(os::HOST_LINK), Path::new(os::HOST_BINARY), &mut done)?;
+    remove_our_link(&l.ekka_link(), &l.current_bin("ekka"), &mut done)?;
+    remove_our_link(&l.host_link(), Path::new(os::HOST_BINARY), &mut done)?;
     if std::fs::symlink_metadata(l.opt()).is_ok() {
         std::fs::remove_dir_all(l.opt()).map_err(|e| failed(format!("removing {}: {e}", l.opt().display())))?;
         done.push(format!("removed {}", l.opt().display()));
