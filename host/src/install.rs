@@ -1032,7 +1032,7 @@ mod tests {
         let e = read_pending(&m, 501).unwrap_err();
         assert!(e.reason.contains("is not a restart marker"), "{e}");
         #[cfg(target_os = "macos")]
-        assert!(e.reason.contains("launchctl kickstart -k"), "{e}");
+        assert!(e.reason.contains("launchctl kickstart -k gui/501/com.ekka.desks.gateway"), "{e}");
         #[cfg(target_os = "linux")]
         assert!(
             e.reason.contains("sudo systemctl restart ekka-gateway.service") && !e.reason.contains("launchctl"),
