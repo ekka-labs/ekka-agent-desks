@@ -685,6 +685,29 @@ mod tests {
     use super::*;
     use crate::apply::{root_apply, tests as apply_tests, Ctx};
 
+    // The real check, not only its message: with no adapter pinned, a server is told about a server.
+    #[test]
+    fn the_adapter_check_names_the_machine_it_runs_on() {
+        let t = tempfile::tempdir().unwrap();
+        let l = Layout { top: t.path().to_path_buf(), uid: 501, home: t.path().join("home") };
+        let mut pins = Pins::embedded().unwrap();
+        pins.adapter = None;
+        let b = Binding {
+            schema: "ekka-desk-host.binding/v1".into(),
+            installation_id: "00000000-0000-4000-8000-000000000000".into(),
+            org: "00000000-0000-4000-8000-000000000001".into(),
+            uid: 501,
+            env: "dev".into(),
+            profile: "server".into(),
+            runtime: "docker-engine".into(),
+        };
+        let c = check_adapter_signin(&l, &pins, &b, &KeyState::Absent);
+        let why = c.reason.unwrap();
+        assert!(why.contains(&format!("for a {} in this release", os::MACHINE)), "{why}");
+        #[cfg(target_os = "linux")]
+        assert!(!why.contains("Mac"), "{why}");
+    }
+
     #[test]
     fn status_of_a_mac_with_nothing_installed_says_so_with_a_reason() {
         let t = tempfile::tempdir().unwrap();

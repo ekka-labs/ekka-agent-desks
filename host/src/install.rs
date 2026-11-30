@@ -137,6 +137,11 @@ fn pinned_image_line(image: &str, id: &str) -> String {
     format!("the desk image {image} is the pinned one, {id} to Docker on this {}", os::MACHINE)
 }
 
+/// What install leaves pending when no backend adapter release is pinned for this kind of machine.
+fn no_adapter_pinned_line() -> String {
+    format!("the backend adapter: no release for a {} is pinned in this release yet", os::MACHINE)
+}
+
 /// What install leaves pending when no published desk image is pinned for this kind of machine.
 fn no_pinned_image_line() -> String {
     let m = os::MACHINE;
@@ -462,7 +467,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
             Some(p)
         }
         None => {
-            out.pending.push("the backend adapter: its macOS release is not pinned in this release yet".into());
+            out.pending.push(no_adapter_pinned_line());
             None
         }
     };
@@ -644,8 +649,9 @@ pub fn run(args: &Args) -> Result<Outcome> {
                     }
                 }
             } else {
-                out.pending
-                    .push("the gateway: launchd did not confirm it stopped; install finishes it next time".into());
+                out.pending.push(
+                    "the gateway: the service manager did not confirm it stopped; install finishes it next time".into(),
+                );
             }
         }
         if std::fs::symlink_metadata(l.plist(LABEL_GATEWAY)).is_ok() {
@@ -746,8 +752,10 @@ pub fn run(args: &Args) -> Result<Outcome> {
                 GatewayAction::Unload | GatewayAction::Keep => {}
             }
             if pending.is_some() {
-                out.pending
-                    .push("the gateway: launchd did not confirm its restart; install finishes it next time".into());
+                out.pending.push(
+                    "the gateway: the service manager did not confirm its restart; install finishes it next time"
+                        .into(),
+                );
             }
             let ca = std::fs::read(l.tls_dir().join(os::CA_CERT)).unwrap_or_default();
             let addr = std::net::SocketAddr::from((tls::GATEWAY_IP, os::GATEWAY_PORT));
@@ -883,6 +891,7 @@ mod tests {
         let lines = [
             pinned_image_line("ghcr.io/ekka-labs/ekka-desk@sha256:00", "sha256:00"),
             no_pinned_image_line(),
+            no_adapter_pinned_line(),
             crate::status::gateway_on_network("192.0.2.1"),
             crate::status::no_image_pinned(),
             crate::status::no_adapter_pinned_no_config(),
