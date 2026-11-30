@@ -425,6 +425,11 @@ pub fn bootout(uid: u32, label: &str) -> Result<()> {
     launchctl(&["bootout", &format!("gui/{uid}/{label}")], &format!("stopping {label}"))
 }
 
+/// The command an operator runs to restart a service by hand, as this machine's service manager takes it.
+pub fn restart_hint(uid: u32, label: &str) -> String {
+    format!("launchctl kickstart -k gui/{uid}/{label}")
+}
+
 /// Restarts a running service, so it reads its configuration again.
 pub fn kickstart(uid: u32, label: &str) -> Result<()> {
     launchctl(&["kickstart", "-k", &format!("gui/{uid}/{label}")], &format!("restarting {label}"))

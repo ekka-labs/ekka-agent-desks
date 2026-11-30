@@ -145,9 +145,10 @@ pub fn image_bytes(pin: &DeskImagePin, id: &str) -> Result<Vec<u8>> {
         return Err(refused("the desk image pin is not an image pinned by digest with its content id"));
     }
     if id != pin.index_digest() && id != pin.image_id {
-        return Err(refused(
-            "the desk image id Docker reported is neither the pinned index digest nor its linux/arm64 config digest",
-        ));
+        return Err(refused(format!(
+            "the desk image id Docker reported is neither the pinned index digest nor its {} config digest",
+            crate::runtime::docker::PLATFORM
+        )));
     }
     #[derive(Serialize)]
     struct Image<'a> {
@@ -394,8 +395,11 @@ mod tests {
         // The classic store: its id is the linux/arm64 config digest, and that is what is recorded.
         let v: serde_json::Value = serde_json::from_slice(&image_bytes(&pin(), ID).unwrap()).unwrap();
         assert_eq!(v, serde_json::json!({"image": pin().image, "id": ID}));
-        // Any other id is refused, so no record names it.
-        assert!(image_bytes(&pin(), &format!("sha256:{}", "3".repeat(64))).is_err());
+        // Any other id is refused, so no record names it, and the refusal names this machine's own platform.
+        let e = image_bytes(&pin(), &format!("sha256:{}", "3".repeat(64))).unwrap_err();
+        assert!(e.reason.contains(&format!("its {} config digest", crate::runtime::docker::PLATFORM)), "{e}");
+        #[cfg(target_arch = "x86_64")]
+        assert!(!e.reason.contains("arm64"), "{e}");
         assert!(image_bytes(&pin(), "").is_err());
         // A pin without the id Docker reported is no record either; status accepts exactly the two.
         assert!(expected_image(Some(&pin()), None, None).is_err());

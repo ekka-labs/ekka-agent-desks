@@ -341,9 +341,10 @@ impl RootPlan {
             (Some(_), None, None) => return Err(refused("the plan names a desk image id but none is pinned")),
             (Some(id), Some(pin), None) => {
                 if id != pin.index_digest() && id != &pin.image_id {
-                    return Err(refused(
-                        "the plan's desk image id is neither the pinned index digest nor its linux/arm64 config digest",
-                    ));
+                    return Err(refused(format!(
+                        "the plan's desk image id is neither the pinned index digest nor its {} config digest",
+                        crate::runtime::docker::PLATFORM
+                    )));
                 }
             }
         }

@@ -101,9 +101,9 @@ impl Launchd for GatewayLaunchd {
 pub fn read_pending(marker: &Path, uid: u32) -> Result<Option<RestartPending>> {
     let fix = |why: String| {
         refused(format!(
-            "{} {why}. Restart the gateway yourself (launchctl kickstart -k gui/{uid}/{LABEL_GATEWAY}), remove the \
-             file, and run install again",
-            marker.display()
+            "{} {why}. Restart the gateway yourself ({}), remove the file, and run install again",
+            marker.display(),
+            os::restart_hint(uid, LABEL_GATEWAY)
         ))
     };
     let meta = match std::fs::symlink_metadata(marker) {
@@ -1030,7 +1030,14 @@ mod tests {
         assert_eq!(read_pending(&m, 501).unwrap(), None);
         std::fs::write(&m, b"not a marker").unwrap();
         let e = read_pending(&m, 501).unwrap_err();
-        assert!(e.reason.contains("is not a restart marker") && e.reason.contains("kickstart -k"), "{e}");
+        assert!(e.reason.contains("is not a restart marker"), "{e}");
+        #[cfg(target_os = "macos")]
+        assert!(e.reason.contains("launchctl kickstart -k"), "{e}");
+        #[cfg(target_os = "linux")]
+        assert!(
+            e.reason.contains("sudo systemctl restart ekka-gateway.service") && !e.reason.contains("launchctl"),
+            "{e}"
+        );
         std::fs::remove_file(&m).unwrap();
         std::fs::create_dir(&m).unwrap();
         assert!(read_pending(&m, 501).is_err(), "a folder is not absence");
