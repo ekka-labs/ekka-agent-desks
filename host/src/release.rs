@@ -268,7 +268,10 @@ fn version_parts(v: &str) -> Option<(u64, u64, u64)> {
 /// when it does not.
 pub fn signin_support(pinned: Option<&str>, min: Option<&str>) -> std::result::Result<(), String> {
     let Some(pinned) = pinned else {
-        return Err("waiting: no backend adapter is pinned for a Mac in this release".into());
+        return Err(format!(
+            "waiting: no backend adapter is pinned for a {} in this release",
+            crate::platform::os::MACHINE
+        ));
     };
     let Some(min) = min else {
         return Err(format!(

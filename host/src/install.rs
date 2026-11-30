@@ -880,13 +880,23 @@ mod tests {
     // Install speaks of the machine it runs on: a server is never told about "this Mac".
     #[test]
     fn install_names_the_machine_it_runs_on() {
-        let lines = [pinned_image_line("ghcr.io/ekka-labs/ekka-desk@sha256:00", "sha256:00"), no_pinned_image_line()];
+        let lines = [
+            pinned_image_line("ghcr.io/ekka-labs/ekka-desk@sha256:00", "sha256:00"),
+            no_pinned_image_line(),
+            crate::status::gateway_on_network("192.0.2.1"),
+            crate::status::no_image_pinned(),
+            crate::status::no_adapter_pinned_no_config(),
+            crate::release::signin_support(None, None).unwrap_err(),
+        ];
         for line in &lines {
             #[cfg(target_os = "linux")]
-            assert!(line.contains("this server") && !line.contains("Mac"), "{line}");
+            assert!((line.contains("this server") || line.contains("a server")) && !line.contains("Mac"), "{line}");
             #[cfg(target_os = "macos")]
-            assert!(line.contains("this Mac") && !line.contains("server"), "{line}");
+            assert!((line.contains("this Mac") || line.contains("a Mac")) && !line.contains("server"), "{line}");
         }
+        // Every machine joins the same environments: the refusal names no kind of machine.
+        let e = crate::identity::govern_origin("nowhere").unwrap_err();
+        assert!(!e.reason.contains("Mac") && !e.reason.contains("server"), "{e}");
     }
 
     #[test]

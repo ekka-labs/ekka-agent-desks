@@ -237,9 +237,7 @@ fn check_records(l: &Layout, pins: &Pins, local: Option<&LocalBuild>) -> Check {
             // local build's id); without one, desks wait.
             let allowed = records::allowed_images(pins.desk_image.as_ref(), local).map_err(|e| e.reason)?;
             match (fsx::read_at(&dir, records::IMAGE, 4096).map_err(|e| e.reason)?, allowed.is_empty()) {
-                (None, true) => {
-                    return Err("waiting: no published desk image is pinned for a Mac yet; desks wait, closed".into())
-                }
+                (None, true) => return Err(no_image_pinned()),
                 (Some(_), true) => return Err("desk-image.json names an image this release did not pin".into()),
                 (None, false) => return Err("desk-image.json is missing: run install again".into()),
                 (Some(have), false) => {
@@ -449,8 +447,7 @@ fn check_adapter_signin(l: &Layout, pins: &Pins, binding: &Binding, key: &KeySta
                 Ok(t) => t,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Err(if pins.adapter.is_none() {
-                        "waiting: no backend adapter is pinned for a Mac in this release, so it has no configuration"
-                            .to_string()
+                        no_adapter_pinned_no_config()
                     } else {
                         "waiting: the adapter's configuration is not written; it needs the enrolled Enclave".to_string()
                     })
@@ -642,7 +639,7 @@ pub fn doctor(l: &Layout, pins: &Pins) -> Doctor {
         match lan_ipv4() {
             None => Ok(()),
             Some(ip) => match TcpStream::connect_timeout(&SocketAddr::new(ip, GATEWAY_PORT), Duration::from_secs(1)) {
-                Ok(_) => Err(format!("the gateway answers on this Mac's network address {ip}")),
+                Ok(_) => Err(gateway_on_network(&ip.to_string())),
                 Err(_) => Ok(()),
             },
         },
@@ -663,6 +660,24 @@ pub fn doctor(l: &Layout, pins: &Pins) -> Doctor {
     }));
     let ok = checks.iter().all(|c| c.ok);
     Doctor { schema: DOCTOR_SCHEMA, host_version: env!("CARGO_PKG_VERSION"), ok, local_build, desk_limits, checks }
+}
+
+/// What doctor says when the gateway answers on this machine's network address instead of only on 127.0.0.1.
+pub(crate) fn gateway_on_network(ip: &str) -> String {
+    format!("the gateway answers on this {}'s network address {ip}", crate::platform::os::MACHINE)
+}
+
+/// What status says while no desk image is pinned for this kind of machine.
+pub(crate) fn no_image_pinned() -> String {
+    format!("waiting: no published desk image is pinned for a {} yet; desks wait, closed", crate::platform::os::MACHINE)
+}
+
+/// What status says while no adapter is pinned for this kind of machine, so it has no configuration.
+pub(crate) fn no_adapter_pinned_no_config() -> String {
+    format!(
+        "waiting: no backend adapter is pinned for a {} in this release, so it has no configuration",
+        crate::platform::os::MACHINE
+    )
 }
 
 #[cfg(test)]
