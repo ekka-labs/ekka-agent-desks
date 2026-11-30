@@ -320,19 +320,35 @@ fn released(
     archive_member(&archive, &format!("ekka-{version}-{TARGET}/bin/ekka"))
 }
 
-/// The one regular file `member` in a `.tar.gz`, in memory.
+/// The one regular file `member` in a `.tar.gz`, in memory: the whole archive is read, `member` must be in it
+/// exactly once, as a regular file, and read whole at its declared size, never cut short at a limit.
 fn archive_member(archive: &[u8], member: &str) -> Result<Vec<u8>> {
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    let mut found: Option<Vec<u8>> = None;
     for entry in tar.entries().map_err(|e| refused(format!("the ekka archive: {e}")))? {
         let mut e = entry.map_err(|e| refused(format!("the ekka archive: {e}")))?;
         let path = e.path().map_err(|_| refused("the ekka archive holds a name that is not text"))?.into_owned();
-        if path.to_string_lossy() == member && e.header().entry_type().is_file() {
-            let mut out = Vec::new();
-            (&mut e).take(MAX_ARCHIVE as u64).read_to_end(&mut out).map_err(|e| refused(e.to_string()))?;
-            return Ok(out);
+        if path.to_string_lossy() != member {
+            continue;
         }
+        if found.is_some() {
+            return Err(refused(format!("the ekka archive holds {member} more than once")));
+        }
+        if !e.header().entry_type().is_file() {
+            return Err(refused(format!("the ekka archive's {member} is not a regular file")));
+        }
+        let size = e.header().size().map_err(|_| refused(format!("the ekka archive's {member} has no size")))?;
+        if size > MAX_ARCHIVE as u64 {
+            return Err(refused(format!("the ekka archive's {member} is larger than any ekka")));
+        }
+        let mut out = Vec::new();
+        (&mut e).take(size + 1).read_to_end(&mut out).map_err(|e| refused(e.to_string()))?;
+        if out.len() as u64 != size {
+            return Err(refused(format!("the ekka archive's {member} is not the size it declares")));
+        }
+        found = Some(out);
     }
-    Err(refused(format!("the ekka archive holds no {member}")))
+    found.ok_or_else(|| refused(format!("the ekka archive holds no {member}")))
 }
 
 #[cfg(test)]
@@ -459,6 +475,30 @@ mod tests {
 
     fn archive_sha(r: &Release) -> String {
         sha256_hex(&r.0[&format!("{V}/ekka-{V}-{TARGET}.tar.gz")])
+    }
+
+    fn targz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        for (path, data) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o755);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_path(path).unwrap();
+            h.set_cksum();
+            b.append(&h, *data).unwrap();
+        }
+        b.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// The program is taken from an archive only when it is there exactly once.
+    #[test]
+    fn an_archive_with_the_program_twice_or_not_at_all_is_refused() {
+        let m = "ekka-1.2.3-x/bin/ekka";
+        assert_eq!(archive_member(&targz(&[(m, b"one"), ("other", b"x")]), m).unwrap(), b"one");
+        let e = archive_member(&targz(&[(m, b"one"), (m, b"two")]), m).unwrap_err();
+        assert!(e.reason.contains("more than once"), "{e}");
+        assert!(archive_member(&targz(&[("other", b"x")]), m).unwrap_err().reason.contains("holds no"));
     }
 
     /// A server's ekka: the pinned release's own bytes, checked and never run.

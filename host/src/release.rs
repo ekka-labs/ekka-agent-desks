@@ -271,10 +271,6 @@ impl Pins {
         if let Some(a) = &self.adapter {
             basis.push_str(&format!("adapter {}\n", a.binary_sha256));
         }
-        // A Linux release holds the pinned `ekka` too, so a new ekka pin is a new release.
-        if let Some(e) = &self.ekka {
-            basis.push_str(&format!("ekka {}\n", e.archive_sha256));
-        }
         format!("{}-{}", env!("CARGO_PKG_VERSION"), &sha256_hex(basis.as_bytes())[..12])
     }
 }
@@ -767,9 +763,10 @@ pub(crate) mod tests {
         assert_ne!(pins.release_id(), Pins::embedded().unwrap().release_id(), "a new pin makes a new release");
     }
 
-    /// The server's ekka pin is whole or absent, a release version, and part of the release's name.
+    /// The server's ekka pin is whole or absent, and a release version. (A release's name already carries its
+    /// `ekka`'s sha256: `apply`.)
     #[test]
-    fn a_half_pinned_or_malformed_ekka_is_refused_and_a_new_pin_is_a_new_release() {
+    fn a_half_pinned_or_malformed_ekka_is_refused() {
         let mut p: Value = serde_json::from_str(kit::PINS_JSON).unwrap();
         sec(&mut p)["ekka"] = serde_json::json!({"version": "1.2.3"});
         assert!(Pins::parse(&p.to_string()).unwrap_err().reason.contains("half pinned"));
@@ -780,7 +777,6 @@ pub(crate) mod tests {
         sec(&mut p)["ekka"] = serde_json::json!({"version": "1.2.3", "archive_sha256": "a".repeat(64)});
         let pins = Pins::parse(&p.to_string()).unwrap();
         assert_eq!(pins.ekka, Some(EkkaPin { version: "1.2.3".into(), archive_sha256: "a".repeat(64) }));
-        assert_ne!(pins.release_id(), Pins::embedded().unwrap().release_id(), "a new ekka pin makes a new release");
     }
 
     const INDEX: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";

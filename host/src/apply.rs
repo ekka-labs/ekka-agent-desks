@@ -252,14 +252,20 @@ pub struct Owners {
     pub gateway: Owner,
 }
 
-/// The `ekka` program a Linux server runs for everyone: where install found it, its sha256 (what install verified:
-/// the signed release, or the local build's pin), and whose it may be (root, or the administrator who ran sudo).
+/// The `ekka` program a Linux server runs for everyone: its sha256 (what install verified: the signed release, or
+/// the local build's pin), and either the bytes install fetched and checked (EKKA's pinned release, held in memory,
+/// never written anywhere before root installs them) or where a local build is and whose it may be (root, or the
+/// administrator who ran sudo).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EkkaProgram {
     pub path: PathBuf,
     pub sha256: String,
     pub owner_uid: u32,
+    /// The pinned release's program, checked by install. Never serialized: a plan read back without it falls back
+    /// to `path`, which for a release names nothing, and is refused.
+    #[serde(skip)]
+    pub bytes: Option<Vec<u8>>,
 }
 
 /// Everything the root step needs from the developer's side. Root re-checks every value: it is input, not trust.
@@ -410,7 +416,11 @@ fn ekka_program(ctx: &mut Ctx, bin: Option<&OwnedFd>, bin_path: &Path, e: &EkkaP
         ctx.note(format!("install {}", bin_path.join("ekka").display()));
         return Ok(());
     }
-    let bytes = fsx::read_regular(fsx::open_owned_path(&e.path, e.owner_uid)?, "ekka", MAX_PROGRAM)?;
+    let bytes = match &e.bytes {
+        // EKKA's pinned release, fetched and checked by install before anything changed: those same bytes.
+        Some(b) => b.clone(),
+        None => fsx::read_regular(fsx::open_owned_path(&e.path, e.owner_uid)?, "ekka", MAX_PROGRAM)?,
+    };
     let got = crate::util::sha256_hex(&bytes);
     if got != e.sha256 {
         return Err(refused(format!(
@@ -1326,6 +1336,34 @@ pub(crate) mod tests {
         root_apply(&release_plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
         assert!(!r.layout.records().join(local_build::MARKER).exists());
         assert!(!r.layout.records().join(records::IMAGE).exists());
+    }
+
+    /// EKKA's pinned `ekka`, fetched and checked by install, reaches root's step as bytes: those bytes are installed
+    /// and nothing on disk is read for them; bytes other than the ones install verified are refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pinned_ekka_is_installed_from_the_bytes_install_checked() {
+        let r = rig();
+        let mut program = crate::release::tests::native_header();
+        program.extend_from_slice(b" the rest of ekka");
+        let sha = crate::util::sha256_hex(&program);
+        let mut plan = r.plan.clone();
+        plan.ekka = Some(EkkaProgram {
+            path: PathBuf::from("/nonexistent/ekka"),
+            sha256: sha.clone(),
+            owner_uid: 0,
+            bytes: Some(program.clone()),
+        });
+        let mut other = plan.clone();
+        other.ekka.as_mut().unwrap().bytes = Some(b"not the ekka install checked".to_vec());
+        let e = root_apply(&other, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("hashes to"), "{e}");
+        root_apply(&plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let rel = r.layout.release_dir(&format!("{}-{}", r.pins.release_id(), &sha[..12]));
+        assert_eq!(std::fs::read(rel.join("bin/ekka")).unwrap(), program);
+        // A plan read back loses the bytes (never serialized), and a release's path names nothing: refused.
+        let back: RootPlan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        assert!(back.ekka.as_ref().unwrap().bytes.is_none());
     }
 
     #[test]
