@@ -32,10 +32,20 @@ pub struct Pinned {
     pub binary_sha256: String,
 }
 
+/// EKKA's `ekka` release a Linux server installs (`linux.<arch>.ekka`): its version, and the sha256 of this
+/// machine's archive. Install takes `ekka` from that archive only, after its checks (`crate::ekka::fetch_pinned`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EkkaPin {
+    pub version: String,
+    pub archive_sha256: String,
+}
+
 /// Every pin the Mac host uses, read from the embedded pins.
 #[derive(Debug, Clone)]
 pub struct Pins {
     pub gateway: Pinned,
+    /// The `ekka` release a Linux server installs; `None` on a Mac, which checks the `ekka` its developer installed.
+    pub ekka: Option<EkkaPin>,
     /// `None` while the adapter's Darwin release is not pinned: the host then installs no adapter and says so.
     pub adapter: Option<Pinned>,
     /// The pinned adapter's release version (`0.2.0`), when one is pinned.
@@ -188,6 +198,23 @@ impl Pins {
             (None, None, None) => None,
             _ => return Err(failed(format!("deploy/pins.json: {} is half pinned", at("ekka_backend")))),
         };
+        let e = &plat["ekka"];
+        let ekka = match (e["version"].as_str(), e["archive_sha256"].as_str()) {
+            (Some(v), Some(_)) => {
+                if version_parts(v).is_none() {
+                    return Err(failed(format!(
+                        "deploy/pins.json: {} is not <major>.<minor>.<patch>",
+                        at("ekka.version")
+                    )));
+                }
+                Some(EkkaPin {
+                    version: v.to_string(),
+                    archive_sha256: sha(&e["archive_sha256"], &at("ekka.archive_sha256"))?,
+                })
+            }
+            (None, None) => None,
+            _ => return Err(failed(format!("deploy/pins.json: {} is half pinned", at("ekka")))),
+        };
         let img = |name: &str| -> Result<ImagePin> {
             let c = &os[name];
             Ok(ImagePin {
@@ -198,6 +225,7 @@ impl Pins {
         };
         Ok(Pins {
             gateway,
+            ekka,
             adapter_version: adapter.as_ref().and(a["version"].as_str()).map(str::to_string),
             adapter_signin_from: ADAPTER_SIGNIN_MIN_VERSION.map(str::to_string),
             adapter_local: false,
@@ -242,6 +270,10 @@ impl Pins {
         let mut basis = format!("gateway {}\n", self.gateway.binary_sha256);
         if let Some(a) = &self.adapter {
             basis.push_str(&format!("adapter {}\n", a.binary_sha256));
+        }
+        // A Linux release holds the pinned `ekka` too, so a new ekka pin is a new release.
+        if let Some(e) = &self.ekka {
+            basis.push_str(&format!("ekka {}\n", e.archive_sha256));
         }
         format!("{}-{}", env!("CARGO_PKG_VERSION"), &sha256_hex(basis.as_bytes())[..12])
     }
@@ -430,17 +462,42 @@ pub fn verify_binary(pin: &Pinned, bytes: &[u8]) -> Result<()> {
     check_program_format(bytes)
 }
 
-/// Downloads, verifies and stages one program in the developer's cache folder `staging` (0700), as the
-/// developer. A program already staged that still verifies is used again without a download.
-pub fn stage(pin: &Pinned, staging: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+/// The staging folder `staging`, made if missing, and set to 0700.
+fn staging_dir(staging: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(staging)
         .map_err(|e| failed(format!("making {}: {e}", staging.display())))?;
     std::fs::set_permissions(staging, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| failed(format!("setting the mode of {}: {e}", staging.display())))?;
+        .map_err(|e| failed(format!("setting the mode of {}: {e}", staging.display())))
+}
+
+/// Writes checked `bytes` as `name` in the staging folder `staging` (0700): a new file, 0600, synced, then renamed
+/// into place, so nothing ever reads half of it. Root reads and hashes it again before it installs it (`apply`).
+pub fn stage_bytes(name: &str, bytes: &[u8], staging: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    staging_dir(staging)?;
+    let path = staging.join(name);
+    let tmp = staging.join(format!(".{name}.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| failed(format!("staging {name}: {e}")))?;
+    std::io::Write::write_all(&mut f, bytes).map_err(|e| failed(format!("staging {name}: {e}")))?;
+    f.sync_all().map_err(|e| failed(format!("staging {name}: {e}")))?;
+    std::fs::rename(&tmp, &path).map_err(|e| failed(format!("staging {name}: {e}")))?;
+    Ok(path)
+}
+
+/// Downloads, verifies and stages one program in the developer's cache folder `staging` (0700), as the
+/// developer. A program already staged that still verifies is used again without a download.
+pub fn stage(pin: &Pinned, staging: &Path) -> Result<PathBuf> {
+    staging_dir(staging)?;
     let path = staging.join(&pin.binary);
     if let Ok(have) = std::fs::read(&path) {
         if verify_binary(pin, &have).is_ok() {
@@ -453,18 +510,7 @@ pub fn stage(pin: &Pinned, staging: &Path) -> Result<PathBuf> {
     verify_archive(pin, &archive, &checksums)?;
     let program = extract_member(&archive, &pin.binary)?;
     verify_binary(pin, &program)?;
-    let tmp = staging.join(format!(".{}.tmp", pin.binary));
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| failed(format!("staging {}: {e}", pin.binary)))?;
-    std::io::Write::write_all(&mut f, &program).map_err(|e| failed(format!("staging {}: {e}", pin.binary)))?;
-    f.sync_all().map_err(|e| failed(format!("staging {}: {e}", pin.binary)))?;
-    std::fs::rename(&tmp, &path).map_err(|e| failed(format!("staging {}: {e}", pin.binary)))?;
-    Ok(path)
+    stage_bytes(&pin.binary, &program, staging)
 }
 
 #[cfg(test)]
@@ -597,6 +643,15 @@ pub(crate) mod tests {
         );
         assert_eq!(desk.image_id, config, "this architecture's config");
         assert_eq!(p.meter_image, "", "a server has no meter");
+        // EKKA's ekka for this server: the archive get.ekka.ai publishes for v0.6.25 and this architecture.
+        let ekka = p.ekka.as_ref().unwrap();
+        assert_eq!(ekka.version, "0.6.25");
+        let want = if ARCH == "x86_64" {
+            "2972707d37636f4d3587ff3bff92a00e59551a11e399596ddfe53c38cedb1c2c"
+        } else {
+            "edb9526cb1132eda7a9480b34bdbaeb99e4a622aefe90512e6425d82d254cb30"
+        };
+        assert_eq!(ekka.archive_sha256, want);
     }
 
     #[cfg(target_os = "macos")]
@@ -608,6 +663,7 @@ pub(crate) mod tests {
         assert_eq!(p.gateway.archive_sha256, "b348a57b97dc755d6a668631d328dd03fa88dc1b3565f16a094c9c59a420c51a");
         assert!(p.adapter.is_none(), "the Darwin adapter is not published yet; pin it when it is");
         assert_eq!(p.adapter_version, None);
+        assert!(p.ekka.is_none(), "a Mac checks the ekka its developer installed; only a server pins one");
         // The kit's v0.1.0 desk image: its index, and the linux/arm64 image's config.
         let desk = p.desk_image.as_ref().unwrap();
         assert_eq!(
@@ -709,6 +765,22 @@ pub(crate) mod tests {
             format!("https://github.com/ekka-labs/ekka-backend/releases/download/v0.2.0/{}", adapter_asset())
         );
         assert_ne!(pins.release_id(), Pins::embedded().unwrap().release_id(), "a new pin makes a new release");
+    }
+
+    /// The server's ekka pin is whole or absent, a release version, and part of the release's name.
+    #[test]
+    fn a_half_pinned_or_malformed_ekka_is_refused_and_a_new_pin_is_a_new_release() {
+        let mut p: Value = serde_json::from_str(kit::PINS_JSON).unwrap();
+        sec(&mut p)["ekka"] = serde_json::json!({"version": "1.2.3"});
+        assert!(Pins::parse(&p.to_string()).unwrap_err().reason.contains("half pinned"));
+        sec(&mut p)["ekka"] = serde_json::json!({"version": "1.2", "archive_sha256": "a".repeat(64)});
+        assert!(Pins::parse(&p.to_string()).unwrap_err().reason.contains("ekka.version"));
+        sec(&mut p)["ekka"] = serde_json::json!({"version": "1.2.3", "archive_sha256": "A".repeat(64)});
+        assert!(Pins::parse(&p.to_string()).is_err(), "not 64 lowercase hex");
+        sec(&mut p)["ekka"] = serde_json::json!({"version": "1.2.3", "archive_sha256": "a".repeat(64)});
+        let pins = Pins::parse(&p.to_string()).unwrap();
+        assert_eq!(pins.ekka, Some(EkkaPin { version: "1.2.3".into(), archive_sha256: "a".repeat(64) }));
+        assert_ne!(pins.release_id(), Pins::embedded().unwrap().release_id(), "a new ekka pin makes a new release");
     }
 
     const INDEX: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";

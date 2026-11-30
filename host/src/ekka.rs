@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::error::{failed, refused, usage, Result};
+use crate::release::EkkaPin;
 use crate::sigstore::{self, RekorSource, Signed, Trust};
 use crate::util::{is_plain_absolute_path, sha256_hex};
 
@@ -226,20 +227,61 @@ pub fn verify_local(program: &Path, sha256: &str) -> Result<Verified> {
 /// `program` is EKKA's runner release for the version it reports, byte for byte (module doc). Returns its real path.
 pub fn verify(program: &Path, release: &dyn RunnerRelease, trust: &Trust, rekor: &dyn RekorSource) -> Result<Verified> {
     // This asks the program its version before its bytes are checked against the release: fine as a Mac's developer,
-    // never as root. A Linux server's install runs as root, so there it fetches and checks the signed release itself
-    // (next release); until then only a dev local build, checked by sha256 before it is run, is installed.
+    // never as root. A Linux server's install runs as root, so there it never runs a program to learn its version: it
+    // installs the release this host pins, fetched and checked first (`fetch_pinned`).
     if cfg!(target_os = "linux") && rustix::process::geteuid().as_raw() == 0 {
         return Err(refused(
-            "this release installs ekka on a Linux server only from a dev local build (--local-build): the next \
-             release downloads and checks EKKA's signed ekka itself. Nothing was run, and nothing was changed",
+            "as root on a Linux server, ekka is never run to learn its version: install places the ekka release this \
+             host pins, checked before anything runs it. Nothing was run, and nothing was changed",
         ));
     }
     let (real, installed) = checked(program)?;
     let version = reported_version(&real)?;
+    let released = released(&version, None, release, trust, rekor)?;
+    let sha256 = sha256_hex(&installed);
+    if sha256 != sha256_hex(&released) {
+        return Err(refused(format!(
+            "{} reports ekka {version} but is not that release's ekka (sha256 {sha256}); reinstall EKKA",
+            real.display()
+        )));
+    }
+    Ok(Verified { path: real, version, sha256 })
+}
 
-    let manifest: Value = serde_json::from_slice(&release.get(&version, "manifest.json", 64 * 1024)?)
+/// A Linux server's `ekka`, as root: EKKA's signed release that this host pins (`deploy/pins.json`,
+/// `linux.<arch>.ekka`), fetched and checked before anything runs it. Its archive must hash to the pin this signed
+/// host release carries, as well as to EKKA's release manifest, and be signed by EKKA's runner release workflow for
+/// exactly that version's tag (`released`); the `ekka` in it must be this machine's executable format. Nothing on
+/// the machine is asked or run: root installs these bytes (`apply`), and the Enclave and every person run that copy.
+/// Returns the version and the program's bytes.
+pub fn fetch_pinned(
+    pin: &EkkaPin,
+    release: &dyn RunnerRelease,
+    trust: &Trust,
+    rekor: &dyn RekorSource,
+) -> Result<(String, Vec<u8>)> {
+    if !is_version(&pin.version) {
+        return Err(refused(format!("the pinned ekka version {:?} is not <major>.<minor>.<patch>", pin.version)));
+    }
+    let program = released(&pin.version, Some(&pin.archive_sha256), release, trust, rekor)?;
+    crate::release::check_program_format(&program)
+        .map_err(|e| refused(format!("ekka {}'s program: {}", pin.version, e.reason)))?;
+    Ok((pin.version.clone(), program))
+}
+
+/// The `ekka` in EKKA's signed runner release `version` for this machine's target, never run: the manifest must name
+/// that version and this target's archive; the archive must hash to the manifest's sha256, and to `pinned` when one
+/// is given, and be signed by EKKA's runner release workflow for exactly that version's tag (Sigstore).
+fn released(
+    version: &str,
+    pinned: Option<&str>,
+    release: &dyn RunnerRelease,
+    trust: &Trust,
+    rekor: &dyn RekorSource,
+) -> Result<Vec<u8>> {
+    let manifest: Value = serde_json::from_slice(&release.get(version, "manifest.json", 64 * 1024)?)
         .map_err(|_| refused(format!("ekka {version}'s release manifest is not JSON")))?;
-    if manifest["version"] != version.as_str() {
+    if manifest["version"] != version {
         return Err(refused(format!("ekka {version}'s release manifest names another version")));
     }
     let artifact = manifest["artifacts"]
@@ -252,13 +294,21 @@ pub fn verify(program: &Path, release: &dyn RunnerRelease, trust: &Trust, rekor:
     if artifact["filename"] != name.as_str() {
         return Err(refused(format!("ekka {version}'s manifest names an unexpected archive")));
     }
-    let archive = release.get(&version, &name, MAX_ARCHIVE)?;
-    if Some(sha256_hex(&archive).as_str()) != artifact["sha256"].as_str() {
+    let archive = release.get(version, &name, MAX_ARCHIVE)?;
+    let archive_sha256 = sha256_hex(&archive);
+    if let Some(pinned) = pinned {
+        if archive_sha256 != pinned {
+            return Err(refused(format!(
+                "ekka {version}'s archive hashes to {archive_sha256}, not the {pinned} this host pins; nothing was installed"
+            )));
+        }
+    }
+    if Some(archive_sha256.as_str()) != artifact["sha256"].as_str() {
         return Err(refused(format!("ekka {version}'s archive is not the one its manifest names")));
     }
-    let sig = String::from_utf8(release.get(&version, &format!("{name}.sig"), 4096)?)
+    let sig = String::from_utf8(release.get(version, &format!("{name}.sig"), 4096)?)
         .map_err(|_| refused("the release signature is not text"))?;
-    let crt = String::from_utf8(release.get(&version, &format!("{name}.crt"), 64 * 1024)?)
+    let crt = String::from_utf8(release.get(version, &format!("{name}.crt"), 64 * 1024)?)
         .map_err(|_| refused("the release certificate is not text"))?;
     sigstore::verify(
         &Signed { blob: &archive, sig_b64: &sig, crt_b64: &crt },
@@ -267,16 +317,7 @@ pub fn verify(program: &Path, release: &dyn RunnerRelease, trust: &Trust, rekor:
         trust,
         rekor,
     )?;
-    let member = format!("ekka-{version}-{TARGET}/bin/ekka");
-    let released = archive_member(&archive, &member)?;
-    let sha256 = sha256_hex(&installed);
-    if sha256 != sha256_hex(&released) {
-        return Err(refused(format!(
-            "{} reports ekka {version} but is not that release's ekka (sha256 {sha256}); reinstall EKKA",
-            real.display()
-        )));
-    }
-    Ok(Verified { path: real, version, sha256 })
+    archive_member(&archive, &format!("ekka-{version}-{TARGET}/bin/ekka"))
 }
 
 /// The one regular file `member` in a `.tar.gz`, in memory.
@@ -398,6 +439,77 @@ mod tests {
         (Release(files), w.trust, Fixed(vec![w.entry]))
     }
 
+    /// The smallest program this machine's format check accepts: an arm64 Mach-O on a Mac, this architecture's ELF
+    /// on Linux.
+    fn this_format() -> Vec<u8> {
+        if cfg!(target_os = "macos") {
+            let mut b = vec![0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x02, 0x00, 0x00, 0x00];
+            b.resize(64, 0);
+            b
+        } else {
+            let machine: u16 = if crate::release::ARCH == "aarch64" { 183 } else { 62 };
+            let mut b = b"\x7fELF\x02\x01".to_vec();
+            b.resize(16, 0);
+            b.extend_from_slice(&2u16.to_le_bytes());
+            b.extend_from_slice(&machine.to_le_bytes());
+            b.resize(64, 0);
+            b
+        }
+    }
+
+    fn archive_sha(r: &Release) -> String {
+        sha256_hex(&r.0[&format!("{V}/ekka-{V}-{TARGET}.tar.gz")])
+    }
+
+    /// A server's ekka: the pinned release's own bytes, checked and never run.
+    #[test]
+    fn the_pinned_release_yields_its_ekka_without_running_anything() {
+        let program = this_format();
+        let (r, t, k) = release(&program, &format!("{SIGNER}{V}"));
+        let pin = EkkaPin { version: V.into(), archive_sha256: archive_sha(&r) };
+        let (version, bytes) = fetch_pinned(&pin, &r, &t, &k).unwrap();
+        assert_eq!(version, V);
+        assert_eq!(bytes, program);
+    }
+
+    /// Each check a server's ekka must pass, and each refused alone: another archive than the pin, a manifest that
+    /// disagrees, a signer that is not EKKA's release workflow for exactly this tag, and a program of another format.
+    #[test]
+    fn a_pinned_release_that_fails_any_check_is_refused() {
+        let program = this_format();
+        let (r, t, k) = release(&program, &format!("{SIGNER}{V}"));
+        let good = EkkaPin { version: V.into(), archive_sha256: archive_sha(&r) };
+
+        let other = EkkaPin { archive_sha256: "a".repeat(64), ..good.clone() };
+        let e = fetch_pinned(&other, &r, &t, &k).unwrap_err();
+        assert!(e.reason.contains("not the") && e.reason.contains("this host pins"), "{e}");
+
+        let mut lying = Release(r.0.clone());
+        let name = format!("ekka-{V}-{TARGET}.tar.gz");
+        let manifest = serde_json::json!({"version": V, "artifacts": [
+            {"target": TARGET, "filename": name, "sha256": "b".repeat(64)}]});
+        lying.0.insert(format!("{V}/manifest.json"), manifest.to_string().into_bytes());
+        let e = fetch_pinned(&good, &lying, &t, &k).unwrap_err();
+        assert!(e.reason.contains("not the one its manifest names"), "{e}");
+
+        let (r2, t2, k2) =
+            release(&program, "https://github.com/someone/else/.github/workflows/release.yml@refs/tags/v1.2.3");
+        let pin2 = EkkaPin { version: V.into(), archive_sha256: archive_sha(&r2) };
+        assert!(fetch_pinned(&pin2, &r2, &t2, &k2).is_err(), "another workflow's signature");
+
+        let (r3, t3, k3) = release(&program, &format!("{SIGNER}1.2.4"));
+        let pin3 = EkkaPin { version: V.into(), archive_sha256: archive_sha(&r3) };
+        assert!(fetch_pinned(&pin3, &r3, &t3, &k3).is_err(), "EKKA's signature for another tag");
+
+        let (r4, t4, k4) = release(b"#!/bin/sh\necho 'ekka 1.2.3'\n", &format!("{SIGNER}{V}"));
+        let pin4 = EkkaPin { version: V.into(), archive_sha256: archive_sha(&r4) };
+        let e = fetch_pinned(&pin4, &r4, &t4, &k4).unwrap_err();
+        assert!(e.reason.contains("ekka 1.2.3's program"), "{e}");
+
+        let bad = EkkaPin { version: "1.2".into(), ..good };
+        assert!(fetch_pinned(&bad, &r, &t, &k).unwrap_err().reason.contains("not <major>.<minor>.<patch>"));
+    }
+
     #[test]
     fn a_root_owned_program_that_is_not_ekka_is_refused() {
         let (r, t, k) = release(b"x", &format!("{SIGNER}{V}"));
@@ -468,6 +580,18 @@ mod tests {
             let (r, t, k) = release(&bytes, &identity);
             assert!(verify(&p, &r, &t, &k).unwrap_err().reason.contains("signed by"), "{identity}");
         }
+    }
+
+    /// This server's pinned ekka against EKKA's real release, Fulcio and Rekor: the pin, the manifest and EKKA's
+    /// signature for that tag agree, and the program is this architecture's. Online; on Linux, where it is used.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "online: EKKA's release and Sigstore's log"]
+    fn online_the_pinned_ekka_is_ekkas_signed_release() {
+        let pin = crate::release::Pins::embedded().unwrap().ekka.expect("a server pins its ekka");
+        let (v, bytes) =
+            fetch_pinned(&pin, &PublicRelease, &Trust::embedded().unwrap(), &sigstore::PublicRekor).unwrap();
+        eprintln!("ekka {v}: {} bytes, sha256 {}", bytes.len(), sha256_hex(&bytes));
     }
 
     /// This Mac's own ekka against EKKA's real release, Fulcio and Rekor. Online.

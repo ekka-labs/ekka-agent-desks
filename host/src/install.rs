@@ -402,6 +402,31 @@ pub fn run(args: &Args) -> Result<Outcome> {
             say(format!("the Enclave runs {}: ekka {}, {}", v.path.display(), v.version, local_build::LOUD));
             v
         }
+        // A Linux server: root never runs a program to learn its version. It installs the ekka release this host
+        // pins, fetched and checked before anything runs it, staged where root reads and hashes it again (`apply`).
+        None if cfg!(target_os = "linux") => {
+            if args.ekka.is_some() {
+                return Err(refused(
+                    "on a Linux server install places the ekka release this host pins; --ekka names the ekka of a Mac. \
+                     Nothing was changed",
+                ));
+            }
+            let pin = Pins::embedded()?.ekka.ok_or_else(|| {
+                refused("this ekka-desk-host release pins no ekka for this server; nothing was changed")
+            })?;
+            let (version, bytes) = crate::ekka::fetch_pinned(
+                &pin,
+                &crate::ekka::PublicRelease,
+                &crate::sigstore::Trust::embedded()?,
+                &crate::sigstore::PublicRekor,
+            )?;
+            let staged = release::stage_bytes("ekka", &bytes, &l.staging(&Pins::embedded()?.release_id()))?;
+            say(format!(
+                "ekka {version}: EKKA's signed release, its archive matching this host's pin and EKKA's signature, \
+                 checked before anything ran it"
+            ));
+            crate::ekka::Verified { path: staged, version, sha256: crate::util::sha256_hex(&bytes) }
+        }
         None => {
             let v = crate::ekka::verify(
                 &crate::ekka::find(args.ekka.as_deref())?,

@@ -97,6 +97,11 @@
   "linux": {
     "about": "A Linux server desk host (ekka-desk-host, host/): Ubuntu 24.04 with Docker Engine, x86_64 or aarch64. The gateway runs as a native program, NVIDIA's own release, checked by archive and program sha256. Each architecture has its own pins.",
     "x86_64": {
+      "ekka": {
+        "about": "EKKA's ekka for this server, from get.ekka.ai/runner: the archive must hash to archive_sha256, match the release manifest, and be signed by ekka-runner's release workflow for exactly v<version>.",
+        "version": "0.6.25",
+        "archive_sha256": "2972707d37636f4d3587ff3bff92a00e59551a11e399596ddfe53c38cedb1c2c"
+      },
       "gateway": {
         "release_asset": "openshell-gateway-x86_64-unknown-linux-gnu.tar.gz",
         "release_checksums": "openshell-gateway-checksums-sha256.txt",
@@ -121,6 +126,11 @@
       }
     },
     "aarch64": {
+      "ekka": {
+        "about": "EKKA's ekka for this server, from get.ekka.ai/runner: the archive must hash to archive_sha256, match the release manifest, and be signed by ekka-runner's release workflow for exactly v<version>.",
+        "version": "0.6.25",
+        "archive_sha256": "edb9526cb1132eda7a9480b34bdbaeb99e4a622aefe90512e6425d82d254cb30"
+      },
       "gateway": {
         "release_asset": "openshell-gateway-aarch64-unknown-linux-gnu.tar.gz",
         "release_checksums": "openshell-gateway-checksums-sha256.txt",
