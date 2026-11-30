@@ -1,5 +1,8 @@
 //! Decide what to do about the local Docker Engine before changing host accounts.
 mod apt;
+mod socket_acl;
+
+use socket_acl::SocketAcl;
 
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -118,11 +121,11 @@ fn other_group_holders(
     Ok(false)
 }
 
-fn before_packages(group: Option<DockerGroup>) -> Result<()> {
-    if group.is_some_and(|g| g.other_members) {
+fn before_packages(group: Option<DockerGroup>, default_acl: Option<&[u8]>) -> Result<()> {
+    if group.as_ref().is_some_and(|g| g.other_members) {
         return Err(refused(GROUP_REMEDY));
     }
-    Ok(())
+    SocketAcl::ParentDefault.check(default_acl, group.map(|g| g.gid))
 }
 
 fn check_socket_units(top: &Path) -> Result<()> {
@@ -133,23 +136,39 @@ fn check_socket_units(top: &Path) -> Result<()> {
         ))
     };
     let inspect = |path: &Path, e| failed(format!("Cannot inspect {}: {e}. Check its permissions.", path.display()));
-    for dir in ["etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system"] {
+    for dir in [
+        "etc/systemd/system.control",
+        "run/systemd/system.control",
+        "run/systemd/transient",
+        "run/systemd/generator.early",
+        "etc/systemd/system",
+        "etc/systemd/system.attached",
+        "run/systemd/system",
+        "run/systemd/system.attached",
+        "run/systemd/generator",
+        "usr/local/lib/systemd/system",
+        "usr/lib/systemd/system",
+        "lib/systemd/system",
+        "run/systemd/generator.late",
+    ] {
         let unit = top.join(dir).join("docker.socket");
         match unit.symlink_metadata() {
             Ok(_) => return Err(conflict(&unit)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(inspect(&unit, e)),
         }
-        let drop_ins = unit.with_file_name("docker.socket.d");
-        let entries = match std::fs::read_dir(&drop_ins) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(inspect(&drop_ins, e)),
-        };
-        for entry in entries {
-            let path = entry.map_err(|e| inspect(&drop_ins, e))?.path();
-            if path.extension().is_some_and(|ext| ext == "conf") {
-                return Err(conflict(&path));
+        for name in ["docker.socket.d", "socket.d"] {
+            let drop_ins = unit.with_file_name(name);
+            let entries = match std::fs::read_dir(&drop_ins) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(inspect(&drop_ins, e)),
+            };
+            for entry in entries {
+                let path = entry.map_err(|e| inspect(&drop_ins, e))?.path();
+                if path.extension().is_some_and(|ext| ext == "conf") {
+                    return Err(conflict(&path));
+                }
             }
         }
     }
@@ -157,7 +176,7 @@ fn check_socket_units(top: &Path) -> Result<()> {
 }
 
 const SOCKET_REMEDY: &str =
-    "Configure docker.socket for root:docker with mode 0660 or stricter and restart docker.socket and docker.service.";
+    "Configure docker.socket for root:docker with mode 0660. Remove conflicting ACL entries and restart docker.socket and docker.service.";
 
 fn check_access(
     group: Option<DockerGroup>,
@@ -165,11 +184,13 @@ fn check_access(
     uid: u32,
     gid: u32,
     mode: u32,
+    access_acl: Option<&[u8]>,
 ) -> Result<Option<&'static str>> {
     let group = group.ok_or_else(|| refused("Docker Engine has no docker group. Restore the group with sudo groupadd --system docker and restart docker.socket and docker.service."))?;
-    if !socket || uid != 0 || gid != group.gid || mode & 0o7777 & !0o660 != 0 {
+    if !socket || uid != 0 || gid != group.gid || mode & 0o7777 != 0o660 {
         return Err(refused(format!("Unsafe /var/run/docker.sock. {SOCKET_REMEDY}")));
     }
+    SocketAcl::LiveAccess.check(access_acl, Some(group.gid))?;
     Ok(group.other_members.then_some(GROUP_WARNING))
 }
 
@@ -177,7 +198,8 @@ pub fn socket_access(path: &Path) -> Result<Option<&'static str>> {
     let meta = path
         .symlink_metadata()
         .map_err(|e| refused(format!("Cannot verify {}: {e}. {SOCKET_REMEDY}", path.display())))?;
-    check_access(audit_group()?, meta.file_type().is_socket(), meta.uid(), meta.gid(), meta.mode())
+    let acl = SocketAcl::LiveAccess.read(path)?;
+    check_access(audit_group()?, meta.file_type().is_socket(), meta.uid(), meta.gid(), meta.mode(), acl.as_deref())
 }
 
 fn apt_arch(release: &str, cpu: &str) -> Option<&'static str> {
@@ -377,11 +399,13 @@ fn configure_repository(top: &Path, root: Owner, arch: &str, listing: &str, key:
     Ok(())
 }
 
-fn install(arch: &str) -> Result<()> {
+fn install(arch: &str, socket: &Path) -> Result<()> {
     let top = Path::new("/");
     let root = Owner { uid: 0, gid: 0 };
     check_socket_units(top)?;
-    before_packages(audit_group()?)?;
+    let parent = socket.parent().ok_or_else(|| refused("Cannot locate the Docker socket's parent directory."))?;
+    let default_acl = SocketAcl::ParentDefault.read(parent)?;
+    before_packages(audit_group()?, default_acl.as_deref())?;
     apt::preflight(top, root.uid)?;
     let stage = apt::stage(top, root.uid)?;
     let key = crate::net::get("https://download.docker.com/linux/ubuntu/gpg", 128 * 1024)?;
@@ -505,7 +529,7 @@ pub fn ensure(
             if checked("/usr/bin/dpkg", &["--print-architecture"])?.trim() != arch {
                 return Err(refused(PREREQUISITE));
             }
-            install(arch)
+            install(arch, socket)
         },
         || {
             let warning = socket_access(socket)?;
@@ -638,8 +662,8 @@ mod tests {
             check(passwd, "example 99 88").unwrap(),
         ] {
             let group = || Some(DockerGroup { gid: 88, other_members: found });
-            assert_eq!(before_packages(group()).unwrap_err().reason, GROUP_REMEDY);
-            assert_eq!(check_access(group(), true, 0, 88, 0o660).unwrap(), Some(GROUP_WARNING));
+            assert_eq!(before_packages(group(), None).unwrap_err().reason, GROUP_REMEDY);
+            assert_eq!(check_access(group(), true, 0, 88, 0o660, None).unwrap(), Some(GROUP_WARNING));
         }
         for invalid in ["", "other 99", "example invalid"] {
             assert!(check(passwd, invalid).is_err());
@@ -648,7 +672,14 @@ mod tests {
 
     #[test]
     fn existing_socket_units_and_drop_ins_block_packages() {
-        for dir in ["etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system"] {
+        for dir in [
+            "etc/systemd/system",
+            "run/systemd/system",
+            "usr/local/lib/systemd/system",
+            "usr/lib/systemd/system",
+            "lib/systemd/system",
+            "run/systemd/generator",
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let top = tmp.path();
             let system = top.join(dir);
@@ -658,22 +689,26 @@ mod tests {
             std::os::unix::fs::symlink("/dev/null", &unit).unwrap();
             assert!(check_socket_units(top).unwrap_err().reason.contains(unit.to_str().unwrap()));
             std::fs::remove_file(unit).unwrap();
-            let drop_in = system.join("docker.socket.d");
-            std::fs::create_dir(&drop_in).unwrap();
-            std::fs::write(drop_in.join("override.conf.bak"), []).unwrap();
-            check_socket_units(top).unwrap();
-            std::fs::write(drop_in.join("override.conf"), "[Socket]\nSocketMode=0666").unwrap();
-            assert!(check_socket_units(top).unwrap_err().reason.contains(drop_in.to_str().unwrap()));
+            for name in ["docker.socket.d", "socket.d"] {
+                let drop_in = system.join(name);
+                std::fs::create_dir(&drop_in).unwrap();
+                std::fs::write(drop_in.join("override.conf.bak"), []).unwrap();
+                check_socket_units(top).unwrap();
+                std::fs::write(drop_in.join("override.conf"), "[Socket]\nSocketMode=0666").unwrap();
+                assert!(check_socket_units(top).unwrap_err().reason.contains(drop_in.to_str().unwrap()));
+                std::fs::remove_file(drop_in.join("override.conf")).unwrap();
+            }
         }
     }
 
     #[test]
     fn docker_socket_requires_a_root_owned_socket_with_only_docker_access() {
         let group = || Some(DockerGroup { gid: 88, other_members: false });
-        for mode in [0o660, 0o640, 0o600] {
-            assert_eq!(check_access(group(), true, 0, 88, mode).unwrap(), None);
-        }
+        assert_eq!(check_access(group(), true, 0, 88, 0o660, None).unwrap(), None);
         for (socket, uid, gid, mode) in [
+            (true, 0, 88, 0o600),
+            (true, 0, 88, 0o640),
+            (true, 0, 88, 0o620),
             (false, 0, 88, 0o660),
             (true, 1, 88, 0o660),
             (true, 0, 99, 0o660),
@@ -681,9 +716,102 @@ mod tests {
             (true, 0, 88, 0o670),
             (true, 0, 88, 0o4660),
         ] {
-            assert!(check_access(group(), socket, uid, gid, mode).unwrap_err().reason.contains(SOCKET_REMEDY));
+            assert!(check_access(group(), socket, uid, gid, mode, None).unwrap_err().reason.contains(SOCKET_REMEDY));
         }
-        assert!(check_access(None, true, 0, 88, 0o660).unwrap_err().reason.contains("groupadd"));
+        assert!(check_access(None, true, 0, 88, 0o660, None).unwrap_err().reason.contains("groupadd"));
+    }
+
+    const NAMED_USER: u16 = 2;
+    const NAMED_GROUP: u16 = 8;
+
+    // Kernel POSIX ACL format: owner, named user/group, owning group, mask, other.
+    fn acl_fixture(named_tag: u16, id: u32, named: u16, group: u16, mask: u16, other: u16) -> Vec<u8> {
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        let unqualified = u32::MAX;
+        let mut entries = [
+            (1, unqualified, 6),
+            (named_tag, id, named),
+            (4, unqualified, group),
+            (16, unqualified, mask),
+            (32, unqualified, other),
+        ];
+        entries.sort_by_key(|e| e.0);
+        for (tag, id, perms) in entries {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perms.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        acl
+    }
+
+    #[test]
+    fn parent_default_acl_refuses_other_writers_before_packages() {
+        let group = || Some(DockerGroup { gid: 88, other_members: false });
+        for (tag, id, perms, mask, other, allowed) in [
+            (NAMED_USER, 1001, 6, 6, 0, false),
+            (NAMED_GROUP, 99, 2, 6, 0, false),
+            (NAMED_USER, 0, 6, 6, 0, true),
+            (NAMED_GROUP, 88, 6, 6, 0, true),
+            (NAMED_USER, 1001, 6, 4, 0, true),
+            (NAMED_GROUP, 99, 4, 6, 0, true),
+            (NAMED_USER, 0, 0, 0, 2, false),
+        ] {
+            let acl = acl_fixture(tag, id, perms, 6, mask, other);
+            assert_eq!(before_packages(group(), Some(&acl)).is_ok(), allowed, "tag {tag}, ID {id}, mask {mask}");
+        }
+        let named_group = acl_fixture(NAMED_GROUP, 88, 6, 6, 6, 0);
+        assert!(before_packages(None, Some(&named_group)).is_err());
+    }
+
+    #[test]
+    fn live_acl_restricts_writers_and_requires_effective_docker_group_access() {
+        let group = || Some(DockerGroup { gid: 88, other_members: false });
+        for (tag, id, perms, owning_group, mask, allowed) in [
+            (NAMED_USER, 1001, 6, 6, 6, false),
+            (NAMED_GROUP, 99, 2, 6, 6, false),
+            (NAMED_USER, 0, 6, 6, 6, true),
+            (NAMED_GROUP, 88, 6, 4, 6, true),
+            (NAMED_USER, 1001, 4, 6, 6, true),
+            (NAMED_USER, 1001, 4, 4, 6, false),
+            (NAMED_GROUP, 88, 6, 6, 4, false),
+        ] {
+            let acl = acl_fixture(tag, id, perms, owning_group, mask, 0);
+            let mode = 0o600 | (u32::from(mask) << 3);
+            assert_eq!(
+                check_access(group(), true, 0, 88, mode, Some(&acl)).is_ok(),
+                allowed,
+                "tag {tag}, ID {id}, owning group {owning_group}, mask {mask}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_parent_default_and_inherited_live_socket_acl() {
+        use rustix::fs::{setxattr, XattrFlags};
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tmp.path().join("run");
+        let alias = tmp.path().join("var-run");
+        std::fs::create_dir(&run).unwrap();
+        symlink(&run, &alias).unwrap();
+        assert!(SocketAcl::ParentDefault.read(&alias).unwrap().is_none());
+
+        let acl = acl_fixture(NAMED_USER, 1001, 6, 6, 6, 0);
+        setxattr(&run, "system.posix_acl_default", &acl, XattrFlags::empty()).unwrap();
+        let inherited = SocketAcl::ParentDefault.read(&alias).unwrap();
+        assert!(before_packages(None, inherited.as_deref()).unwrap_err().reason.contains("default ACL"));
+
+        let socket = alias.join("docker.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        // Set the unit's socket mode independently of the test process's umask.
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let mode = socket.metadata().unwrap().mode();
+        assert_eq!(mode & 0o777, 0o660);
+        let access = SocketAcl::LiveAccess.read(&socket).unwrap();
+        assert_eq!(access.as_deref(), Some(acl.as_slice()));
+        let group = Some(DockerGroup { gid: 88, other_members: false });
+        assert!(check_access(group, true, 0, 88, mode, access.as_deref()).unwrap_err().reason.contains(SOCKET_REMEDY));
     }
 
     #[test]
