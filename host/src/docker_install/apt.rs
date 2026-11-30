@@ -70,13 +70,11 @@ pub(super) fn preflight(top: &Path, owner: u32) -> Result<()> {
 pub(super) fn stage(top: &Path, owner: u32) -> Result<tempfile::TempDir> {
     let parent = top.join("var/lib/apt");
     fsx::open_trusted_dir(&parent, top, owner, None)?;
-    let stage = tempfile::Builder::new()
+    tempfile::Builder::new()
         .prefix("ekka-docker-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&parent)
-        .map_err(|e| failed(format!("Creating the apt staging directory: {e}")))?;
-    // The apt signature checker runs as _apt. Only public indexes and keys go here.
-    fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o755)).map_err(|e| failed(e.to_string()))?;
-    Ok(stage)
+        .map_err(|e| failed(format!("Creating the apt staging directory: {e}")))
 }
 
 fn sources(arch: &str, stage: &Path) -> String {
@@ -117,7 +115,8 @@ pub(super) fn configure_stage(top: &Path, stage: &Path, root: Owner, arch: &str,
     ] {
         fsx::write_at(&dir, name, bytes, 0o644, root)?;
     }
-    Ok(())
+    // Let _apt traverse the completed stage to read its sources and public keys.
+    fs::set_permissions(stage, fs::Permissions::from_mode(0o711)).map_err(|e| inspect_error(stage, e))
 }
 
 fn command(stage: &Path, args: &[&str]) -> Command {
@@ -232,7 +231,7 @@ mod tests {
         chmod(&parent, 0o755);
         let tmp = stage(top, me().uid).unwrap();
         assert_eq!(tmp.path().parent(), Some(parent.as_path()));
-        assert_eq!(tmp.path().metadata().unwrap().mode() & 0o777, 0o755);
+        assert_eq!(tmp.path().metadata().unwrap().mode() & 0o777, 0o700);
     }
 
     #[test]
@@ -250,6 +249,7 @@ mod tests {
             ("arm64", "ports.ubuntu.com/ubuntu-ports", "ports.ubuntu.com/ubuntu-ports"),
         ] {
             configure_stage(top, stage, me(), arch, "docker fixture").unwrap();
+            assert_eq!(stage.metadata().unwrap().mode() & 0o777, 0o711);
             let source = fs::read_to_string(stage.join("verified.sources")).unwrap();
             let uris: Vec<_> = source.lines().filter_map(|l| l.strip_prefix("URIs: ")).collect();
             assert_eq!(

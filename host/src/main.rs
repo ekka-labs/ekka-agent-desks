@@ -280,6 +280,10 @@ fn check_exit(ok: bool) -> ExitCode {
 
 fn print_checks(ok: bool, checks: &[status::Check]) {
     for c in checks {
+        if let Some(warning) = c.warning {
+            println!("  warning: {warning}");
+            continue;
+        }
         match &c.reason {
             None => println!("  ok    {}", c.id),
             Some(r) => println!("  FAIL  {}: {r}", c.id),

@@ -1,7 +1,7 @@
 //! Decide what to do about the local Docker Engine before changing host accounts.
 mod apt;
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -36,17 +36,16 @@ pub fn require_admin(orgs: Option<&serde_json::Value>, org: &str) -> Result<()> 
     }
 }
 
-pub fn require_group(present: bool) -> Result<()> {
-    if present {
-        Ok(())
-    } else {
-        Err(refused("Docker Engine has no docker group. Restore the group with sudo groupadd --system docker and restart docker.socket and docker.service."))
-    }
+const GROUP_REMEDY: &str = "remove other members from the docker group, or install with --no-docker-install";
+pub const GROUP_WARNING: &str = "other logins can control Docker on this server, including desks";
+
+#[derive(Debug, PartialEq, Eq)]
+struct DockerGroup {
+    gid: u32,
+    other_members: bool,
 }
 
-const GROUP_REMEDY: &str = "remove other members from the docker group, or install with --no-docker-install";
-
-fn docker_group_gid(code: Option<i32>, stdout: &[u8], gateway: &str) -> Result<Option<u32>> {
+fn docker_group(code: Option<i32>, stdout: &[u8], gateway: &str) -> Result<Option<DockerGroup>> {
     if code == Some(2) && stdout.is_empty() {
         return Ok(None);
     }
@@ -54,31 +53,33 @@ fn docker_group_gid(code: Option<i32>, stdout: &[u8], gateway: &str) -> Result<O
     let row = std::str::from_utf8(stdout).ok().filter(|_| code == Some(0)).ok_or_else(invalid)?;
     let fields: Vec<_> = row.trim_end_matches('\n').split(':').collect();
     let ["docker", _, gid, members] = fields.as_slice() else { return Err(invalid()) };
-    if members.split(',').any(|name| !name.is_empty() && name != gateway) {
-        return Err(refused(GROUP_REMEDY));
-    }
-    gid.parse().map(Some).map_err(|_| invalid())
+    let gid = gid.parse().map_err(|_| invalid())?;
+    let other_members = members.split(',').any(|name| !name.is_empty() && name != gateway);
+    Ok(Some(DockerGroup { gid, other_members }))
 }
 
-fn check_group_members() -> Result<()> {
+fn audit_group() -> Result<Option<DockerGroup>> {
     // getent sees the host's NSS configuration even when this installer is statically linked.
-    let group = tool("/usr/bin/getent", &["group", "docker"])?;
+    let out = tool("/usr/bin/getent", &["group", "docker"])?;
     let gateway = crate::platform::GATEWAY_USER;
-    let Some(gid) = docker_group_gid(group.status.code(), &group.stdout, gateway)? else { return Ok(()) };
-    let passwd = checked("/usr/bin/getent", &["passwd"])?;
-    check_group_holders(gid, gateway, &passwd, |users| {
-        let mut args = vec!["--", "initgroups"];
-        args.extend_from_slice(users);
-        checked("/usr/bin/getent", &args)
-    })
+    let Some(mut group) = docker_group(out.status.code(), &out.stdout, gateway)? else { return Ok(None) };
+    if !group.other_members {
+        let passwd = checked("/usr/bin/getent", &["passwd"])?;
+        group.other_members = other_group_holders(group.gid, gateway, &passwd, |users| {
+            let mut args = vec!["--", "initgroups"];
+            args.extend_from_slice(users);
+            checked("/usr/bin/getent", &args)
+        })?;
+    }
+    Ok(Some(group))
 }
 
-fn check_group_holders(
+fn other_group_holders(
     gid: u32,
     gateway: &str,
     passwd: &str,
     supplementary: impl Fn(&[&str]) -> Result<String>,
-) -> Result<()> {
+) -> Result<bool> {
     let unknown = || refused("Cannot verify docker group membership. Check the system account database.");
     let mut users = Vec::new();
     for row in passwd.lines() {
@@ -87,7 +88,7 @@ fn check_group_holders(
         let primary: u32 = fields.nth(2).and_then(|s| s.parse().ok()).ok_or_else(unknown)?;
         if name != gateway {
             if primary == gid {
-                return Err(refused(GROUP_REMEDY));
+                return Ok(true);
             }
             users.push(name);
         }
@@ -106,7 +107,7 @@ fn check_group_holders(
             }
             for field in fields {
                 if field.parse::<u32>().map_err(|_| unknown())? == gid {
-                    return Err(refused(GROUP_REMEDY));
+                    return Ok(true);
                 }
             }
         }
@@ -114,7 +115,69 @@ fn check_group_holders(
             return Err(unknown());
         }
     }
+    Ok(false)
+}
+
+fn before_packages(group: Option<DockerGroup>) -> Result<()> {
+    if group.is_some_and(|g| g.other_members) {
+        return Err(refused(GROUP_REMEDY));
+    }
     Ok(())
+}
+
+fn check_socket_units(top: &Path) -> Result<()> {
+    let conflict = |path: &Path| {
+        refused(format!(
+            "Existing Docker socket configuration at {}. Review and move it aside before installing Docker Engine.",
+            path.display()
+        ))
+    };
+    let inspect = |path: &Path, e| failed(format!("Cannot inspect {}: {e}. Check its permissions.", path.display()));
+    for dir in ["etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system"] {
+        let unit = top.join(dir).join("docker.socket");
+        match unit.symlink_metadata() {
+            Ok(_) => return Err(conflict(&unit)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(inspect(&unit, e)),
+        }
+        let drop_ins = unit.with_file_name("docker.socket.d");
+        let entries = match std::fs::read_dir(&drop_ins) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(inspect(&drop_ins, e)),
+        };
+        for entry in entries {
+            let path = entry.map_err(|e| inspect(&drop_ins, e))?.path();
+            if path.extension().is_some_and(|ext| ext == "conf") {
+                return Err(conflict(&path));
+            }
+        }
+    }
+    Ok(())
+}
+
+const SOCKET_REMEDY: &str =
+    "Configure docker.socket for root:docker with mode 0660 or stricter and restart docker.socket and docker.service.";
+
+fn check_access(
+    group: Option<DockerGroup>,
+    socket: bool,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> Result<Option<&'static str>> {
+    let group = group.ok_or_else(|| refused("Docker Engine has no docker group. Restore the group with sudo groupadd --system docker and restart docker.socket and docker.service."))?;
+    if !socket || uid != 0 || gid != group.gid || mode & 0o7777 & !0o660 != 0 {
+        return Err(refused(format!("Unsafe /var/run/docker.sock. {SOCKET_REMEDY}")));
+    }
+    Ok(group.other_members.then_some(GROUP_WARNING))
+}
+
+pub fn socket_access(path: &Path) -> Result<Option<&'static str>> {
+    let meta = path
+        .symlink_metadata()
+        .map_err(|e| refused(format!("Cannot verify {}: {e}. {SOCKET_REMEDY}", path.display())))?;
+    check_access(audit_group()?, meta.file_type().is_socket(), meta.uid(), meta.gid(), meta.mode())
 }
 
 fn apt_arch(release: &str, cpu: &str) -> Option<&'static str> {
@@ -317,7 +380,8 @@ fn configure_repository(top: &Path, root: Owner, arch: &str, listing: &str, key:
 fn install(arch: &str) -> Result<()> {
     let top = Path::new("/");
     let root = Owner { uid: 0, gid: 0 };
-    check_group_members()?;
+    check_socket_units(top)?;
+    before_packages(audit_group()?)?;
     apt::preflight(top, root.uid)?;
     let stage = apt::stage(top, root.uid)?;
     let key = crate::net::get("https://download.docker.com/linux/ubuntu/gpg", 128 * 1024)?;
@@ -443,7 +507,16 @@ pub fn ensure(
             }
             install(arch)
         },
-        || verify_health(docker, cpu.trim()),
+        || {
+            let warning = socket_access(socket)?;
+            let info = verify_health(docker, cpu.trim())?;
+            if let Some(warning) = warning {
+                // Server setup can run the machine pass several times in one install command.
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| println!("warning: {warning}"));
+            }
+            Ok(info)
+        },
     )
 }
 
@@ -548,24 +621,69 @@ mod tests {
     fn docker_group_gate_refuses_primary_listed_and_nss_members_before_install() {
         let gateway = "ekka-gateway";
         let passwd = "ekka-gateway:x:100:88::/:/bin/false\nexample:x:101:99::/:/bin/false";
-        assert_eq!(docker_group_gid(Some(2), b"", gateway).unwrap(), None);
-        assert_eq!(docker_group_gid(Some(0), b"docker:x:88:\n", gateway).unwrap(), Some(88));
-        assert_eq!(docker_group_gid(Some(0), b"docker:x:88:ekka-gateway\n", gateway).unwrap(), Some(88));
-        assert!(docker_group_gid(Some(1), b"", gateway).is_err());
-        assert!(docker_group_gid(Some(0), b"docker:x:invalid:", gateway).is_err());
-        let check = |passwd: &str, groups: &str| check_group_holders(88, gateway, passwd, |_| Ok(groups.to_string()));
-        assert!(check(passwd, "example 99 12").is_ok());
-        assert!(check(passwd, "example   ").is_ok());
-        for result in [
-            check(&passwd.replace(":99:", ":88:"), ""),
-            docker_group_gid(Some(0), b"docker:x:88:ekka-gateway,example", gateway).map(|_| ()),
-            check(passwd, "example 99 88"),
+        assert_eq!(docker_group(Some(2), b"", gateway).unwrap(), None);
+        for row in ["docker:x:88:", "docker:x:88:ekka-gateway"] {
+            let g = docker_group(Some(0), row.as_bytes(), gateway).unwrap().unwrap();
+            assert_eq!((g.gid, g.other_members), (88, false));
+        }
+        assert!(docker_group(Some(1), b"", gateway).is_err());
+        assert!(docker_group(Some(0), b"docker:x:invalid:", gateway).is_err());
+        let check = |passwd: &str, groups: &str| other_group_holders(88, gateway, passwd, |_| Ok(groups.to_string()));
+        assert!(!check(passwd, "example 99 12").unwrap());
+        assert!(!check(passwd, "example   ").unwrap());
+        let listed = docker_group(Some(0), b"docker:x:88:ekka-gateway,example", gateway).unwrap().unwrap();
+        for found in [
+            check(&passwd.replace(":99:", ":88:"), "").unwrap(),
+            listed.other_members,
+            check(passwd, "example 99 88").unwrap(),
         ] {
-            assert_eq!(result.unwrap_err().reason, GROUP_REMEDY);
+            let group = || Some(DockerGroup { gid: 88, other_members: found });
+            assert_eq!(before_packages(group()).unwrap_err().reason, GROUP_REMEDY);
+            assert_eq!(check_access(group(), true, 0, 88, 0o660).unwrap(), Some(GROUP_WARNING));
         }
         for invalid in ["", "other 99", "example invalid"] {
             assert!(check(passwd, invalid).is_err());
         }
+    }
+
+    #[test]
+    fn existing_socket_units_and_drop_ins_block_packages() {
+        for dir in ["etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let top = tmp.path();
+            let system = top.join(dir);
+            std::fs::create_dir_all(&system).unwrap();
+            check_socket_units(top).unwrap();
+            let unit = system.join("docker.socket");
+            std::os::unix::fs::symlink("/dev/null", &unit).unwrap();
+            assert!(check_socket_units(top).unwrap_err().reason.contains(unit.to_str().unwrap()));
+            std::fs::remove_file(unit).unwrap();
+            let drop_in = system.join("docker.socket.d");
+            std::fs::create_dir(&drop_in).unwrap();
+            std::fs::write(drop_in.join("override.conf.bak"), []).unwrap();
+            check_socket_units(top).unwrap();
+            std::fs::write(drop_in.join("override.conf"), "[Socket]\nSocketMode=0666").unwrap();
+            assert!(check_socket_units(top).unwrap_err().reason.contains(drop_in.to_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn docker_socket_requires_a_root_owned_socket_with_only_docker_access() {
+        let group = || Some(DockerGroup { gid: 88, other_members: false });
+        for mode in [0o660, 0o640, 0o600] {
+            assert_eq!(check_access(group(), true, 0, 88, mode).unwrap(), None);
+        }
+        for (socket, uid, gid, mode) in [
+            (false, 0, 88, 0o660),
+            (true, 1, 88, 0o660),
+            (true, 0, 99, 0o660),
+            (true, 0, 88, 0o664),
+            (true, 0, 88, 0o670),
+            (true, 0, 88, 0o4660),
+        ] {
+            assert!(check_access(group(), socket, uid, gid, mode).unwrap_err().reason.contains(SOCKET_REMEDY));
+        }
+        assert!(check_access(None, true, 0, 88, 0o660).unwrap_err().reason.contains("groupadd"));
     }
 
     #[test]
@@ -721,7 +839,5 @@ mod tests {
             assert_eq!(require_admin(Some(&list), "a").is_ok(), ok);
         }
         assert!(require_admin(None, "a").is_err());
-        assert!(require_group(true).is_ok());
-        assert!(require_group(false).unwrap_err().reason.contains("groupadd"));
     }
 }

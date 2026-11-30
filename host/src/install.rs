@@ -64,16 +64,20 @@ fn say(s: impl AsRef<str>) {
     println!("   {}", s.as_ref());
 }
 
-fn wait_for(what: &str, limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < limit {
-        if ready() {
+fn wait_for(what: &str, limit: Duration, mut ready: impl FnMut(Duration) -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if ready(deadline.saturating_duration_since(Instant::now())) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())));
     }
     say(format!("{what}: not yet, after {} s", limit.as_secs()));
     false
+}
+
+pub(crate) fn wait_for_interceptor(path: &Path, limit: Duration) -> bool {
+    wait_for("the Enclave's interceptor", limit, |remaining| crate::status::socket_answers(path, remaining).is_ok())
 }
 
 /// The gateway's LaunchAgent, as `registration::finish` drives it.
@@ -462,11 +466,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     println!("== Docker");
     let docker = Docker::new(&l.docker_socket());
     #[cfg(target_os = "linux")]
-    let info = {
-        let info = crate::docker_install::ensure(&docker, &l.docker_socket(), args.no_docker_install, authorize)?;
-        crate::docker_install::require_group(os::group_by_name("docker")?.is_some())?;
-        info
-    };
+    let info = crate::docker_install::ensure(&docker, &l.docker_socket(), args.no_docker_install, authorize)?;
     #[cfg(target_os = "macos")]
     let info = {
         docker.ping()?;
@@ -751,10 +751,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             }
             EnclaveAction::Keep => {}
         }
-        let interceptor = l.interceptor_socket();
-        let answers = wait_for("the Enclave's interceptor", Duration::from_secs(60), || {
-            std::os::unix::net::UnixStream::connect(&interceptor).is_ok()
-        });
+        let answers = wait_for_interceptor(&l.interceptor_socket(), Duration::from_secs(60));
         // Recorded only once the Enclave answers: one that did not start is restarted by the next install.
         if let Some(now) = now.filter(|n| answers && started_with.as_deref() != Some(*n)) {
             if let Err(e) = write_executor_record(&record, now) {
@@ -776,7 +773,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
                 GatewayAction::Start => {
                     os::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), changed[LABEL_GATEWAY])?;
                     if pending.is_some()
-                        && wait_for("the gateway", Duration::from_secs(30), || {
+                        && wait_for("the gateway", Duration::from_secs(30), |_| {
                             os::service_state(user.uid, LABEL_GATEWAY).running
                         })
                     {
@@ -808,7 +805,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             }
             let ca = std::fs::read(l.tls_dir().join(os::CA_CERT)).unwrap_or_default();
             let addr = std::net::SocketAddr::from((tls::GATEWAY_IP, os::GATEWAY_PORT));
-            if wait_for("the gateway", Duration::from_secs(60), || tls::probe(addr, tls::GATEWAY_DNS, &ca).is_ok()) {
+            if wait_for("the gateway", Duration::from_secs(60), |_| tls::probe(addr, tls::GATEWAY_DNS, &ca).is_ok()) {
                 say("the gateway answers with verified TLS on 127.0.0.1");
                 if plan.adapter.is_some() {
                     let again = changed[LABEL_BACKEND] || adapter_config_changed;
