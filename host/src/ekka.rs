@@ -83,6 +83,9 @@ fn probe_as_nobody(program: &Path, bytes: &[u8]) -> Result<String> {
     use std::os::unix::process::CommandExt;
     let nobody = crate::platform::os::user_by_name("nobody")?
         .ok_or_else(|| refused("this server has no `nobody` account to ask ekka its version as; it was not run"))?;
+    if nobody.uid == 0 || nobody.gid == 0 {
+        return Err(refused("this server's `nobody` account is root's uid or gid; ekka was not run"));
+    }
     let mut tag = [0u8; 8];
     getrandom::getrandom(&mut tag).map_err(|e| failed(format!("random name: {e}")))?;
     let dir = PathBuf::from(format!("/run/ekka-desk-host-probe-{}", crate::util::hex(&tag)));
@@ -100,6 +103,9 @@ fn probe_as_nobody(program: &Path, bytes: &[u8]) -> Result<String> {
             .open(&copy)
             .map_err(|e| failed(format!("writing {}: {e}", copy.display())))?;
         f.write_all(bytes).map_err(|e| failed(format!("writing {}: {e}", copy.display())))?;
+        // The mode set on the open file itself, whatever root's umask took away when it was made.
+        f.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| failed(format!("{}: {e}", copy.display())))?;
         drop(f);
         // `nobody` may enter to run it, and change nothing.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711))

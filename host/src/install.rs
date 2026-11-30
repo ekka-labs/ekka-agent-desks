@@ -314,16 +314,21 @@ pub fn run(args: &Args) -> Result<Outcome> {
         runtime: or(&args.runtime, os::RUNTIME),
     };
     want.check()?;
-    // An identity profile already there (the one named, or a server's own) must be for this organization.
-    if let Some(path) = existing_identity_profile(args, &pre)? {
-        let profile = Profile::load(&path)?;
-        if profile.org != want.org {
-            return Err(refused(format!(
-                "the identity profile is for organization {}, not --org {}; nothing was changed",
-                profile.org, want.org
-            )));
+    // An identity profile already there (the one named, or a server's own) must be for this organization. A first
+    // install on a server has none yet: its default (this organization, no registration) is written with the users.
+    let pre_profile = match existing_identity_profile(args, &pre)? {
+        Some(path) => {
+            let profile = Profile::load(&path)?;
+            if profile.org != want.org {
+                return Err(refused(format!(
+                    "the identity profile is for organization {}, not --org {}; nothing was changed",
+                    profile.org, want.org
+                )));
+            }
+            Some(profile)
         }
-    }
+        None => None,
+    };
     let l = Layout::system(pre.uid, pre.home.clone());
 
     println!("== the installation's binding");
@@ -389,20 +394,6 @@ pub fn run(args: &Args) -> Result<Outcome> {
     let ekka = ekka.path;
     say(format!("the gateway trusts sign-in from {} only", identity::issuer(&want.env, &want.org)?));
 
-    // Every read-only refusal has passed: from here on, install changes things, first the service users.
-    out.changes.extend(os::apply_service_users(users)?);
-    let user = os::developer()?;
-    want.uid = user.uid;
-    let identity_profile = identity_profile_path(args, &user)?;
-    let profile = Profile::load(&identity_profile)?;
-    if profile.org != want.org {
-        return Err(refused(format!(
-            "the identity profile is for organization {}, not --org {}",
-            profile.org, want.org
-        )));
-    }
-    let l = Layout::system(user.uid, user.home.clone());
-
     println!("== Docker");
     let docker = Docker::new(&l.docker_socket());
     docker.ping()?;
@@ -437,7 +428,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
         // A local adapter is checked here, read as root will read it, before anything changes; root hashes it again.
         Some(pin) if pins.adapter_local => {
             let path = PathBuf::from(&local.as_ref().and_then(|lb| lb.ekka_backend.as_ref()).expect("local").path);
-            let fd = crate::fsx::open_owned_path(&path, local_owner(&user))?;
+            let fd = crate::fsx::open_owned_path(&path, local_owner(&pre))?;
             release::verify_binary(pin, &crate::fsx::read_regular(fd, &pin.binary, 256 * 1024 * 1024)?)
                 .map_err(|e| refused(format!("the local adapter {}: {}", path.display(), e.reason)))?;
             say(format!("the backend adapter {}: {}", path.display(), local_build::LOUD));
@@ -503,7 +494,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
         _ => None,
     };
     // A registration that is not well-formed is no registration: the gateway is stopped and its trust removed.
-    let registration = match profile.registration.as_ref().map(Registration::from_answer) {
+    let registration = match pre_profile.as_ref().and_then(|p| p.registration.as_ref()).map(Registration::from_answer) {
         Some(Ok(r)) => Some(r),
         Some(Err(e)) => {
             out.pending.push(format!("the gateway: {}; it is stopped and its configuration removed", e.reason));
@@ -511,6 +502,22 @@ pub fn run(args: &Args) -> Result<Outcome> {
         }
         None => None,
     };
+
+    // Every read-only refusal has passed (the profile, binding, Enclave, ekka, Docker, the desk limits, the downloads
+    // and the images): from here on, install changes what root owns, first the service users.
+    out.changes.extend(os::apply_service_users(users)?);
+    let user = os::developer()?;
+    want.uid = user.uid;
+    let identity_profile = identity_profile_path(args, &user)?;
+    let profile = Profile::load(&identity_profile)?;
+    if profile.org != want.org {
+        return Err(refused(format!(
+            "the identity profile is for organization {}, not --org {}",
+            profile.org, want.org
+        )));
+    }
+    let _ = &profile;
+    let l = Layout::system(user.uid, user.home.clone());
 
     println!("== what root owns");
     let dev = Owner { uid: user.uid, gid: user.gid };
@@ -756,6 +763,12 @@ pub fn run(args: &Args) -> Result<Outcome> {
         Ok(None) => {}
         Err(e) => out.pending.push(format!("the desk backend file for people on this server: {}", e.reason)),
     }
+    // What install wrote in the shared /etc folders, by sha256: purge removes a file only while it is still that.
+    #[cfg(target_os = "linux")]
+    os::record_installed_files(&[
+        &l.person_backend(),
+        &l.top.join(os::ADAPTER_BASELINE_DIR).join(crate::records::BASELINE),
+    ])?;
 
     println!("== the gateway's one-time setup");
     match crate::gateway_setup::check(&l, owners) {

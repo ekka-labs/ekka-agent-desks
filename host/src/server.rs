@@ -312,6 +312,12 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
         Ok(_) => {}
         Err(e) => done.push(format!("desk containers were not removed: {}", e.reason)),
     }
+    // What install made outside its own folders is decided from its record, read before its folder goes.
+    let rec = os::read_installed()?;
+    let accounts: Vec<(&str, os::Account)> = [os::GATEWAY_USER, os::SERVICE_USER]
+        .into_iter()
+        .map(|u| os::check_ours(u, &rec).map(|a| (u, a)))
+        .collect::<Result<_>>()?;
     // The folders that are install's alone go whole.
     for p in [l.d(), l.records(), l.logs(), l.top.join("var/cache/ekka-desk-host")] {
         if std::fs::symlink_metadata(&p).is_ok() {
@@ -322,14 +328,14 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
     }
     // In the shared /etc folders, only the files install wrote; each folder goes only when nothing else is in it.
     let backend = l.person_backend();
-    remove_our_files(backend.parent().expect("an absolute path"), &["backend.json"], &mut done)?;
-    remove_our_files(&l.top.join(os::ADAPTER_BASELINE_DIR), &[crate::records::BASELINE], &mut done)?;
-    for user in [os::GATEWAY_USER, os::SERVICE_USER] {
-        if let os::Account::Stranger(why) = os::check_ours(user)? {
+    remove_our_files(backend.parent().expect("an absolute path"), &["backend.json"], &rec, &mut done)?;
+    remove_our_files(&l.top.join(os::ADAPTER_BASELINE_DIR), &[crate::records::BASELINE], &rec, &mut done)?;
+    for (user, account) in accounts {
+        if let os::Account::Stranger(why) = &account {
             done.push(format!("kept the account {user}: it is not this installer's ({why})"));
             continue;
         }
-        if os::user_by_name(user)?.is_some() {
+        if account != os::Account::Missing {
             let o = Command::new("userdel")
                 .arg(user)
                 .env_clear()
@@ -387,17 +393,23 @@ fn remove_our_link(link: &Path, target: &Path, done: &mut Vec<String>) -> Result
     Ok(())
 }
 
-/// Removes the named files install wrote in a shared folder, then the folder only when nothing else is left in it.
-fn remove_our_files(dir: &Path, names: &[&str], done: &mut Vec<String>) -> Result<()> {
+/// Removes the named files install wrote in a shared folder, each only while it is still exactly what install
+/// recorded writing, then the folder only when nothing else is left in it.
+fn remove_our_files(dir: &Path, names: &[&str], rec: &os::Installed, done: &mut Vec<String>) -> Result<()> {
     if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
         return Ok(());
     }
     for name in names {
         let p = dir.join(name);
-        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
-            std::fs::remove_file(&p).map_err(|e| failed(format!("removing {}: {e}", p.display())))?;
-            done.push(format!("removed {}", p.display()));
+        if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+            continue;
         }
+        if !os::file_is_installs(rec, &p) {
+            done.push(format!("kept {}: it is not what install wrote (changed since, or never recorded)", p.display()));
+            continue;
+        }
+        std::fs::remove_file(&p).map_err(|e| failed(format!("removing {}: {e}", p.display())))?;
+        done.push(format!("removed {}", p.display()));
     }
     let left = std::fs::read_dir(dir).map_err(|e| failed(format!("reading {}: {e}", dir.display())))?.count();
     if left == 0 {
@@ -433,13 +445,27 @@ mod tests {
         std::fs::create_dir(&shared).unwrap();
         std::fs::write(shared.join("baseline-policy.json"), b"{}").unwrap();
         std::fs::write(shared.join("admin-notes.txt"), b"mine").unwrap();
-        remove_our_files(&shared, &["baseline-policy.json"], &mut done).unwrap();
+        let mut rec = os::Installed::default();
+        let recorded = |rec: &mut os::Installed, p: &Path, bytes: &[u8]| {
+            rec.files.insert(p.display().to_string(), crate::util::sha256_hex(bytes));
+        };
+        recorded(&mut rec, &shared.join("baseline-policy.json"), b"{}");
+        remove_our_files(&shared, &["baseline-policy.json"], &rec, &mut done).unwrap();
         assert!(!shared.join("baseline-policy.json").exists() && shared.join("admin-notes.txt").exists(), "{done:?}");
+
+        // A file the administrator replaced since install wrote it is kept, and so is its folder.
+        let replaced = t.path().join("replaced");
+        std::fs::create_dir(&replaced).unwrap();
+        std::fs::write(replaced.join("backend.json"), b"{\"theirs\":true}").unwrap();
+        recorded(&mut rec, &replaced.join("backend.json"), b"{}");
+        remove_our_files(&replaced, &["backend.json"], &rec, &mut done).unwrap();
+        assert!(replaced.join("backend.json").exists(), "a replaced file is kept: {done:?}");
 
         let alone = t.path().join("ekka-desk-host");
         std::fs::create_dir(&alone).unwrap();
         std::fs::write(alone.join("backend.json"), b"{}").unwrap();
-        remove_our_files(&alone, &["backend.json"], &mut done).unwrap();
+        recorded(&mut rec, &alone.join("backend.json"), b"{}");
+        remove_our_files(&alone, &["backend.json"], &rec, &mut done).unwrap();
         assert!(!alone.exists(), "a folder holding only install's files goes: {done:?}");
     }
 

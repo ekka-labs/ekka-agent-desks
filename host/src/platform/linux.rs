@@ -301,21 +301,24 @@ pub struct AccountFacts {
     pub gid: u32,
     pub home: PathBuf,
     pub shell: String,
-    /// Its password is locked (`!` or `*`), or it has no shadow entry at all.
+    /// Its password is locked: a shadow entry whose password field starts `!` or `*`. No local shadow entry (an
+    /// account from a network directory) is not a locked one.
     pub locked: bool,
     /// Every group it is in, by id: its primary group and each supplementary one.
     pub groups: Vec<u32>,
     /// The id of the group named like the account, when there is one.
     pub own_group: Option<u32>,
+    /// Everyone else in that group: its listed members, and every other account whose primary group it is.
+    pub group_members: Vec<String>,
 }
 
 const NO_LOGIN: [&str; 4] = ["/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"];
 
-/// Why an existing account is NOT this installer's service account, or `None` when it is. Install makes each as a
-/// system account (uid 1 to 999) with the home it names, no login shell, a locked password and its own group as its
-/// primary group, in no other group but `extra` (the one membership install gives it). An account that differs in
-/// any of these was made by someone else: install never gives it Docker or a socket, and purge never removes it.
-pub fn not_our_account(f: &AccountFacts, home: &Path, extra: &[u32]) -> Option<String> {
+/// Why an existing account does NOT look like this installer's service account, or `None` when it does. Install
+/// makes each as a system account (uid 1 to 999) with the home it names, no login shell, a locked password and its
+/// own group as its primary group, in no other group but `extra`, with nobody else in its group but `may_hold`. Looking
+/// right is necessary, never enough: install also needs its own record of the account (`check_ours`).
+pub fn not_our_account(f: &AccountFacts, home: &Path, extra: &[u32], may_hold: &[&str]) -> Option<String> {
     if f.uid == 0 || f.uid >= 1000 {
         return Some(format!("it is not a system account (uid {})", f.uid));
     }
@@ -326,7 +329,7 @@ pub fn not_our_account(f: &AccountFacts, home: &Path, extra: &[u32]) -> Option<S
         return Some(format!("it can log in (shell {})", f.shell));
     }
     if !f.locked {
-        return Some("it has a password".into());
+        return Some("its password is not locked".into());
     }
     if f.own_group != Some(f.gid) {
         return Some("its primary group is not its own group".into());
@@ -334,6 +337,10 @@ pub fn not_our_account(f: &AccountFacts, home: &Path, extra: &[u32]) -> Option<S
     let others: Vec<u32> = f.groups.iter().copied().filter(|g| *g != f.gid && !extra.contains(g)).collect();
     if !others.is_empty() {
         return Some(format!("it is also in other groups (gids {others:?})"));
+    }
+    let strangers: Vec<&String> = f.group_members.iter().filter(|m| !may_hold.contains(&m.as_str())).collect();
+    if !strangers.is_empty() {
+        return Some(format!("its group also holds {strangers:?}"));
     }
     None
 }
@@ -358,11 +365,19 @@ pub fn account_facts(name: &str) -> Result<Option<AccountFacts>> {
     };
     let mut groups = vec![0 as libc::gid_t; 256];
     let mut n: libc::c_int = groups.len() as libc::c_int;
-    // SAFETY: `groups` holds `n` entries; getgrouplist writes at most `n` and sets `n` to the count.
+    // SAFETY: `groups` holds `n` entries; getgrouplist writes at most `n` and sets `n` to the count, or fails.
     if unsafe { libc::getgrouplist(c.as_ptr(), pwd.pw_gid, groups.as_mut_ptr(), &mut n) } < 0 {
-        return Err(refused(format!("the account {name} is in more than 256 groups")));
+        return Err(refused(format!("the account {name} is in more than 256 groups; it is not install's")));
     }
     groups.truncate(n.max(0) as usize);
+    let own = group_by_name(name)?;
+    let mut group_members: Vec<String> = Vec::new();
+    if let Some((gid, members)) = &own {
+        group_members.extend(members.iter().filter(|m| m.as_str() != name).cloned());
+        group_members.extend(primary_members(*gid)?.into_iter().filter(|m| m != name));
+        group_members.sort();
+        group_members.dedup();
+    }
     Ok(Some(AccountFacts {
         uid: pwd.pw_uid,
         gid: pwd.pw_gid,
@@ -370,22 +385,51 @@ pub fn account_facts(name: &str) -> Result<Option<AccountFacts>> {
         shell,
         locked: shadow_locked(name)?,
         groups,
-        own_group: group_by_name(name)?.map(|(gid, _)| gid),
+        own_group: own.map(|(gid, _)| gid),
+        group_members,
     }))
 }
 
-/// Whether the account's password is locked in /etc/shadow (`!` or `*`), or it has no shadow entry.
+/// Every account whose primary group is `gid`, from the whole account database (local and network).
+fn primary_members(gid: u32) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    // SAFETY: setpwent/getpwent/endpwent walk the account database in this one thread; each entry's strings are read
+    // before the next call.
+    unsafe {
+        libc::setpwent();
+        loop {
+            let p = libc::getpwent();
+            if p.is_null() {
+                break;
+            }
+            if (*p).pw_gid == gid {
+                found.push(CStr::from_ptr((*p).pw_name).to_string_lossy().into_owned());
+            }
+        }
+        libc::endpwent();
+    }
+    Ok(found)
+}
+
+/// Whether the account's password is locked in /etc/shadow: its password field starts `!` or `*`. An account with no
+/// local shadow entry is NOT counted as locked.
 fn shadow_locked(name: &str) -> Result<bool> {
     let text = match std::fs::read_to_string("/etc/shadow") {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(failed(format!("reading /etc/shadow: {e}"))),
     };
+    Ok(password_locked(&text, name))
+}
+
+/// Whether `name`'s entry in the shadow file's text has a locked password field (`!` or `*` first).
+fn password_locked(shadow: &str, name: &str) -> bool {
     let prefix = format!("{name}:");
-    Ok(match text.lines().find(|l| l.starts_with(&prefix)).and_then(|l| l.split(':').nth(1)) {
-        Some(field) => field.starts_with('!') || field.starts_with('*'),
-        None => true,
-    })
+    shadow
+        .lines()
+        .find(|l| l.starts_with(&prefix))
+        .and_then(|l| l.split(':').nth(1))
+        .is_some_and(|field| field.starts_with('!') || field.starts_with('*'))
 }
 
 /// The groups install gives a service user besides its own: `docker` for the gateway's, `ekka-gateway` for the
@@ -399,22 +443,95 @@ fn allowed_groups(name: &str) -> Result<Vec<u32>> {
     })
 }
 
+/// Who may be in a service user's own group besides it: only the Enclave's user, in the gateway's group (to hand it
+/// the interceptor socket).
+fn may_hold(name: &str) -> &'static [&'static str] {
+    if name == GATEWAY_USER {
+        &[SERVICE_USER]
+    } else {
+        &[]
+    }
+}
+
+/// Install's own record of what it made outside its own folders: the service accounts it created, by uid and gid, and
+/// the sha256 of each file it wrote in a shared folder. Root's, 0600, in the machine folder. Reuse and purge trust
+/// this record, never an account's name or look, nor a file's name, alone.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Installed {
+    #[serde(default)]
+    pub accounts: std::collections::BTreeMap<String, (u32, u32)>,
+    #[serde(default)]
+    pub files: std::collections::BTreeMap<String, String>,
+}
+
+const MACHINE_DIR: &str = "/var/lib/ekka-desk-host/machine";
+const INSTALLED: &str = "installed.json";
+
+/// Install's record, or an empty one when there is none yet.
+pub fn read_installed() -> Result<Installed> {
+    let dir = match crate::fsx::walk_trusted(Path::new(MACHINE_DIR), Path::new("/"), 0, None)? {
+        crate::fsx::Walk::Found(fd, _) => fd,
+        crate::fsx::Walk::Missing(_) => return Ok(Installed::default()),
+    };
+    match crate::fsx::read_at(&dir, INSTALLED, 64 * 1024)? {
+        None => Ok(Installed::default()),
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            refused(format!("{MACHINE_DIR}/{INSTALLED} is not install's record ({e}); nothing was changed"))
+        }),
+    }
+}
+
+/// Writes install's record, root's and 0600, replacing it atomically.
+pub fn write_installed(rec: &Installed) -> Result<()> {
+    let dir = crate::fsx::open_trusted_dir(Path::new(MACHINE_DIR), Path::new("/"), 0, Some(0o755))?;
+    let mut bytes = serde_json::to_vec_pretty(rec).map_err(|e| failed(e.to_string()))?;
+    bytes.push(b'\n');
+    crate::fsx::write_at(&dir, INSTALLED, &bytes, 0o600, crate::fsx::Owner { uid: 0, gid: 0 })?;
+    Ok(())
+}
+
+/// Records the sha256 of each shared file install has just written (only those there now).
+pub fn record_installed_files(paths: &[&Path]) -> Result<()> {
+    let mut rec = read_installed()?;
+    for p in paths {
+        if let Ok(bytes) = std::fs::read(p) {
+            rec.files.insert(p.display().to_string(), crate::util::sha256_hex(&bytes));
+        }
+    }
+    write_installed(&rec)
+}
+
+/// Whether a shared file is still exactly what install wrote (by its record): only then may purge remove it.
+pub fn file_is_installs(rec: &Installed, path: &Path) -> bool {
+    let Some(want) = rec.files.get(&path.display().to_string()) else { return false };
+    std::fs::read(path).is_ok_and(|b| &crate::util::sha256_hex(&b) == want)
+}
+
 /// Whether a service account is there and this installer's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Account {
     Missing,
+    /// In install's record, by uid and gid, and as install makes it.
     Installers,
+    /// As install makes it, with no record yet, on a server this installer already bound: made before install kept
+    /// a record. Recorded on the next install.
+    Adopt,
     Stranger(String),
 }
 
-/// Checks the account named `name` against what install makes. Root only.
-pub fn check_ours(name: &str) -> Result<Account> {
-    Ok(match account_facts(name)? {
-        None => Account::Missing,
-        Some(f) => match not_our_account(&f, &service_home(name), &allowed_groups(name)?) {
-            None => Account::Installers,
-            Some(why) => Account::Stranger(why),
-        },
+/// Checks the account named `name` against install's record and what install makes. Root only.
+pub fn check_ours(name: &str, rec: &Installed) -> Result<Account> {
+    let Some(f) = account_facts(name)? else { return Ok(Account::Missing) };
+    if let Some(why) = not_our_account(&f, &service_home(name), &allowed_groups(name)?, may_hold(name)) {
+        return Ok(Account::Stranger(why));
+    }
+    Ok(match rec.accounts.get(name) {
+        Some(&(uid, gid)) if uid == f.uid && gid == f.gid => Account::Installers,
+        Some(&(uid, gid)) => {
+            Account::Stranger(format!("it is uid {} gid {}, not the uid {uid} gid {gid} install made", f.uid, f.gid))
+        }
+        None if Path::new(MACHINE_DIR).join("binding.json").exists() => Account::Adopt,
+        None => Account::Stranger("install has no record of making it".into()),
     })
 }
 
@@ -422,6 +539,7 @@ pub fn check_ours(name: &str) -> Result<Account> {
 #[derive(Debug, Default)]
 pub struct UsersPlan {
     make: Vec<(&'static str, PathBuf, GroupFor)>,
+    adopt: Vec<&'static str>,
 }
 
 /// Read only: every service user that exists must be this installer's (an account someone else made by the same name
@@ -434,32 +552,36 @@ pub fn plan_service_users() -> Result<UsersPlan> {
              (https://docs.docker.com/engine/install/), then run install again; nothing was changed",
         ));
     }
-    let mut make = Vec::new();
-    for (name, may_hold) in [(SERVICE_USER, &[][..]), (GATEWAY_USER, &[SERVICE_USER][..])] {
-        match check_ours(name)? {
+    let rec = read_installed()?;
+    let mut plan = UsersPlan::default();
+    for name in [SERVICE_USER, GATEWAY_USER] {
+        match check_ours(name, &rec)? {
             Account::Installers => {}
+            Account::Adopt => plan.adopt.push(name),
             Account::Stranger(why) => {
                 return Err(refused(format!(
                     "an account named {name} already exists and is not this installer's service account: {why}. \
                      Remove or rename it, then run install again; nothing was changed"
                 )))
             }
-            Account::Missing => match group_for(name, group_by_name(name)?, may_hold) {
+            Account::Missing => match group_for(name, group_by_name(name)?, may_hold(name)) {
                 GroupFor::Refuse(why) => return Err(refused(why)),
-                g => make.push((name, service_home(name), g)),
+                g => plan.make.push((name, service_home(name), g)),
             },
         }
     }
-    Ok(UsersPlan { make })
+    Ok(plan)
 }
 
 /// The two service users and their groups, made once (system accounts, no login, no password, homes under `D`
 /// that the install makes), with exactly the memberships they need: `ekka-gateway` in `docker`, `ekka` in
 /// `ekka-gateway` (so the Enclave can give its interceptor socket that group), and `ekka` never in `docker`.
-/// Run only with the plan `plan_service_users` made. Returns what changed.
+/// Each account made (or adopted) is recorded by uid and gid before any membership is given. Run only with the plan
+/// `plan_service_users` made. Returns what changed.
 pub fn apply_service_users(plan: UsersPlan) -> Result<Vec<String>> {
     require_root()?;
     let mut changes = Vec::new();
+    let mut rec = read_installed()?;
     for (name, home, g) in plan.make {
         let home = home.display().to_string();
         let mut args = vec!["--system", "--no-create-home", "--home-dir", &home, "--shell", "/usr/sbin/nologin"];
@@ -469,15 +591,25 @@ pub fn apply_service_users(plan: UsersPlan) -> Result<Vec<String>> {
         }
         args.push(name);
         run_root("useradd", &args, &format!("making the service user {name}"))?;
+        let f = account_facts(name)?.ok_or_else(|| failed(format!("{name} was made and cannot be found")))?;
+        rec.accounts.insert(name.to_string(), (f.uid, f.gid));
+        write_installed(&rec)?;
         changes.push(match g {
             GroupFor::Reuse => format!("made the service user {name}, in the group {name} an earlier install left"),
             _ => format!("made the service user {name}"),
         });
     }
-    // Each account is checked again now it exists: the memberships below go only to accounts that are ours.
+    for name in plan.adopt {
+        let f = account_facts(name)?.ok_or_else(|| failed(format!("{name} is gone")))?;
+        rec.accounts.insert(name.to_string(), (f.uid, f.gid));
+        write_installed(&rec)?;
+        changes.push(format!("recorded the service user {name} an earlier install made"));
+    }
+    // Each account is checked again against the record now: the memberships below go only to install's accounts.
     for name in [SERVICE_USER, GATEWAY_USER] {
-        if let Account::Stranger(why) = check_ours(name)? {
-            return Err(refused(format!("the service account {name} is not as install made it: {why}")));
+        match check_ours(name, &rec)? {
+            Account::Installers => {}
+            other => return Err(refused(format!("the service account {name} is not as install made it: {other:?}"))),
         }
     }
     let member = |group: &str, user: &str| -> Result<bool> {
@@ -1033,6 +1165,7 @@ mod tests {
             locked: true,
             groups: vec![998, 999],
             own_group: Some(998),
+            group_members: vec!["ekka".into()],
         }
     }
 
@@ -1041,23 +1174,34 @@ mod tests {
     #[test]
     fn an_existing_account_is_ours_only_when_it_is_what_install_makes() {
         let home = Path::new("/var/lib/ekka-desk-host/gateway");
-        assert_eq!(not_our_account(&gateway_facts(), home, &[999]), None);
+        assert_eq!(not_our_account(&gateway_facts(), home, &[999], &["ekka"]), None);
         type Change = fn(&mut AccountFacts);
-        let cases: [(&str, Change); 7] = [
+        let cases: [(&str, Change); 8] = [
             ("not a system account", |f| f.uid = 1001),
             ("not a system account", |f| f.uid = 0),
             ("its home is", |f| f.home = PathBuf::from("/home/ekka-gateway")),
             ("it can log in", |f| f.shell = "/bin/bash".into()),
-            ("it has a password", |f| f.locked = false),
+            ("its password is not locked", |f| f.locked = false),
             ("its primary group is not its own", |f| f.own_group = Some(5)),
             ("other groups", |f| f.groups.push(27)),
+            ("its group also holds", |f| f.group_members.push("mallory".into())),
         ];
         for (why, change) in cases {
             let mut f = gateway_facts();
             change(&mut f);
-            let got = not_our_account(&f, home, &[999]);
+            let got = not_our_account(&f, home, &[999], &["ekka"]);
             assert!(got.as_deref().is_some_and(|g| g.contains(why)), "{why}: {got:?}");
         }
+    }
+
+    /// A password is locked only by its own shadow entry; an account with no local entry is not a locked one.
+    #[test]
+    fn a_password_is_locked_only_by_its_own_shadow_entry() {
+        let shadow = "root:$6$abc:1::::::\nekka:!:20000::::::\nekka-gateway:*:20000::::::\nmallory:$6$x:1::::::\n";
+        assert!(password_locked(shadow, "ekka") && password_locked(shadow, "ekka-gateway"));
+        assert!(!password_locked(shadow, "mallory"), "a password hash is not locked");
+        assert!(!password_locked(shadow, "ekk"), "a prefix of another name is not its entry");
+        assert!(!password_locked(shadow, "nobody-here"), "no local entry is not locked");
     }
 
     /// What the program prints when it refuses to run from anywhere but its root-owned copy is the README's command,
