@@ -284,7 +284,7 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
     let l = Layout::system(0, std::path::PathBuf::new());
     // What install made outside its own folders is decided from its record, read and checked before anything is
     // stopped or removed: a record that cannot be trusted stops purge here, with everything still in place.
-    let purging = if purge { Some(purge_plan()?) } else { None };
+    let purging = if purge { Some(purge_plan(&l)?) } else { None };
     let mut done = Vec::new();
     for label in [LABEL_BACKEND, LABEL_GATEWAY, LABEL_ENCLAVE] {
         if os::service_state(0, label).loaded || os::service_state(0, label).running {
@@ -302,7 +302,7 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
         std::fs::remove_dir_all(l.opt()).map_err(|e| failed(format!("removing {}: {e}", l.opt().display())))?;
         done.push(format!("removed {}", l.opt().display()));
     }
-    let Some(PurgePlan { rec, accounts, groups }) = purging else {
+    let Some(PurgePlan { rec, accounts, groups, legacy }) = purging else {
         say(format!(
             "kept {} (the Enclave, keys, gateway state) and every desk: --purge removes them",
             l.d().display()
@@ -330,6 +330,12 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
         if !account.purgeable() {
             continue;
         }
+        // Checked again right before it goes: an account changed since purge began is kept.
+        let now = os::check_ours(user, &rec)?;
+        if now != *account {
+            done.push(format!("kept the account {user}: it changed while purge ran ({now:?})"));
+            continue;
+        }
         root_tool("userdel", user)?;
         done.push(format!("removed the service user {user}"));
     }
@@ -352,6 +358,18 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
         }
     }
     remove_paths(&[l.d()], &mut done)?;
+    if legacy {
+        done.push(format!(
+            "this {m} was installed by ekka-desk-host 0.1.0, which kept no record of what it made, so its accounts and \
+             its files in /etc were kept. Remove them yourself: sudo userdel {svc}; sudo userdel {gw}; sudo rm -f {} \
+             {}",
+            l.person_backend().display(),
+            l.top.join(os::ADAPTER_BASELINE_DIR).join(crate::records::BASELINE).display(),
+            m = os::MACHINE,
+            svc = os::SERVICE_USER,
+            gw = os::GATEWAY_USER,
+        ));
+    }
     Ok(done)
 }
 
@@ -361,12 +379,16 @@ struct PurgePlan {
     accounts: Vec<(&'static str, os::Account)>,
     /// Install's groups, by the gid it made each with.
     groups: Vec<(&'static str, u32)>,
+    /// Installed by 0.1.0: bound, with no record of what it made.
+    legacy: bool,
 }
 
 /// Reads install's record (refused when it cannot be trusted) and decides from it alone which accounts and groups
 /// are install's. Read only.
-fn purge_plan() -> Result<PurgePlan> {
-    let rec = os::read_installed()?;
+fn purge_plan(l: &Layout) -> Result<PurgePlan> {
+    let found = os::read_installed_if_any()?;
+    let legacy = found.is_none() && std::fs::symlink_metadata(l.binding()).is_ok();
+    let rec = found.unwrap_or_default();
     let mut accounts = Vec::new();
     let mut groups = Vec::new();
     for user in [os::GATEWAY_USER, os::SERVICE_USER] {
@@ -374,13 +396,13 @@ fn purge_plan() -> Result<PurgePlan> {
         // An account an install made but had not recorded yet: its group is the gid it has now.
         let gid = match (&account, rec.accounts.get(user)) {
             (_, Some(&(_, gid))) => Some(gid),
-            (os::Account::Unrecorded, None) => os::user_by_name(user)?.map(|u| u.gid),
+            (os::Account::Unrecorded, None) => os::seen(user)?.map(|a| a.gid),
             _ => None,
         };
         groups.extend(gid.map(|g| (user, g)));
         accounts.push((user, account));
     }
-    Ok(PurgePlan { rec, accounts, groups })
+    Ok(PurgePlan { rec, accounts, groups, legacy })
 }
 
 /// Runs `userdel` or `groupdel` on `name`, with nothing from the caller's environment.
@@ -428,8 +450,8 @@ fn remove_our_link(link: &Path, target: &Path, done: &mut Vec<String>) -> Result
 /// Removes the named files install wrote in a shared folder, each only while it still holds exactly the bytes
 /// install recorded writing, then the folder only when nothing else is left in it. The folder is reached only
 /// through folders `owner` owns that nobody else can write. Each file is first moved aside, atomically and never
-/// over another, to a name of purge's own in the same folder, so the bytes judged are the bytes removed: a file
-/// that differs is moved back, or kept under that name when another took its place meanwhile.
+/// over another, to purge's own name for it in the same folder, so the bytes judged are the bytes removed: a file
+/// that differs is moved back. A file a purge that stopped left aside is moved back first.
 fn remove_our_files(
     dir: &Path,
     top: &Path,
@@ -439,17 +461,30 @@ fn remove_our_files(
     done: &mut Vec<String>,
 ) -> Result<()> {
     use rustix::fs::{renameat_with, statat, unlinkat, AtFlags, FileType, RenameFlags};
+    use rustix::io::Errno;
     let dfd = match crate::fsx::walk_trusted(dir, top, owner, None)? {
         crate::fsx::Walk::Found(fd, _) => fd,
         crate::fsx::Walk::Missing(_) => return Ok(()),
     };
+    let there = |name: &str| match statat(&dfd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => Ok(Some(st)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(failed(format!("reading {}: {e}", dir.join(name).display()))),
+    };
     for name in names {
         let p = dir.join(name);
-        let st = match statat(&dfd, *name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) => st,
-            Err(rustix::io::Errno::NOENT) => continue,
-            Err(e) => return Err(failed(format!("reading {}: {e}", p.display()))),
-        };
+        let aside = format!(".{name}.ekka-desk-host-purge");
+        if there(&aside)?.is_some() {
+            match renameat_with(&dfd, aside.as_str(), &dfd, *name, RenameFlags::NOREPLACE) {
+                Ok(()) => done.push(format!("moved {} back, where a purge that stopped had left it", p.display())),
+                Err(Errno::EXIST) => {
+                    done.push(format!("kept {} and {}: a purge that stopped left one aside", p.display(), aside));
+                    continue;
+                }
+                Err(e) => return Err(failed(format!("moving {} back: {e}", p.display()))),
+            }
+        }
+        let Some(st) = there(name)? else { continue };
         let Some(want) = rec.files.get(&p.display().to_string()) else {
             done.push(format!("kept {}: install has no record of writing it", p.display()));
             continue;
@@ -458,10 +493,13 @@ fn remove_our_files(
             done.push(format!("kept {}: it is not a regular file, so not what install wrote", p.display()));
             continue;
         }
-        let aside = format!(".{name}.purge-{}", std::process::id());
         match renameat_with(&dfd, *name, &dfd, aside.as_str(), RenameFlags::NOREPLACE) {
             Ok(()) => {}
-            Err(rustix::io::Errno::NOENT) => continue,
+            Err(Errno::NOENT) => continue,
+            Err(Errno::EXIST) => {
+                done.push(format!("kept {}: {aside} appeared while purge ran", p.display()));
+                continue;
+            }
             Err(e) => return Err(failed(format!("moving {} aside: {e}", p.display()))),
         }
         let same = crate::fsx::open_file_at(&dfd, &aside)
@@ -559,6 +597,18 @@ mod tests {
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(remove_our_files(&open, top, uid, &["backend.json"], &rec, &mut done).is_err());
         assert!(open.join("backend.json").exists());
+
+        // A file a purge that stopped left aside goes back first, and is then judged like any other.
+        let stopped = folder("stopped");
+        std::fs::write(stopped.join(".backend.json.ekka-desk-host-purge"), b"{\"theirs\":true}").unwrap();
+        recorded(&mut rec, &stopped.join("backend.json"), b"{}");
+        remove_our_files(&stopped, top, uid, &["backend.json"], &rec, &mut done).unwrap();
+        assert_eq!(std::fs::read(stopped.join("backend.json")).unwrap(), b"{\"theirs\":true}", "{done:?}");
+        assert_eq!(std::fs::read_dir(&stopped).unwrap().count(), 1, "nothing left aside: {done:?}");
+        // Both there: neither is touched.
+        std::fs::write(stopped.join(".backend.json.ekka-desk-host-purge"), b"{}").unwrap();
+        remove_our_files(&stopped, top, uid, &["backend.json"], &rec, &mut done).unwrap();
+        assert_eq!(std::fs::read_dir(&stopped).unwrap().count(), 2, "{done:?}");
 
         let alone = folder("ekka-desk-host");
         std::fs::write(alone.join("backend.json"), b"{}").unwrap();
