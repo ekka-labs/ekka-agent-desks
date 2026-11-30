@@ -318,8 +318,20 @@ mod tests {
                 .filter(|n| n.starts_with(".probe-"))
                 .collect()
         };
+        let nobody = crate::platform::os::user_by_name("nobody").unwrap().expect("a nobody account");
+        // It answers only when it is the copy in a probe folder inside the host's own folder, run as `nobody` with
+        // no other group: so the test fails if the copy is made anywhere else, or run as anyone else.
+        let fixture = format!(
+            "#!/bin/sh\ncase \"$0\" in {home}/.probe-*/ekka) ;; *) exit 11 ;; esac\n\
+             [ \"$(/usr/bin/id -u)\" = {uid} ] || exit 12\n\
+             [ \"$(/usr/bin/id -G)\" = {gid} ] || exit 13\n\
+             echo 'ekka 9.8.7'\n",
+            home = home.display(),
+            uid = nobody.uid,
+            gid = nobody.gid,
+        );
         let before = probes();
-        let answer = version_of(Path::new("/home/developer/build/ekka"), b"#!/bin/sh\necho 'ekka 9.8.7'\n");
+        let answer = version_of(Path::new("/home/developer/build/ekka"), fixture.as_bytes());
         let after = probes();
         if made {
             let _ = std::fs::remove_dir_all(home);
