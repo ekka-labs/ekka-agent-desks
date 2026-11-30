@@ -1,6 +1,7 @@
-"""The two general desk administration plans for runner 0.6.12 or newer.
+"""The two general desk administration plans, ekka.desk.read.v2 and ekka.desk.write.v2.
 
-Each reads or writes an adapter route through the Enclave's API gate, as an organization admin.
+Each reads or writes an adapter route through the API gate of the Enclave its run is placed on, as an
+organization admin.
 The facts are checked against the answers in vendor/ekka-contracts (published @ekka-ai/contracts 0.83.0).
 """
 import hashlib
@@ -16,7 +17,6 @@ VENDOR = os.path.join(ROOT, "vendor", "ekka-contracts")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import desk_plans  # noqa: E402
 
-GATE = "enclaveb0000002Api"
 GENERAL_OPS = ["read", "write"]
 
 
@@ -59,13 +59,13 @@ class TheVendoredContract(unittest.TestCase):
 
 
 class TheGeneralPlans(unittest.TestCase):
-    def test_are_named_for_read_and_write_with_the_given_owner_and_gate(self):
+    def test_are_named_for_read_and_write_with_the_given_owner_and_target_self(self):
         names = {"read": "Read from the desk server", "write": "Change something on the desk server"}
         self.assertEqual(list(desk_plans.GENERAL_ADMIN_PLANS), GENERAL_OPS)
         for op, name in names.items():
             with self.subTest(op=op):
-                plan = desk_plans.general_admin_plan(op, "exampleApi", "example-agent")
-                self.assertEqual(plan["plan"], {"code": f"desk.{op}.v1", "name": name, "agent": "example-agent"})
+                plan = desk_plans.general_admin_plan(op, "example-agent")
+                self.assertEqual(plan["plan"], {"code": f"desk.{op}.v2", "name": name, "agent": "example-agent"})
                 d = plan["definition"]
                 self.assertEqual(d["schema_version"], "ekka.plan.v2")
                 self.assertNotIn("runs_as", d)
@@ -77,12 +77,12 @@ class TheGeneralPlans(unittest.TestCase):
                 self.assertEqual(len(operation["steps"]), 1)
                 s = step(plan)
                 self.assertEqual((s["op"], s["feature"]), (op, f"api.{op}"))
-                self.assertEqual((s["action_ref"], s["target"]), ("ekka.gate.api.v1", "exampleApi"))
+                self.assertEqual((s["action_ref"], s["target"]), ("ekka.gate.api.v1", "self"))
                 self.assertEqual(s["identity"], {"requires_user_context": True})
                 self.assertEqual(s["action_input"], {})
 
     def test_read_binds_the_whole_route_and_requires_only_path(self):
-        plan = desk_plans.general_admin_plan("read", GATE)
+        plan = desk_plans.general_admin_plan("read")
         self.assertEqual(list(plan["definition"]["inputs"]), ["path"])
         s = step(plan)
         self.assertEqual(s["inputs"], {"resource": "apis/desks", "key": "@input.path", "expect": {"status": 200}})
@@ -93,7 +93,7 @@ class TheGeneralPlans(unittest.TestCase):
         })
 
     def test_write_binds_the_whole_request_and_pins_its_body(self):
-        plan = desk_plans.general_admin_plan("write", GATE)
+        plan = desk_plans.general_admin_plan("write")
         self.assertEqual(list(plan["definition"]["inputs"]), ["path", "request", "body_sha256"])
         self.assertEqual(plan["definition"]["inputs"]["body_sha256"], desk_plans.ADMIN_INPUTS["body_sha256"])
         s = step(plan)
@@ -119,15 +119,19 @@ class TheGeneralPlans(unittest.TestCase):
 
     def test_omitting_the_agent_keeps_the_product_default(self):
         for op in GENERAL_OPS:
-            self.assertNotIn("agent", desk_plans.general_admin_plan(op, GATE)["plan"])
+            self.assertNotIn("agent", desk_plans.general_admin_plan(op)["plan"])
 
-    def test_refuses_invalid_gates_and_unknown_operations(self):
+    def test_name_no_enclave_so_every_server_of_the_organization_uses_the_same_two(self):
         for op in GENERAL_OPS:
-            for bad in ["", "enclave 1", "-x", "../gate"]:
-                with self.subTest(op=op, gate=bad), self.assertRaises(ValueError):
-                    desk_plans.general_admin_plan(op, bad)
+            with self.subTest(op=op):
+                plan = desk_plans.general_admin_plan(op, "agent-1")
+                self.assertEqual([s["target"] for s in plan["definition"]["operations"][0]["steps"]], ["self"])
+                self.assertEqual(plan["plan"]["agent"], "agent-1")
+                self.assertNotIn("enclave", json.dumps(plan).lower())
+
+    def test_refuses_unknown_operations(self):
         with self.assertRaises(ValueError):
-            desk_plans.general_admin_plan("connect", GATE)
+            desk_plans.general_admin_plan("connect")
 
 
 class TheFacts(unittest.TestCase):
@@ -140,7 +144,7 @@ class TheFacts(unittest.TestCase):
 
     def test_are_outcome_and_desk_ready_and_nothing_else(self):
         for op in GENERAL_OPS:
-            contract = step(desk_plans.general_admin_plan(op, GATE))["step_output_contract"]
+            contract = step(desk_plans.general_admin_plan(op))["step_output_contract"]
             self.assertEqual(contract["properties"], {
                 "outcome": {"type": "string", "enum": ["ready", "refused", "unknown"]},
                 "desk_ready": {"type": "boolean"},
@@ -149,7 +153,7 @@ class TheFacts(unittest.TestCase):
 
     def test_take_every_answer_a_plan_reaches_and_refuse_running(self):
         for op in GENERAL_OPS:
-            contract = step(desk_plans.general_admin_plan(op, GATE))["step_output_contract"]
+            contract = step(desk_plans.general_admin_plan(op))["step_output_contract"]
             for name, answer in self.samples.items():
                 with self.subTest(op=op, sample=name):
                     self.assertEqual(facts_accept(contract, answer), answer["outcome"] != "running",
@@ -158,32 +162,57 @@ class TheFacts(unittest.TestCase):
 
     def test_only_ready_ends_the_run_well(self):
         for op in GENERAL_OPS:
-            transitions = desk_plans.general_admin_plan(op, GATE)["definition"]["operations"][0]["transitions"]
+            transitions = desk_plans.general_admin_plan(op)["definition"]["operations"][0]["transitions"]
             self.assertEqual(transitions, {"output.outcome == 'ready'": "end", "default": "fail"}, op)
 
 
 class TheTool(unittest.TestCase):
     def test_writes_only_the_two_general_plans_and_names_each(self):
         out = tempfile.mkdtemp()
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "desk_plans.py"), "--admin", GATE, out, "a-1"],
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "desk_plans.py"), "--admin", out, "--agent", "a-1"],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(GENERAL_OPS), 2)
         self.assertEqual(sorted(os.listdir(out)), sorted(f"plan-desk-{op}.json" for op in GENERAL_OPS))
-        self.assertEqual([line.split()[1] for line in r.stdout.splitlines()], [f"ekka.desk.{op}.v1" for op in GENERAL_OPS])
+        self.assertEqual([line.split()[1] for line in r.stdout.splitlines()], [f"ekka.desk.{op}.v2" for op in GENERAL_OPS])
         for op in GENERAL_OPS:
             with open(os.path.join(out, f"plan-desk-{op}.json")) as f:
                 plan = json.load(f)
             self.assertEqual(plan["plan"]["agent"], "a-1")
             self.assertNotIn("runs_as", plan["definition"])
-            self.assertEqual(step(plan)["target"], GATE)
+            self.assertEqual(step(plan)["target"], "self")
 
-    def test_refuses_a_bad_gate_by_name(self):
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "desk_plans.py"), "--admin", "bad gate",
-                            tempfile.mkdtemp()], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("REFUSED: 'bad gate' is not an API gate instance id", r.stderr)
+    def test_refuses_the_old_form_even_when_its_gate_names_a_folder(self):
+        # `--admin <gate> <out-dir> [<agent>]`, with a folder called like the gate holding plans already: read by
+        # position, the plans would be written over the ones in the gate's folder. Every positional second argument
+        # is refused, so neither folder is written.
+        cwd = tempfile.mkdtemp()
+        gate = os.path.join(cwd, "enclaveb0000002Api")
+        os.mkdir(gate)
+        for op in GENERAL_OPS:
+            with open(os.path.join(gate, f"plan-desk-{op}.json"), "w") as f:
+                f.write("keep")
+        for argv in (["enclaveb0000002Api", "out"], ["enclaveb0000002Api", "out", "a-1"], [gate, "a-1"],
+                     ["enclaveb0000002Api", "--agent"], [gate, "--agent", "a-1", "x"]):
+            with self.subTest(argv=argv):
+                r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "desk_plans.py"), "--admin", *argv],
+                                   capture_output=True, text=True, cwd=cwd)
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn("REFUSED", r.stderr)
+                self.assertEqual(sorted(os.listdir(cwd)), ["enclaveb0000002Api"])
+                for op in GENERAL_OPS:
+                    with open(os.path.join(gate, f"plan-desk-{op}.json")) as f:
+                        self.assertEqual(f.read(), "keep")
 
+    def test_refuses_an_agent_id_that_is_not_plain_and_writes_nothing(self):
+        out = tempfile.mkdtemp()
+        for agent in ["agent/1", 'a"b', "a-1\n", "", "-x", "a b"]:
+            with self.subTest(agent=agent):
+                r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "desk_plans.py"), "--admin", out,
+                                    "--agent", agent], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn("is not an agent id", r.stderr)
+                self.assertEqual(os.listdir(out), [])
 
 if __name__ == "__main__":
     unittest.main()
