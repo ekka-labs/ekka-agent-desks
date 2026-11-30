@@ -65,8 +65,10 @@ pub fn reported_version(program: &Path) -> Result<String> {
 }
 
 /// The version that exactly `bytes` report, asked as root on a Linux server without running anything a non-root
-/// process could change: the bytes are written into a new folder under /run (root's), and that copy is run as
-/// `nobody`, with no groups and an empty environment. Elsewhere (a Mac, run as the developer) `program` is asked.
+/// process could change: the bytes are written into a new folder inside this program's own folder (root's, which
+/// nobody else can write, and from which programs may run: this one does), and that copy is run as `nobody`, with no
+/// groups and an empty environment. Not /run: Ubuntu mounts it `noexec`, so nothing there can be run, even by root.
+/// Elsewhere (a Mac, run as the developer) `program` is asked.
 fn version_of(program: &Path, bytes: &[u8]) -> Result<String> {
     #[cfg(target_os = "linux")]
     if rustix::process::geteuid().as_raw() == 0 {
@@ -88,7 +90,10 @@ fn probe_as_nobody(program: &Path, bytes: &[u8]) -> Result<String> {
     }
     let mut tag = [0u8; 8];
     getrandom::getrandom(&mut tag).map_err(|e| failed(format!("random name: {e}")))?;
-    let dir = PathBuf::from(format!("/run/ekka-desk-host-probe-{}", crate::util::hex(&tag)));
+    let home = Path::new(crate::platform::os::HOST_BINARY)
+        .parent()
+        .ok_or_else(|| failed("ekka-desk-host's own folder has no name"))?;
+    let dir = home.join(format!(".probe-{}", crate::util::hex(&tag)));
     // A new folder only root can change: an existing one is never used.
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -292,6 +297,36 @@ fn archive_member(archive: &[u8], member: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As root, the way install runs on a Linux server: a local ekka's version is asked of a copy that can be run,
+    /// whatever the server mounts `noexec` (Ubuntu's /run is), and the copy's folder is gone afterwards. Only root can
+    /// run it, so `cargo test` lists it as ignored and CI runs it as root in its own step.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root: CI's host-linux job runs it with sudo"]
+    fn as_root_a_local_ekka_is_asked_its_version_where_programs_can_run() {
+        assert_eq!(rustix::process::geteuid().as_raw(), 0, "run this test as root");
+        let home = Path::new(crate::platform::os::HOST_BINARY).parent().unwrap();
+        let made = !home.exists();
+        if made {
+            std::fs::create_dir_all(home).unwrap();
+        }
+        let probes = || -> Vec<String> {
+            std::fs::read_dir(home)
+                .unwrap()
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter(|n| n.starts_with(".probe-"))
+                .collect()
+        };
+        let before = probes();
+        let answer = version_of(Path::new("/home/developer/build/ekka"), b"#!/bin/sh\necho 'ekka 9.8.7'\n");
+        let after = probes();
+        if made {
+            let _ = std::fs::remove_dir_all(home);
+        }
+        assert_eq!(answer.unwrap(), "9.8.7");
+        assert_eq!(after, before, "the probe's folder is removed");
+    }
 
     /// A temporary folder whose every parent passes `checked`'s rule. Linux's `/tmp` never does (mode 1777: anyone
     /// may write it), so on Linux these tests need TMPDIR set to a folder only you or root can write, as CI sets it.
