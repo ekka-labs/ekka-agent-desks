@@ -282,6 +282,9 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
         return Err(refused("run uninstall with sudo"));
     }
     let l = Layout::system(0, std::path::PathBuf::new());
+    // What install made outside its own folders is decided from its record, read and checked before anything is
+    // stopped or removed: a record that cannot be trusted stops purge here, with everything still in place.
+    let purging = if purge { Some(purge_plan()?) } else { None };
     let mut done = Vec::new();
     for label in [LABEL_BACKEND, LABEL_GATEWAY, LABEL_ENCLAVE] {
         if os::service_state(0, label).loaded || os::service_state(0, label).running {
@@ -299,83 +302,112 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
         std::fs::remove_dir_all(l.opt()).map_err(|e| failed(format!("removing {}: {e}", l.opt().display())))?;
         done.push(format!("removed {}", l.opt().display()));
     }
-    if !purge {
+    let Some(PurgePlan { rec, accounts, groups }) = purging else {
         say(format!(
             "kept {} (the Enclave, keys, gateway state) and every desk: --purge removes them",
             l.d().display()
         ));
         return Ok(done);
-    }
+    };
     let docker = crate::runtime::docker::Docker::new(&l.docker_socket());
     match docker.remove_labelled("openshell.sandbox_namespace", os::GATEWAY_NAME) {
         Ok(n) if n > 0 => done.push(format!("removed {n} desk containers")),
         Ok(_) => {}
         Err(e) => done.push(format!("desk containers were not removed: {}", e.reason)),
     }
-    // What install made outside its own folders is decided from its record, read before its folder goes.
+    // In the shared /etc folders, only the files install wrote; each folder goes only when nothing else is in it.
+    let backend = l.person_backend();
+    let backend_dir = backend.parent().expect("an absolute path");
+    remove_our_files(backend_dir, &l.top, 0, &["backend.json"], &rec, &mut done)?;
+    remove_our_files(&l.top.join(os::ADAPTER_BASELINE_DIR), &l.top, 0, &[crate::records::BASELINE], &rec, &mut done)?;
+    // Install's own folders, but not yet `D`: it holds install's record, which goes last, so a purge that stops
+    // before every account is gone can be run again and still knows them.
+    remove_paths(&[l.records(), l.logs(), l.top.join("var/cache/ekka-desk-host")], &mut done)?;
+    for (user, account) in &accounts {
+        if let os::Account::Stranger(why) = account {
+            done.push(format!("kept the account {user}: install did not make it ({why})"));
+        }
+        if !account.purgeable() {
+            continue;
+        }
+        root_tool("userdel", user)?;
+        done.push(format!("removed the service user {user}"));
+    }
+    // A user's own group outlives it while another user is still in it: `ekka` is in `ekka-gateway`, so removing
+    // `ekka-gateway` first left that group behind, and the next install could not make the user again. Each of
+    // install's groups goes once nobody is in it; a group install did not make is never touched.
+    for (group, gid) in &groups {
+        match os::group_by_name(group)? {
+            None => {}
+            Some((now, _)) if now != *gid => {
+                done.push(format!("kept the group {group}: it is gid {now}, not the gid {gid} install made"))
+            }
+            Some((_, members)) if !members.is_empty() => {
+                done.push(format!("the group {group} was kept: it still holds {}", members.join(", ")))
+            }
+            Some(_) => {
+                root_tool("groupdel", group)?;
+                done.push(format!("removed the group {group}"));
+            }
+        }
+    }
+    remove_paths(&[l.d()], &mut done)?;
+    Ok(done)
+}
+
+/// What purge removes outside install's own folders, decided before anything changes.
+struct PurgePlan {
+    rec: os::Installed,
+    accounts: Vec<(&'static str, os::Account)>,
+    /// Install's groups, by the gid it made each with.
+    groups: Vec<(&'static str, u32)>,
+}
+
+/// Reads install's record (refused when it cannot be trusted) and decides from it alone which accounts and groups
+/// are install's. Read only.
+fn purge_plan() -> Result<PurgePlan> {
     let rec = os::read_installed()?;
-    let accounts: Vec<(&str, os::Account)> = [os::GATEWAY_USER, os::SERVICE_USER]
-        .into_iter()
-        .map(|u| os::check_ours(u, &rec).map(|a| (u, a)))
-        .collect::<Result<_>>()?;
-    // The folders that are install's alone go whole.
-    for p in [l.d(), l.records(), l.logs(), l.top.join("var/cache/ekka-desk-host")] {
-        if std::fs::symlink_metadata(&p).is_ok() {
-            let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+    let mut accounts = Vec::new();
+    let mut groups = Vec::new();
+    for user in [os::GATEWAY_USER, os::SERVICE_USER] {
+        let account = os::check_ours(user, &rec)?;
+        // An account an install made but had not recorded yet: its group is the gid it has now.
+        let gid = match (&account, rec.accounts.get(user)) {
+            (_, Some(&(_, gid))) => Some(gid),
+            (os::Account::Unrecorded, None) => os::user_by_name(user)?.map(|u| u.gid),
+            _ => None,
+        };
+        groups.extend(gid.map(|g| (user, g)));
+        accounts.push((user, account));
+    }
+    Ok(PurgePlan { rec, accounts, groups })
+}
+
+/// Runs `userdel` or `groupdel` on `name`, with nothing from the caller's environment.
+fn root_tool(tool: &str, name: &str) -> Result<()> {
+    let o = Command::new(tool)
+        .arg(name)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| failed(format!("{tool} {name}: {e}")))?;
+    if !o.status.success() {
+        return Err(failed(format!("{tool} {name}: {}", String::from_utf8_lossy(&o.stderr).trim())));
+    }
+    Ok(())
+}
+
+/// Removes each path that is there, a folder with all it holds.
+fn remove_paths(paths: &[std::path::PathBuf], done: &mut Vec<String>) -> Result<()> {
+    for p in paths {
+        if let Ok(m) = std::fs::symlink_metadata(p) {
+            let r = if m.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
             r.map_err(|e| failed(format!("removing {}: {e}", p.display())))?;
             done.push(format!("removed {}", p.display()));
         }
     }
-    // In the shared /etc folders, only the files install wrote; each folder goes only when nothing else is in it.
-    let backend = l.person_backend();
-    remove_our_files(backend.parent().expect("an absolute path"), &["backend.json"], &rec, &mut done)?;
-    remove_our_files(&l.top.join(os::ADAPTER_BASELINE_DIR), &[crate::records::BASELINE], &rec, &mut done)?;
-    for (user, account) in accounts {
-        if let os::Account::Stranger(why) = &account {
-            done.push(format!("kept the account {user}: it is not this installer's ({why})"));
-            continue;
-        }
-        if account != os::Account::Missing {
-            let o = Command::new("userdel")
-                .arg(user)
-                .env_clear()
-                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| failed(format!("userdel {user}: {e}")))?;
-            if !o.status.success() {
-                return Err(failed(format!("userdel {user}: {}", String::from_utf8_lossy(&o.stderr).trim())));
-            }
-            done.push(format!("removed the service user {user}"));
-        }
-    }
-    // A user's own group outlives it while another user is still in it: `ekka` is in `ekka-gateway`, so removing
-    // `ekka-gateway` first left that group behind, and the next install could not make the user again. Each service
-    // group goes once nobody is in it.
-    for group in [os::GATEWAY_USER, os::SERVICE_USER] {
-        if let Some((gid, members)) = os::group_by_name(group)? {
-            if gid == 0 || gid >= 1000 {
-                done.push(format!("kept the group {group}: it is not a system group (gid {gid}), so not install's"));
-                continue;
-            }
-            if !members.is_empty() {
-                done.push(format!("the group {group} was kept: it still holds {}", members.join(", ")));
-                continue;
-            }
-            let o = Command::new("groupdel")
-                .arg(group)
-                .env_clear()
-                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| failed(format!("groupdel {group}: {e}")))?;
-            if !o.status.success() {
-                return Err(failed(format!("groupdel {group}: {}", String::from_utf8_lossy(&o.stderr).trim())));
-            }
-            done.push(format!("removed the group {group}"));
-        }
-    }
-    Ok(done)
+    Ok(())
 }
 
 /// Removes `link` only when it is a symbolic link to exactly `target`; any other link there is kept and named.
@@ -393,23 +425,63 @@ fn remove_our_link(link: &Path, target: &Path, done: &mut Vec<String>) -> Result
     Ok(())
 }
 
-/// Removes the named files install wrote in a shared folder, each only while it is still exactly what install
-/// recorded writing, then the folder only when nothing else is left in it.
-fn remove_our_files(dir: &Path, names: &[&str], rec: &os::Installed, done: &mut Vec<String>) -> Result<()> {
-    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return Ok(());
-    }
+/// Removes the named files install wrote in a shared folder, each only while it still holds exactly the bytes
+/// install recorded writing, then the folder only when nothing else is left in it. The folder is reached only
+/// through folders `owner` owns that nobody else can write. Each file is first moved aside, atomically and never
+/// over another, to a name of purge's own in the same folder, so the bytes judged are the bytes removed: a file
+/// that differs is moved back, or kept under that name when another took its place meanwhile.
+fn remove_our_files(
+    dir: &Path,
+    top: &Path,
+    owner: u32,
+    names: &[&str],
+    rec: &os::Installed,
+    done: &mut Vec<String>,
+) -> Result<()> {
+    use rustix::fs::{renameat_with, statat, unlinkat, AtFlags, FileType, RenameFlags};
+    let dfd = match crate::fsx::walk_trusted(dir, top, owner, None)? {
+        crate::fsx::Walk::Found(fd, _) => fd,
+        crate::fsx::Walk::Missing(_) => return Ok(()),
+    };
     for name in names {
         let p = dir.join(name);
-        if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+        let st = match statat(&dfd, *name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => return Err(failed(format!("reading {}: {e}", p.display()))),
+        };
+        let Some(want) = rec.files.get(&p.display().to_string()) else {
+            done.push(format!("kept {}: install has no record of writing it", p.display()));
+            continue;
+        };
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            done.push(format!("kept {}: it is not a regular file, so not what install wrote", p.display()));
             continue;
         }
-        if !os::file_is_installs(rec, &p) {
-            done.push(format!("kept {}: it is not what install wrote (changed since, or never recorded)", p.display()));
-            continue;
+        let aside = format!(".{name}.purge-{}", std::process::id());
+        match renameat_with(&dfd, *name, &dfd, aside.as_str(), RenameFlags::NOREPLACE) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => return Err(failed(format!("moving {} aside: {e}", p.display()))),
         }
-        std::fs::remove_file(&p).map_err(|e| failed(format!("removing {}: {e}", p.display())))?;
-        done.push(format!("removed {}", p.display()));
+        let same = crate::fsx::open_file_at(&dfd, &aside)
+            .ok()
+            .flatten()
+            .and_then(|fd| crate::fsx::read_regular(fd, &aside, 16 << 20).ok())
+            .is_some_and(|bytes| crate::util::sha256_hex(&bytes) == *want);
+        if same {
+            unlinkat(&dfd, aside.as_str(), AtFlags::empty())
+                .map_err(|e| failed(format!("removing {}: {e}", p.display())))?;
+            done.push(format!("removed {}", p.display()));
+        } else if renameat_with(&dfd, aside.as_str(), &dfd, *name, RenameFlags::NOREPLACE).is_ok() {
+            done.push(format!("kept {}: it is not what install wrote (changed since)", p.display()));
+        } else {
+            done.push(format!(
+                "kept {} as {}: it is not what install wrote, and a new {name} appeared meanwhile",
+                p.display(),
+                dir.join(&aside).display()
+            ));
+        }
     }
     let left = std::fs::read_dir(dir).map_err(|e| failed(format!("reading {}: {e}", dir.display())))?.count();
     if left == 0 {
@@ -426,13 +498,17 @@ mod tests {
     use super::*;
 
     /// Uninstall removes a link only when it points where install points it, and purge removes only the files it
-    /// wrote in a shared folder, keeping the folder while anything else is in it.
+    /// wrote in a shared folder (by the sha256 of the bytes it recorded writing), keeping the folder while anything
+    /// else is in it.
     #[test]
     fn uninstall_and_purge_remove_only_what_install_made() {
+        use std::os::unix::fs::PermissionsExt;
         let t = tempfile::tempdir().unwrap();
+        let top = t.path();
+        let uid = rustix::process::geteuid().as_raw();
         let target = Path::new("/opt/ekka-desk-host/current/bin/ekka");
-        let ours = t.path().join("ours");
-        let theirs = t.path().join("theirs");
+        let ours = top.join("ours");
+        let theirs = top.join("theirs");
         std::os::unix::fs::symlink(target, &ours).unwrap();
         std::os::unix::fs::symlink("/usr/lib/someone-else/ekka", &theirs).unwrap();
         let mut done = Vec::new();
@@ -441,31 +517,53 @@ mod tests {
         assert!(std::fs::symlink_metadata(&ours).is_err(), "{done:?}");
         assert!(std::fs::symlink_metadata(&theirs).is_ok(), "an administrator's own link is kept: {done:?}");
 
-        let shared = t.path().join("ekka-backend");
-        std::fs::create_dir(&shared).unwrap();
-        std::fs::write(shared.join("baseline-policy.json"), b"{}").unwrap();
-        std::fs::write(shared.join("admin-notes.txt"), b"mine").unwrap();
         let mut rec = os::Installed::default();
+        let folder = |name: &str| {
+            let d = top.join(name);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            d
+        };
         let recorded = |rec: &mut os::Installed, p: &Path, bytes: &[u8]| {
             rec.files.insert(p.display().to_string(), crate::util::sha256_hex(bytes));
         };
+        let shared = folder("ekka-backend");
+        std::fs::write(shared.join("baseline-policy.json"), b"{}").unwrap();
+        std::fs::write(shared.join("admin-notes.txt"), b"mine").unwrap();
         recorded(&mut rec, &shared.join("baseline-policy.json"), b"{}");
-        remove_our_files(&shared, &["baseline-policy.json"], &rec, &mut done).unwrap();
+        remove_our_files(&shared, top, uid, &["baseline-policy.json"], &rec, &mut done).unwrap();
         assert!(!shared.join("baseline-policy.json").exists() && shared.join("admin-notes.txt").exists(), "{done:?}");
 
-        // A file the administrator replaced since install wrote it is kept, and so is its folder.
-        let replaced = t.path().join("replaced");
-        std::fs::create_dir(&replaced).unwrap();
+        // A file the administrator replaced since install wrote it is kept under its own name, and so is its folder.
+        let replaced = folder("replaced");
         std::fs::write(replaced.join("backend.json"), b"{\"theirs\":true}").unwrap();
         recorded(&mut rec, &replaced.join("backend.json"), b"{}");
-        remove_our_files(&replaced, &["backend.json"], &rec, &mut done).unwrap();
-        assert!(replaced.join("backend.json").exists(), "a replaced file is kept: {done:?}");
+        remove_our_files(&replaced, top, uid, &["backend.json"], &rec, &mut done).unwrap();
+        assert_eq!(std::fs::read(replaced.join("backend.json")).unwrap(), b"{\"theirs\":true}", "{done:?}");
+        assert_eq!(std::fs::read_dir(&replaced).unwrap().count(), 1, "nothing is left aside: {done:?}");
 
-        let alone = t.path().join("ekka-desk-host");
-        std::fs::create_dir(&alone).unwrap();
+        // A file install has no record of writing is kept; so is a link by that name, whatever it points to.
+        let unrecorded = folder("unrecorded");
+        std::fs::write(unrecorded.join("backend.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(shared.join("admin-notes.txt"), unrecorded.join("link.json")).unwrap();
+        recorded(&mut rec, &unrecorded.join("link.json"), b"mine");
+        remove_our_files(&unrecorded, top, uid, &["backend.json", "link.json"], &rec, &mut done).unwrap();
+        assert!(unrecorded.join("backend.json").exists(), "{done:?}");
+        assert!(std::fs::symlink_metadata(unrecorded.join("link.json")).is_ok(), "{done:?}");
+        assert!(shared.join("admin-notes.txt").exists(), "a link is never followed: {done:?}");
+
+        // A folder anyone could write is refused before anything in it is judged.
+        let open = folder("open");
+        std::fs::write(open.join("backend.json"), b"{}").unwrap();
+        recorded(&mut rec, &open.join("backend.json"), b"{}");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(remove_our_files(&open, top, uid, &["backend.json"], &rec, &mut done).is_err());
+        assert!(open.join("backend.json").exists());
+
+        let alone = folder("ekka-desk-host");
         std::fs::write(alone.join("backend.json"), b"{}").unwrap();
         recorded(&mut rec, &alone.join("backend.json"), b"{}");
-        remove_our_files(&alone, &["backend.json"], &rec, &mut done).unwrap();
+        remove_our_files(&alone, top, uid, &["backend.json"], &rec, &mut done).unwrap();
         assert!(!alone.exists(), "a folder holding only install's files goes: {done:?}");
     }
 

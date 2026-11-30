@@ -221,9 +221,14 @@ fn identity_profile_path(args: &Args, user: &os::User) -> Result<PathBuf> {
 /// the one `ekka desk setup` wrote in the Enclave's home, as root's world-readable copy. Root publishes only a file
 /// that names this installation's own gateway: its address, CA, TLS name and workspace, and the issuer and audience
 /// of the registration install just verified. Anything else is refused, so the service user's file can never point
-/// people at another gateway. Nothing is published before setup has written it.
+/// people at another gateway. Nothing is published before setup has written it. Returns the sha256 of the bytes it
+/// published (for install's record) and, when the file changed, what it did.
 #[cfg(target_os = "linux")]
-fn publish_person_backend(l: &Layout, env: &str, gateway: Option<&crate::identity::Gateway>) -> Result<Option<String>> {
+fn publish_person_backend(
+    l: &Layout,
+    env: &str,
+    gateway: Option<&crate::identity::Gateway>,
+) -> Result<Option<(String, Option<String>)>> {
     let home = if env == "prod" { l.enclave_home() } else { l.enclave_home().join(env) };
     let src = home.join("openshell/backend.json");
     if std::fs::symlink_metadata(&src).is_err() {
@@ -254,8 +259,11 @@ fn publish_person_backend(l: &Layout, env: &str, gateway: Option<&crate::identit
     let dfd = crate::fsx::open_trusted_dir(dir, &l.top, 0, Some(0o755))?;
     let root = Owner { uid: 0, gid: 0 };
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("backend.json");
-    Ok((crate::fsx::write_at(&dfd, name, &bytes, 0o644, root)? == crate::fsx::Wrote::Changed)
-        .then(|| format!("wrote {} for people on this server", dest.display())))
+    let changed = crate::fsx::write_at(&dfd, name, &bytes, 0o644, root)? == crate::fsx::Wrote::Changed;
+    Ok(Some((
+        crate::util::sha256_hex(&bytes),
+        changed.then(|| format!("wrote {} for people on this server", dest.display())),
+    )))
 }
 
 /// Whose files a local build may be on a Linux server: root's or the administrator's who ran sudo (`SUDO_UID`). On a
@@ -508,15 +516,9 @@ pub fn run(args: &Args) -> Result<Outcome> {
     out.changes.extend(os::apply_service_users(users)?);
     let user = os::developer()?;
     want.uid = user.uid;
-    let identity_profile = identity_profile_path(args, &user)?;
-    let profile = Profile::load(&identity_profile)?;
-    if profile.org != want.org {
-        return Err(refused(format!(
-            "the identity profile is for organization {}, not --org {}",
-            profile.org, want.org
-        )));
-    }
-    let _ = &profile;
+    // A first install's default identity profile (this organization, no registration), now that its owner exists.
+    // One already there was checked against --org above, before anything changed, and is not read again.
+    identity_profile_path(args, &user)?;
     let l = Layout::system(user.uid, user.home.clone());
 
     println!("== what root owns");
@@ -757,18 +759,24 @@ pub fn run(args: &Args) -> Result<Outcome> {
         say(format!("a fresh {} runs on your Docker Desktop", meter::NAME));
     }
 
+    // What install wrote in the shared /etc folders, by the sha256 of the bytes it wrote: the adapter's copy of the
+    // baseline (the root step above wrote it, or found it already exactly so), and the backend file for people when
+    // it was published now. Purge removes such a file only while it still holds those bytes.
     #[cfg(target_os = "linux")]
-    match publish_person_backend(&l, &want.env, registration.as_ref().and_then(|r| r.verify(&binding).ok()).as_ref()) {
-        Ok(Some(c)) => out.changes.push(c),
-        Ok(None) => {}
-        Err(e) => out.pending.push(format!("the desk backend file for people on this server: {}", e.reason)),
+    {
+        let baseline = l.top.join(os::ADAPTER_BASELINE_DIR).join(crate::records::BASELINE);
+        let mut written = vec![(baseline, crate::util::sha256_hex(&crate::records::baseline_bytes()?))];
+        let gateway = registration.as_ref().and_then(|r| r.verify(&binding).ok());
+        match publish_person_backend(&l, &want.env, gateway.as_ref()) {
+            Ok(Some((sha, change))) => {
+                written.push((l.person_backend(), sha));
+                out.changes.extend(change);
+            }
+            Ok(None) => {}
+            Err(e) => out.pending.push(format!("the desk backend file for people on this server: {}", e.reason)),
+        }
+        os::record_installed_files(&written)?;
     }
-    // What install wrote in the shared /etc folders, by sha256: purge removes a file only while it is still that.
-    #[cfg(target_os = "linux")]
-    os::record_installed_files(&[
-        &l.person_backend(),
-        &l.top.join(os::ADAPTER_BASELINE_DIR).join(crate::records::BASELINE),
-    ])?;
 
     println!("== the gateway's one-time setup");
     match crate::gateway_setup::check(&l, owners) {
