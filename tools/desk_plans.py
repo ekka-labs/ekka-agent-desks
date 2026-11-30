@@ -10,13 +10,17 @@ is written in camelCase there: code-desk becomes example.desk.ask.codeDesk.v1.
 
 Writes <out-dir>/plan-setup-<desk>.json and <out-dir>/plan-ask-<desk>.json, and prints each plan code.
 
-    python3 tools/desk_plans.py --admin <api gate> <out-dir> [<agent id>]
+    python3 tools/desk_plans.py --admin <out-dir> [--agent <agent id>]
 
-The two desk administration plans of an organization, ekka.desk.read.v1 and ekka.desk.write.v1,
-serve every adapter operation in runner 0.6.12 or newer. Each plan is one call through the Enclave's API gate
-to the backend adapter on `apis/desks`, may be run only by an organization admin, and reads two facts from
-the adapter's answer: `outcome` and `desk_ready`. Both take the route as a whole input; the write also takes
-the whole request and its body hash. One pair serves every desk.
+The two desk administration plans of an organization, ekka.desk.read.v2 and ekka.desk.write.v2,
+serve every adapter operation. Each plan is one call to the backend adapter on `apis/desks` through the API
+gate of the Enclave the run is placed on (the step's target is `self`), may be run only by an organization
+admin, and reads two facts from the adapter's answer: `outcome` and `desk_ready`. Both take the route as a
+whole input; the write also takes the whole request and its body hash. One pair serves every desk on every
+desk server of the organization, so a rebuilt or second server uses the same two plans.
+
+v1 named one Enclave's API gate, so it served only the server that made it. v2 is a new name, not a new
+version of v1: nothing here reads, replaces or removes an organization's v1 plans, which older runners still run.
 Writes <out-dir>/plan-desk-read.json and <out-dir>/plan-desk-write.json, and prints each plan code.
 Standard library only.
 """
@@ -117,11 +121,14 @@ ADMIN_FACTS = {
         "desk_ready": {"type": "boolean"},
     },
 }
-API_GATE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")   # Govern's gate instance id
-ADMIN_USAGE = "python3 tools/desk_plans.py --admin <api gate> <out-dir> [<agent id>]"
+# Govern runs the step on the API gate of the Enclave the run is placed on. A desk command dispatches through
+# the Enclave on its own server, so the call reaches that server's adapter and no other.
+SELF_TARGET = "self"
+AGENT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")   # an agent's id: no path, no space, no quote
+ADMIN_USAGE = "python3 tools/desk_plans.py --admin <out-dir> [--agent <agent id>]"
 
 
-def general_admin_plan(op, api_gate, agent=None):
+def general_admin_plan(op, agent=None):
     """A general adapter call: the route and write request are whole-value inputs."""
     if op not in GENERAL_ADMIN_PLANS:
         raise ValueError(f"'{op}' is not a general desk administration plan; there are: read, write")
@@ -145,10 +152,8 @@ def general_admin_plan(op, api_gate, agent=None):
         inputs = ("path",)
         call["expect"] = {"status": 200}
         contract["expect"] = {"type": "object"}
-    if not API_GATE.match(api_gate or ""):
-        raise ValueError(f"'{api_gate}' is not an API gate instance id, for example enclaveb0000002Api")
     plan = {
-        "plan": {"code": f"desk.{op}.v1", "name": name},
+        "plan": {"code": f"desk.{op}.v2", "name": name},
         "definition": {
             "schema_version": "ekka.plan.v2",
             "requires_role": "admin",
@@ -161,7 +166,7 @@ def general_admin_plan(op, api_gate, agent=None):
                 "steps": [{
                     "id": "call",
                     "action_ref": "ekka.gate.api.v1",
-                    "target": api_gate,
+                    "target": SELF_TARGET,
                     "op": op,
                     "feature": f"api.{op}",
                     "identity": {"requires_user_context": True},
@@ -180,13 +185,24 @@ def general_admin_plan(op, api_gate, agent=None):
 
 
 def main_admin(argv):
-    if len(argv) not in (2, 3):
-        print(ADMIN_USAGE, file=sys.stderr)
+    # The agent is named by `--agent`, never by position. The old form was `--admin <api gate> <out-dir>
+    # [<agent id>]`; read by position, its gate would be the folder and its folder the agent, so a gate that named a
+    # folder would have the plans written into it. A second bare argument is therefore refused, whatever it is.
+    if len(argv) == 1:
+        out, agent = argv[0], None
+    elif len(argv) == 3 and argv[1] == "--agent":
+        out, agent = argv[0], argv[2]
+    else:
+        print(f"REFUSED: {ADMIN_USAGE} (v2 takes no API gate)", file=sys.stderr)
         return 2
-    api_gate, out = argv[0], argv[1]
-    agent = argv[2] if len(argv) == 3 else None
+    if not os.path.isdir(out):
+        print(f"REFUSED: '{out}' is not a folder\n{ADMIN_USAGE}", file=sys.stderr)
+        return 2
+    if agent is not None and not AGENT_ID.fullmatch(agent):
+        print(f"REFUSED: '{agent}' is not an agent id\n{ADMIN_USAGE}", file=sys.stderr)
+        return 2
     try:
-        plans = [general_admin_plan(op, api_gate, agent) for op in GENERAL_ADMIN_PLANS]
+        plans = [general_admin_plan(op, agent) for op in GENERAL_ADMIN_PLANS]
         for d in plans:
             op = d["plan"]["code"].split(".")[1]
             path = os.path.join(out, f"plan-desk-{op}.json")
