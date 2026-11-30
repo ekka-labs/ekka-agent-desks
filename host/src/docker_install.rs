@@ -1,4 +1,6 @@
 //! Decide what to do about the local Docker Engine before changing host accounts.
+mod apt;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -42,6 +44,79 @@ pub fn require_group(present: bool) -> Result<()> {
     }
 }
 
+const GROUP_REMEDY: &str = "remove other members from the docker group, or install with --no-docker-install";
+
+fn docker_group_gid(code: Option<i32>, stdout: &[u8], gateway: &str) -> Result<Option<u32>> {
+    if code == Some(2) && stdout.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || refused("Cannot verify the docker group. Check the system group database.");
+    let row = std::str::from_utf8(stdout).ok().filter(|_| code == Some(0)).ok_or_else(invalid)?;
+    let fields: Vec<_> = row.trim_end_matches('\n').split(':').collect();
+    let ["docker", _, gid, members] = fields.as_slice() else { return Err(invalid()) };
+    if members.split(',').any(|name| !name.is_empty() && name != gateway) {
+        return Err(refused(GROUP_REMEDY));
+    }
+    gid.parse().map(Some).map_err(|_| invalid())
+}
+
+fn check_group_members() -> Result<()> {
+    // getent sees the host's NSS configuration even when this installer is statically linked.
+    let group = tool("/usr/bin/getent", &["group", "docker"])?;
+    let gateway = crate::platform::GATEWAY_USER;
+    let Some(gid) = docker_group_gid(group.status.code(), &group.stdout, gateway)? else { return Ok(()) };
+    let passwd = checked("/usr/bin/getent", &["passwd"])?;
+    check_group_holders(gid, gateway, &passwd, |users| {
+        let mut args = vec!["--", "initgroups"];
+        args.extend_from_slice(users);
+        checked("/usr/bin/getent", &args)
+    })
+}
+
+fn check_group_holders(
+    gid: u32,
+    gateway: &str,
+    passwd: &str,
+    supplementary: impl Fn(&[&str]) -> Result<String>,
+) -> Result<()> {
+    let unknown = || refused("Cannot verify docker group membership. Check the system account database.");
+    let mut users = Vec::new();
+    for row in passwd.lines() {
+        let mut fields = row.split(':');
+        let name = fields.next().filter(|s| !s.is_empty()).ok_or_else(unknown)?;
+        let primary: u32 = fields.nth(2).and_then(|s| s.parse().ok()).ok_or_else(unknown)?;
+        if name != gateway {
+            if primary == gid {
+                return Err(refused(GROUP_REMEDY));
+            }
+            users.push(name);
+        }
+    }
+    if passwd.is_empty() {
+        return Err(unknown());
+    }
+    // NSS can supply supplementary groups that are absent from the group's member list.
+    for chunk in users.chunks(128) {
+        let groups = supplementary(chunk)?;
+        let mut rows = groups.lines();
+        for name in chunk {
+            let mut fields = rows.next().ok_or_else(unknown)?.split_whitespace();
+            if fields.next() != Some(*name) {
+                return Err(unknown());
+            }
+            for field in fields {
+                if field.parse::<u32>().map_err(|_| unknown())? == gid {
+                    return Err(refused(GROUP_REMEDY));
+                }
+            }
+        }
+        if rows.next().is_some() {
+            return Err(unknown());
+        }
+    }
+    Ok(())
+}
+
 fn apt_arch(release: &str, cpu: &str) -> Option<&'static str> {
     let field = |key: &str| {
         release
@@ -61,20 +136,16 @@ fn apt_arch(release: &str, cpu: &str) -> Option<&'static str> {
 }
 
 fn tool(path: &str, args: &[&str]) -> Result<Output> {
-    run_in(path, args, Path::new("/"))
-}
-
-fn run_in(path: &str, args: &[&str], dir: &Path) -> Result<Output> {
-    Command::new(path)
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("HOME", "/root")
-        .env("LC_ALL", "C")
-        .env("DEBIAN_FRONTEND", "noninteractive")
-        .current_dir(dir)
+    command(path, Path::new("/"))
         .args(args)
         .output()
         .map_err(|e| failed(format!("Cannot run {path}: {e}. Check that the program is installed.")))
+}
+
+fn command(path: &str, dir: &Path) -> Command {
+    let mut cmd = crate::platform::system_command(path);
+    cmd.env("HOME", "/root").env("LC_ALL", "C").env("DEBIAN_FRONTEND", "noninteractive").current_dir(dir);
+    cmd
 }
 
 fn checked(path: &str, args: &[&str]) -> Result<String> {
@@ -174,8 +245,10 @@ fn verify_health(docker: &Docker, cpu: &str) -> Result<Info> {
     })
 }
 
-fn repository(arch: &str) -> String {
-    format!("Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble\nComponents: stable\nArchitectures: {arch}\nSigned-By: /etc/apt/keyrings/docker.asc\n")
+const DOCKER_KEY: &str = "/etc/apt/keyrings/docker.asc";
+
+fn repository(arch: &str, key: &Path) -> String {
+    format!("Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble\nComponents: stable\nArchitectures: {arch}\nSigned-By: {}\n", key.display())
 }
 
 // GnuPG lists primary and subkey fingerprints separately. Accept exactly one primary key.
@@ -233,18 +306,24 @@ fn configure_repository(top: &Path, root: Owner, arch: &str, listing: &str, key:
     if fsx::write_at(&keys, "docker.asc", key.as_bytes(), 0o644, root)? == Wrote::Changed {
         println!("   Installed Docker's verified apt key.");
     }
-    if fsx::write_at(&sources, "docker.sources", repository(arch).as_bytes(), 0o644, root)? == Wrote::Changed {
+    if fsx::write_at(&sources, "docker.sources", repository(arch, Path::new(DOCKER_KEY)).as_bytes(), 0o644, root)?
+        == Wrote::Changed
+    {
         println!("   Added Docker's Ubuntu noble apt repository for {arch}.");
     }
     Ok(())
 }
 
 fn install(arch: &str) -> Result<()> {
+    let top = Path::new("/");
+    let root = Owner { uid: 0, gid: 0 };
+    check_group_members()?;
+    apt::preflight(top, root.uid)?;
+    let stage = apt::stage(top, root.uid)?;
     let key = crate::net::get("https://download.docker.com/linux/ubuntu/gpg", 128 * 1024)?;
     let tmp = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .prefix("ekka-docker-")
-        .tempdir_in("/tmp")
+        .tempdir_in(stage.path())
         .map_err(|e| failed(format!("Creating a private key verification directory: {e}")))?;
     let file = tmp.path().join("key");
     std::fs::write(&file, key).map_err(|e| failed(format!("Staging Docker's signing key: {e}")))?;
@@ -280,27 +359,14 @@ fn install(arch: &str) -> Result<()> {
         gpg,
         &["--batch", "--no-options", "--no-autostart", "--homedir", home, "--armor", "--export", FINGERPRINT],
     )?;
-    configure_repository(Path::new("/"), Owner { uid: 0, gid: 0 }, arch, &listing, &key)?;
-    checked("/usr/bin/apt-get", &["-o", "APT::Update::Error-Mode=any", "update"])?;
+    apt::configure_stage(top, stage.path(), root, arch, &key)?;
+    configure_repository(top, root, arch, &listing, &key)?;
+    apt::run(stage.path(), &["-o", "APT::Update::Error-Mode=any", "update"])?;
     println!("   Updated the apt package lists.");
-    // Fetch these three packages through Docker's signed index alone. Apt may
-    // resolve their system dependencies from the host's normal repositories.
-    let mut download = vec![
-        "-o",
-        "Dir::Etc::sourcelist=/etc/apt/sources.list.d/docker.sources",
-        "-o",
-        "Dir::Etc::sourceparts=-",
-        "download",
-    ];
+    let mut download = vec!["download"];
     download.extend(PACKAGES);
-    let downloaded = run_in("/usr/bin/apt-get", &download, tmp.path())?;
-    if !downloaded.status.success() {
-        return Err(failed(format!(
-            "Downloading Docker's signed packages failed: {}",
-            String::from_utf8_lossy(&downloaded.stderr).trim()
-        )));
-    }
-    let entries = std::fs::read_dir(tmp.path()).map_err(|e| failed(e.to_string()))?;
+    apt::run(stage.path(), &download)?;
+    let entries = std::fs::read_dir(stage.path()).map_err(|e| failed(e.to_string()))?;
     let mut archives = Vec::new();
     for entry in entries {
         let path = entry.map_err(|e| failed(e.to_string()))?.path();
@@ -311,7 +377,7 @@ fn install(arch: &str) -> Result<()> {
     let paths = package_paths(&archives, arch)?;
     let mut args = vec!["--yes", "--no-remove", "--no-install-recommends", "install"];
     args.extend(paths);
-    checked("/usr/bin/apt-get", &args)?;
+    apt::run(stage.path(), &args)?;
     println!("   Installed docker-ce, docker-ce-cli and containerd.io.");
     checked("/usr/bin/systemctl", &["enable", "--now", "docker.service"])?;
     println!("   Enabled and started docker.service.");
@@ -415,7 +481,7 @@ mod tests {
         for (cpu, arch) in [("x86_64", "amd64"), ("aarch64", "arm64")] {
             assert_eq!(apt_arch(NOBLE, cpu), Some(arch));
             assert_eq!(decide(&Facts { arch: Some(arch), ..bare() }).unwrap(), Action::Install(arch));
-            let source = repository(arch);
+            let source = repository(arch, Path::new(DOCKER_KEY));
             for line in [
                 "URIs: https://download.docker.com/linux/ubuntu",
                 "Suites: noble",
@@ -476,6 +542,30 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn docker_group_gate_refuses_primary_listed_and_nss_members_before_install() {
+        let gateway = "ekka-gateway";
+        let passwd = "ekka-gateway:x:100:88::/:/bin/false\nexample:x:101:99::/:/bin/false";
+        assert_eq!(docker_group_gid(Some(2), b"", gateway).unwrap(), None);
+        assert_eq!(docker_group_gid(Some(0), b"docker:x:88:\n", gateway).unwrap(), Some(88));
+        assert_eq!(docker_group_gid(Some(0), b"docker:x:88:ekka-gateway\n", gateway).unwrap(), Some(88));
+        assert!(docker_group_gid(Some(1), b"", gateway).is_err());
+        assert!(docker_group_gid(Some(0), b"docker:x:invalid:", gateway).is_err());
+        let check = |passwd: &str, groups: &str| check_group_holders(88, gateway, passwd, |_| Ok(groups.to_string()));
+        assert!(check(passwd, "example 99 12").is_ok());
+        assert!(check(passwd, "example   ").is_ok());
+        for result in [
+            check(&passwd.replace(":99:", ":88:"), ""),
+            docker_group_gid(Some(0), b"docker:x:88:ekka-gateway,example", gateway).map(|_| ()),
+            check(passwd, "example 99 88"),
+        ] {
+            assert_eq!(result.unwrap_err().reason, GROUP_REMEDY);
+        }
+        for invalid in ["", "other 99", "example invalid"] {
+            assert!(check(passwd, invalid).is_err());
+        }
     }
 
     #[test]
@@ -557,7 +647,10 @@ mod tests {
         let meta = key_path.metadata().unwrap();
         assert_eq!((meta.uid(), meta.gid(), meta.mode() & 0o777), (owner.uid, owner.gid, 0o644));
         assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key);
-        assert_eq!(std::fs::read_to_string(apt.join("sources.list.d/docker.sources")).unwrap(), repository("arm64"));
+        assert_eq!(
+            std::fs::read_to_string(apt.join("sources.list.d/docker.sources")).unwrap(),
+            repository("arm64", Path::new(DOCKER_KEY))
+        );
         apply(&listing).unwrap();
         assert_eq!(key_path.metadata().unwrap().ino(), meta.ino());
         std::fs::remove_file(&key_path).unwrap();

@@ -25,8 +25,8 @@ use crate::gateway_config;
 use crate::local_build::{self, LocalBuild};
 use crate::meter;
 use crate::platform::os::{
-    self, Layout, BUNDLE, CA_CERT, CA_KEY, GATEWAY_PORT, LABEL_BACKEND, LABEL_ENCLAVE, LABEL_GATEWAY, LEAF_KEY,
-    LEAF_META,
+    self, Layout, BUNDLE, CA_CERT, CA_KEY, GATEWAY_PORT, HEALTH_PORT, LABEL_BACKEND, LABEL_ENCLAVE, LABEL_GATEWAY,
+    LEAF_KEY, LEAF_META,
 };
 use crate::records::{self, Ceiling};
 use crate::release::{verify_binary, Pins};
@@ -370,6 +370,17 @@ fn check_socket(id: &'static str, p: &Path, uid: u32, gid: Option<u32>, mode: u3
     )
 }
 
+fn socket_answers(path: &Path) -> Result<(), String> {
+    let connect = || -> std::io::Result<()> {
+        let address = socket2::SockAddr::unix(path)?;
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        socket.connect_timeout(&address, Duration::from_secs(1))?;
+        socket.peer_addr()?;
+        Ok(())
+    };
+    connect().map_err(|e| format!("{} does not accept connections: {e}. Check its service.", path.display()))
+}
+
 fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -666,15 +677,12 @@ fn live_checks(l: &Layout, adapter: bool, server: bool, groups: Option<(u32, u32
         groups.map(|g| g.0),
         interceptor_mode,
     ));
-    checks.push(from(
-        "interceptor_answers",
-        std::os::unix::net::UnixStream::connect(l.interceptor_socket())
-            .map(|_| ())
-            .map_err(|e| format!("the Enclave's interceptor does not answer: {e}")),
-    ));
+    checks.push(from("interceptor_answers", socket_answers(&l.interceptor_socket())));
     if adapter {
-        checks.push(check_socket("adapter_socket", &l.adapter_socket(), l.uid, groups.map(|g| g.1), 0o600));
-        checks.push(check_socket("claim_socket", &l.claim_socket(), l.uid, groups.map(|g| g.1), 0o600));
+        for (id, path) in [("adapter_socket", l.adapter_socket()), ("claim_socket", l.claim_socket())] {
+            let metadata = check_socket(id, &path, l.uid, groups.map(|g| g.1), 0o600);
+            checks.push(if metadata.ok { from(id, socket_answers(&path)) } else { metadata });
+        }
     }
     let gw = SocketAddr::from((GATEWAY_IP, GATEWAY_PORT));
     let ca = std::fs::read(l.tls_dir().join(CA_CERT))
@@ -716,7 +724,7 @@ fn live_checks(l: &Layout, adapter: bool, server: bool, groups: Option<(u32, u32
 }
 
 fn server_listeners() -> Result<(), String> {
-    let filter = format!("sport = :{GATEWAY_PORT}");
+    let filter = format!("sport = :{GATEWAY_PORT} or sport = :{HEALTH_PORT}");
     let out = std::process::Command::new("/usr/bin/ss")
         .env_clear()
         .args(["-H", "-lnt", &filter])
@@ -729,15 +737,21 @@ fn server_listeners() -> Result<(), String> {
 }
 
 fn loopback_listeners(rows: &str) -> Result<(), String> {
-    if rows.trim().is_empty() {
-        return Err(format!("No gateway listener on port {GATEWAY_PORT}. Start the gateway service."));
-    }
+    let mut seen = Vec::new();
     for row in rows.lines() {
         let address = row.split_whitespace().nth(3).unwrap_or("");
-        if !address.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback() && a.port() == GATEWAY_PORT) {
-            return Err(format!(
-                "Unexpected gateway listener {address}. Bind the gateway only to loopback and restart its service."
-            ));
+        match address.parse::<SocketAddr>() {
+            Ok(a) if a.ip().is_loopback() && [GATEWAY_PORT, HEALTH_PORT].contains(&a.port()) => seen.push(a.port()),
+            _ => {
+                return Err(format!(
+                    "Unexpected gateway listener {address}. Bind the gateway only to loopback and restart its service."
+                ))
+            }
+        }
+    }
+    for port in [GATEWAY_PORT, HEALTH_PORT] {
+        if !seen.contains(&port) {
+            return Err(format!("No gateway listener on port {port}. Start the gateway service."));
         }
     }
     Ok(())
@@ -769,13 +783,16 @@ mod tests {
     #[test]
     fn every_listener_on_the_gateway_port_must_be_loopback() {
         let listener = |addr: &str| format!("LISTEN 0 128 {addr} *:*\n");
-        let local = listener("127.0.0.1:8080");
-        assert!(loopback_listeners(&(local.clone() + &listener("[::1]:8080"))).is_ok());
-        for address in
-            ["0.0.0.0:8080", "*:8080", "[::]:8080", "10.0.0.9:8080", "[2001:db8::3]:8080", "127.0.0.1:8081", "bad"]
-        {
-            assert!(loopback_listeners(&(local.clone() + &listener(address))).is_err(), "{address}");
+        let local = listener("127.0.0.1:8080") + &listener("[::1]:8081");
+        assert!(loopback_listeners(&(local.clone() + &listener("[::1]:8080") + &listener("127.0.0.1:8081"))).is_ok());
+        for port in [8080, 8081] {
+            assert!(loopback_listeners(&listener(&format!("127.0.0.1:{port}"))).is_err());
+            for ip in ["0.0.0.0", "*", "[::]", "10.0.0.9", "[2001:db8::3]"] {
+                let address = format!("{ip}:{port}");
+                assert!(loopback_listeners(&(local.clone() + &listener(&address))).is_err(), "{address}");
+            }
         }
+        assert!(loopback_listeners(&(local + &listener("bad"))).is_err());
         assert!(loopback_listeners("").is_err());
     }
 
@@ -918,6 +935,66 @@ mod tests {
         assert!(!text.contains("PRIVATE") && !text.contains(pem.lines().nth(1).unwrap()));
         let signin = check(&s, "adapter_signin");
         assert!(!signin.ok && signin.reason.as_deref().unwrap().starts_with("waiting"), "{signin:?}");
+    }
+
+    #[test]
+    fn adapter_and_claim_checks_require_a_listener_even_when_the_socket_file_survives() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let layout = Layout { top: dir.path().into(), home: dir.path().into(), uid: apply_tests::me().uid };
+        let listen = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            listener
+        };
+        let check = |adapter_ok, claim_ok| {
+            let checks = live_checks(&layout, true, true, None);
+            for (id, ok) in [("adapter_socket", adapter_ok), ("claim_socket", claim_ok)] {
+                assert_eq!(checks.iter().find(|c| c.id == id).unwrap().ok, ok, "{id}");
+            }
+        };
+        let adapter = layout.adapter_socket();
+        let claim = layout.claim_socket();
+        drop(listen(&adapter));
+        drop(listen(&claim));
+        check(false, false);
+        std::fs::remove_file(&adapter).unwrap();
+        let _adapter = listen(&adapter);
+        check(true, false);
+        std::fs::remove_file(&claim).unwrap();
+        let _claim = listen(&claim);
+        check(true, true);
+    }
+
+    #[test]
+    fn a_full_socket_queue_cannot_hold_up_readiness() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("waiting.sock");
+        let addr = SockAddr::unix(&path).unwrap();
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&addr).unwrap();
+        listener.listen(1).unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..8 {
+            let client = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+            client.set_nonblocking(true).unwrap();
+            if client.connect(&addr).is_err() {
+                break;
+            }
+            queued.push(client);
+        }
+        assert!(!queued.is_empty() && queued.len() < 8);
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = send.send(socket_answers(&path));
+            });
+            let result = receive.recv_timeout(Duration::from_secs(3));
+            drop(listener);
+            drop(queued);
+            assert!(result.expect("the connect must finish within the deadline").is_err());
+        });
     }
 
     #[test]
