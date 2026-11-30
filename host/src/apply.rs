@@ -262,8 +262,7 @@ pub struct EkkaProgram {
     pub path: PathBuf,
     pub sha256: String,
     pub owner_uid: u32,
-    /// The pinned release's program, checked by install. Never serialized: a plan read back without it falls back
-    /// to `path`, which for a release names nothing, and is refused.
+    /// In-memory program bytes, when provided. Otherwise root opens the verified staged path and checks its digest.
     #[serde(skip)]
     pub bytes: Option<Vec<u8>>,
 }
@@ -516,6 +515,33 @@ fn local_adapter(pin: &Pinned, staged: &Path, dev_uid: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub fn exclusive_lock(dir: &OwnedFd, name: &str) -> Result<OwnedFd> {
+    let fd = openat(
+        dir,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| errno("opening the install lock", e))?;
+    rustix::fs::flock(&fd, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| errno("taking the install lock", e))?;
+    Ok(fd)
+}
+
+/// Held from the tenant comparison through machine setup on a server.
+pub struct MachineLock {
+    pub dir: OwnedFd,
+    _lock: OwnedFd,
+}
+
+impl MachineLock {
+    pub fn take(l: &Layout, owner: Owner, ctx: &mut Ctx) -> Result<Self> {
+        let dir = ctx.trusted_dir(&l.top, &l.ekka_dev(), owner.uid, 0o755)?.ok_or_else(|| failed("no lock folder"))?;
+        let fd = exclusive_lock(&dir, ".install.lock")?;
+        Ok(Self { dir, _lock: fd })
+    }
+}
+
 /// Does (or, checking, lists) every root-owned part of the installation. Returns the binding in force.
 /// The CA key, when one exists, may be used again only while it is root's alone: owner root, mode 0600, and no
 /// ACL letting anyone else read or change it. Checking, as the developer, this reads the key's metadata only.
@@ -549,6 +575,18 @@ pub fn root_apply(
     system_roots: &[u8],
     ctx: &mut Ctx,
 ) -> Result<Binding> {
+    root_apply_with_lock(plan, l, owners, pins, system_roots, ctx, None)
+}
+
+pub fn root_apply_with_lock(
+    plan: &RootPlan,
+    l: &Layout,
+    owners: Owners,
+    pins: &Pins,
+    system_roots: &[u8],
+    ctx: &mut Ctx,
+    held: Option<&MachineLock>,
+) -> Result<Binding> {
     // A local build is dev only, refused here before anything; then its parts stand in for the pins they replace.
     if let Some(lb) = &plan.local_build {
         lb.check(&plan.want.env)?;
@@ -570,22 +608,12 @@ pub fn root_apply(
     if let Some(b) = &existing {
         b.check_same(&plan.want)?;
     }
-    let mut lock_dir = None;
-    let _lock = if ctx.checking() {
-        None
+    let acquired;
+    let lock = if ctx.checking() || held.is_some() {
+        held
     } else {
-        let dev_dir = ctx.trusted_dir(top, &l.ekka_dev(), root.uid, 0o755)?.ok_or_else(|| failed("no lock folder"))?;
-        let fd = openat(
-            &dev_dir,
-            ".install.lock",
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(|e| errno("taking the install lock", e))?;
-        rustix::fs::flock(&fd, rustix::fs::FlockOperation::LockExclusive)
-            .map_err(|e| errno("taking the install lock", e))?;
-        lock_dir = Some(dev_dir);
-        Some(fd)
+        acquired = MachineLock::take(l, root, ctx)?;
+        Some(&acquired)
     };
     // Applying, will this step change what the gateway trusts? The same step as a check, under the lock, says.
     let trust_will_change = !ctx.checking() && {
@@ -619,11 +647,15 @@ pub fn root_apply(
         Some(b) => b,
         None => plan.want.new_binding()?,
     };
-    let ekka_dev = match lock_dir {
-        Some(fd) => Some(fd),
-        None => ctx.trusted_dir(top, &l.ekka_dev(), root.uid, 0o755)?,
+    let checked_dir;
+    let ekka_dev = match lock {
+        Some(lock) => Some(&lock.dir),
+        None => {
+            checked_dir = ctx.trusted_dir(top, &l.ekka_dev(), root.uid, 0o755)?;
+            checked_dir.as_ref()
+        }
     };
-    ctx.file(ekka_dev.as_ref(), &l.ekka_dev(), "binding.json", &binding.bytes(), 0o644, root)?;
+    ctx.file(ekka_dev, &l.ekka_dev(), "binding.json", &binding.bytes(), 0o644, root)?;
 
     // A ceiling only goes down unless raising it was asked for, by name: checked before anything is written.
     let records_dir = l.records();
@@ -914,9 +946,9 @@ pub fn root_apply(
             "from": old, "to": plan.resources});
         let mut line = note.to_string().into_bytes();
         line.push(b'\n');
-        let mut log = read(ekka_dev.as_ref(), CEILING_RAISES, 1024 * 1024)?.unwrap_or_default();
+        let mut log = read(ekka_dev, CEILING_RAISES, 1024 * 1024)?.unwrap_or_default();
         log.extend_from_slice(&line);
-        ctx.file(ekka_dev.as_ref(), &l.ekka_dev(), CEILING_RAISES, &log, 0o644, root)?;
+        ctx.file(ekka_dev, &l.ekka_dev(), CEILING_RAISES, &log, 0o644, root)?;
     }
     let image =
         records::expected_image(pins.desk_image.as_ref(), plan.local_build.as_ref(), plan.desk_image_id.as_deref())?;

@@ -303,14 +303,28 @@ fn local_owner(user: &os::User) -> u32 {
 /// The root step. On a Mac: once, through sudo, for the files root owns. On a Linux server install already runs as
 /// root, so the same step runs here, with the same plan and the same checks.
 #[cfg(target_os = "linux")]
-fn root_step(plan: &RootPlan, l: &Layout, owners: Owners, pins: &Pins, roots: &[u8]) -> Result<Vec<String>> {
+fn root_step(
+    plan: &RootPlan,
+    l: &Layout,
+    owners: Owners,
+    pins: &Pins,
+    roots: &[u8],
+    lock: Option<&apply::MachineLock>,
+) -> Result<Vec<String>> {
     let mut ctx = Ctx::apply();
-    let result = apply::root_apply(plan, l, owners, pins, roots, &mut ctx);
+    let result = apply::root_apply_with_lock(plan, l, owners, pins, roots, &mut ctx, lock);
     result.map(|_| ctx.changes)
 }
 
 #[cfg(target_os = "macos")]
-fn root_step(plan: &RootPlan, _l: &Layout, _owners: Owners, _pins: &Pins, _roots: &[u8]) -> Result<Vec<String>> {
+fn root_step(
+    plan: &RootPlan,
+    _l: &Layout,
+    _owners: Owners,
+    _pins: &Pins,
+    _roots: &[u8],
+    _lock: Option<&apply::MachineLock>,
+) -> Result<Vec<String>> {
     let plan_json = serde_json::to_vec(plan).map_err(|e| failed(e.to_string()))?;
     let done = os::run_elevated(&plan_json)?;
     let done: serde_json::Value =
@@ -318,13 +332,30 @@ fn root_step(plan: &RootPlan, _l: &Layout, _owners: Owners, _pins: &Pins, _roots
     Ok(done["changes"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(str::to_string).collect())
 }
 
+pub fn pinned_ekka() -> Result<(String, Vec<u8>)> {
+    let pin = Pins::embedded()?
+        .ekka
+        .ok_or_else(|| refused("this ekka-desk-host release pins no ekka for this server; nothing was changed"))?;
+    crate::ekka::fetch_pinned(
+        &pin,
+        &crate::ekka::PublicRelease,
+        &crate::sigstore::Trust::embedded()?,
+        &crate::sigstore::PublicRekor,
+    )
+}
+
+#[cfg(target_os = "macos")]
 pub fn run(args: &Args) -> Result<Outcome> {
-    run_with_docker_authority(args, || crate::docker_install::require_admin(None, &args.org))
+    run_with_docker_authority(args, None, || crate::docker_install::require_admin(None, &args.org))
 }
 
 /// The machine pass after the installer has checked the administrator and
 /// selected the tenant. Only a missing Engine needs that authority to write.
-pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result<()>) -> Result<Outcome> {
+pub fn run_with_docker_authority(
+    args: &Args,
+    server: Option<(&apply::MachineLock, &crate::ekka::Verified)>,
+    authorize: impl FnOnce() -> Result<()>,
+) -> Result<Outcome> {
     #[cfg(target_os = "macos")]
     let _ = authorize;
     let mut out = Outcome::default();
@@ -413,8 +444,6 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
              the ekka of a Mac. Nothing was changed",
         ));
     }
-    // EKKA's pinned release, as install fetched and checked it: kept in memory and handed to root's step.
-    let mut ekka_bytes: Option<Vec<u8>> = None;
     let ekka = match local.as_ref().and_then(|lb| lb.ekka.as_ref()) {
         Some(p) => {
             if args.ekka.as_deref().is_some_and(|e| e != Path::new(&p.path)) {
@@ -424,25 +453,11 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             say(format!("the Enclave runs {}: ekka {}, {}", v.path.display(), v.version, local_build::LOUD));
             v
         }
-        // A Linux server: root never runs a program to learn its version. It installs the ekka release this host
-        // pins, fetched and checked before anything runs it, staged where root reads and hashes it again (`apply`).
+        // Use the same root-owned, verified program that signed the administrator in.
         None if cfg!(target_os = "linux") => {
-            let pin = Pins::embedded()?.ekka.ok_or_else(|| {
-                refused("this ekka-desk-host release pins no ekka for this server; nothing was changed")
-            })?;
-            let (version, bytes) = crate::ekka::fetch_pinned(
-                &pin,
-                &crate::ekka::PublicRelease,
-                &crate::sigstore::Trust::embedded()?,
-                &crate::sigstore::PublicRekor,
-            )?;
-            say(format!(
-                "ekka {version}: EKKA's signed release, its archive matching this host's pin and EKKA's signature, \
-                 checked before anything ran it"
-            ));
-            let sha256 = crate::util::sha256_hex(&bytes);
-            ekka_bytes = Some(bytes);
-            crate::ekka::Verified { path: l.current_bin("ekka"), version, sha256 }
+            let (_, staged) =
+                server.ok_or_else(|| refused("Server setup needs a verified sign-in and tenant reservation."))?;
+            staged.clone()
         }
         None => {
             let v = crate::ekka::verify(
@@ -595,8 +610,8 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     let ekka_program = cfg!(target_os = "linux").then(|| apply::EkkaProgram {
         path: ekka.clone(),
         sha256: ekka_sha256.clone(),
-        owner_uid: if ekka_bytes.is_some() { 0 } else { local_owner(&user) },
-        bytes: ekka_bytes.clone(),
+        owner_uid: if local.as_ref().is_some_and(|build| build.ekka.is_some()) { local_owner(&user) } else { 0 },
+        bytes: None,
     });
     let plan = RootPlan {
         schema: PLAN_SCHEMA.into(),
@@ -625,7 +640,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         for c in &check.changes {
             say(format!("to do as root: {c}"));
         }
-        out.changes.extend(root_step(&plan, &l, owners, &pins, &roots)?);
+        out.changes.extend(root_step(&plan, &l, owners, &pins, &roots, server.map(|(lock, _)| lock))?);
     }
     // A new release (a new gateway, adapter or ekka) is started on: every service restarts onto it below.
     let release_changed = std::fs::read_link(l.opt().join("current")).ok() != release_before;

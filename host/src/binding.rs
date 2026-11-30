@@ -158,6 +158,61 @@ impl Binding {
     }
 }
 
+/// The tenant can be reserved before the service user has a numeric uid.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tenant {
+    pub env: String,
+    pub org: String,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+impl Tenant {
+    const FILE: &'static str = "tenant-reservation.json";
+
+    pub fn read(l: &crate::platform::os::Layout, owner: crate::fsx::Owner) -> Result<Option<Self>> {
+        use crate::fsx::{self, Walk};
+        let Walk::Found(dir, _) = fsx::walk_trusted(&l.ekka_dev(), &l.top, owner.uid, None)? else {
+            return Ok(None);
+        };
+        let binding = fsx::read_at(&dir, "binding.json", 65536)?
+            .map(|b| Binding::parse(&b))
+            .transpose()?
+            .map(|b| Self { env: b.env, org: b.org });
+        let Some(bytes) = fsx::read_at(&dir, Self::FILE, 65536)? else { return Ok(binding) };
+        let reserved: Self =
+            serde_json::from_slice(&bytes).map_err(|_| refused("The tenant reservation is unreadable."))?;
+        crate::identity::issuer(&reserved.env, &reserved.org)?;
+        reserved.check(binding.as_ref())?;
+        Ok(Some(reserved))
+    }
+
+    fn check(&self, existing: Option<&Self>) -> Result<()> {
+        if let Some(other) = existing {
+            if self != other {
+                return Err(refused(format!(
+                    "This server is reserved for organization {} in {}. Nothing was installed.",
+                    other.org, other.env
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reserve(
+        &self,
+        l: &crate::platform::os::Layout,
+        owner: crate::fsx::Owner,
+        lock: &crate::apply::MachineLock,
+    ) -> Result<()> {
+        crate::identity::issuer(&self.env, &self.org)?;
+        self.check(Self::read(l, owner)?.as_ref())?;
+        let bytes = serde_json::to_vec(self).map_err(|_| refused("Could not encode the tenant reservation."))?;
+        crate::fsx::write_at(&lock.dir, Self::FILE, &bytes, 0o644, owner)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

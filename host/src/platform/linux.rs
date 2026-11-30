@@ -203,6 +203,7 @@ pub struct User {
     pub uid: u32,
     pub gid: u32,
     pub name: String,
+    pub shell: PathBuf,
     pub home: PathBuf,
 }
 
@@ -210,6 +211,8 @@ fn from_passwd(pwd: &libc::passwd) -> Result<User> {
     // SAFETY: the caller got `pwd` from a successful getpw*_r, so these are NUL-terminated strings in its buffer.
     let (name, home) = unsafe { (CStr::from_ptr(pwd.pw_name), CStr::from_ptr(pwd.pw_dir)) };
     let user = User {
+        // SAFETY: the account record and its strings are live in the caller.
+        shell: PathBuf::from(unsafe { CStr::from_ptr(pwd.pw_shell) }.to_string_lossy().into_owned()),
         uid: pwd.pw_uid,
         gid: pwd.pw_gid,
         name: name.to_string_lossy().into_owned(),
@@ -289,7 +292,25 @@ fn run_root(program: &str, args: &[&str], what: &str) -> Result<()> {
     Ok(())
 }
 
-fn require_root() -> Result<()> {
+/// A root fallback CLI must not finish a login after the next install has removed its session.
+pub fn stop_with_installer(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id();
+    // SAFETY: only prctl and getppid are used between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            Ok(())
+        });
+    }
+}
+
+pub fn require_root() -> Result<()> {
     if rustix::process::geteuid().as_raw() != 0 {
         return Err(usage("run this with sudo: ekka-desk-host installs and manages system services"));
     }
@@ -734,7 +755,13 @@ pub fn existing_developer() -> Result<Option<User>> {
 /// The `ekka` service user a first install is about to make: its paths only, for the read-only checks before it
 /// exists. Its uid and gid are never used to own anything.
 pub fn future_developer() -> User {
-    User { uid: u32::MAX, gid: u32::MAX, name: SERVICE_USER.to_string(), home: service_home(SERVICE_USER) }
+    User {
+        shell: "/usr/sbin/nologin".into(),
+        uid: u32::MAX,
+        gid: u32::MAX,
+        name: SERVICE_USER.to_string(),
+        home: service_home(SERVICE_USER),
+    }
 }
 
 /// The `ekka` service user, for any caller (status, doctor): read only.

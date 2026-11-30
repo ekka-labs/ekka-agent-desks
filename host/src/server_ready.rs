@@ -30,17 +30,6 @@ pub fn read_setup(v: &Value) -> Setup {
     }
 }
 
-pub fn after_logout(setup: Result<()>, logged_out: bool) -> Result<()> {
-    setup?;
-    if logged_out {
-        Ok(())
-    } else {
-        Err(crate::error::failed(
-            "Could not sign the administrator out of the Enclave's home. Run install again to finish cleanup.",
-        ))
-    }
-}
-
 const RECEIPT: &str = "server-setup.json";
 
 fn identity(
@@ -80,6 +69,9 @@ pub fn check(
     binding: Option<&Binding>,
     enrolled: Option<&adapter::EnclaveValues>,
 ) -> Result<()> {
+    if !crate::session_cleanup::pending(l)?.is_empty() {
+        return Err(refused("Root sign-in cleanup is pending. Run sudo ekka-desk-host install."));
+    }
     let expected = identity(l, root, binding, enrolled)?;
     let dir = fsx::open_trusted_dir(&l.ekka_dev(), &l.top, root.uid, None)?;
     if !fsx::holds(&dir, RECEIPT, &expected, 0o644, root)? {
@@ -91,15 +83,6 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn failed_setup_or_session_cleanup_cannot_record_success() {
-        assert!(after_logout(Ok(()), true).is_ok());
-        assert!(after_logout(Ok(()), false).unwrap_err().reason.contains("cleanup"));
-        for logout in [true, false] {
-            assert_eq!(after_logout(Err(refused("setup refused")), logout).unwrap_err().reason, "setup refused");
-        }
-    }
-
     #[test]
     fn only_completed_setup_for_the_current_installation_and_enrollment_is_ready() {
         use crate::apply::tests::{owners, registered, rig};
@@ -117,6 +100,14 @@ mod tests {
         let ready = || check(&r.layout, root, Some(&b), Some(&e));
         assert!(ready().is_err(), "a fresh --no-setup cannot be ready");
         record(&r.layout, root, true).unwrap();
+        ready().unwrap();
+        std::fs::create_dir_all(r.layout.top.join("var/lib")).unwrap();
+        let session = crate::session_cleanup::begin(&r.layout, "prod").unwrap();
+        std::fs::create_dir(session.join(".ekka")).unwrap();
+        std::fs::write(session.join(".ekka/refresh.jwt"), "fixture").unwrap();
+        assert!(crate::session_cleanup::cleanup(&session, "prod", root, |_, _| Ok((503, vec![].into()))).is_err());
+        assert!(ready().unwrap_err().reason.contains("cleanup is pending"));
+        std::fs::remove_dir_all(session).unwrap();
         ready().unwrap();
         for other in [
             adapter::EnclaveValues { tenant_id: "wrong".into(), ..e.clone() },

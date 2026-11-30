@@ -1,253 +1,33 @@
-//! A Linux server's whole install in one command, and its removal.
-//!
-//! `sudo ekka-desk-host install --env <env> --org <org>` installs the machine part (`install::run`), then finishes
-//! the EKKA part as the `ekka` service user, in the Enclave's own EKKA home: the administrator signs in there once
-//! (`ekka login`, a device code shown on this terminal), and `ekka desk setup --this-server` enrolls the Enclave,
-//! registers the gateway with Govern, sets the gateway up and makes the `desks` agent, its plans, grants and
-//! connection; install waits for setup to say it is finished. Desks come from desk files (`ekka desk create -f`).
-//! When setup says the host must apply Govern's registration, install runs again and setup again. At the end the
-//! administrator's session is removed from that home: the Enclave keeps only its own.
-//!
-//! `sudo ekka-desk-host uninstall` stops and removes the services and the programs and keeps the data;
-//! `--purge` also removes the data, the records, the service users and every desk.
-
+//! Linux account lookup, install entry and removal.
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
-
-use serde_json::Value;
+use std::process::{Command, Stdio};
 
 use crate::error::{failed, refused, Result};
 use crate::platform::os::{self, Layout, LABEL_BACKEND, LABEL_ENCLAVE, LABEL_GATEWAY};
-use crate::server_ready::{read_setup, Setup};
 
 fn say(s: impl AsRef<str>) {
     println!("   {}", s.as_ref());
 }
 
-/// `ekka`'s environment flag: none for prod.
-fn env_flag(env: &str) -> Option<String> {
-    (env != "prod").then(|| format!("--{env}"))
+pub fn install(args: crate::install::Args) -> Result<std::process::ExitCode> {
+    os::require_root()?;
+    let exe = std::env::current_exe().map_err(|e| failed(e.to_string()))?;
+    os::trusted_self(&exe, Path::new(os::HOST_BINARY), Path::new("/"), 0)?;
+    crate::server_install::install(args, sudo_user)
 }
 
-/// `ekka <args>` as the `ekka` service user in the Enclave's own EKKA home, from a clean environment. With
-/// `terminal`, it shares this terminal (the sign-in prints a code and a link there); otherwise its output is read.
-fn ekka(l: &Layout, env: &str, args: &[&str], terminal: bool) -> Result<Output> {
-    use std::os::unix::process::CommandExt;
-    let user = os::service_user()?;
-    let program = l.current_bin("ekka");
-    let mut c = Command::new(&program);
-    c.args(env_flag(env).iter().map(String::as_str)).args(args);
-    c.env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", l.enclave_home())
-        .env("EKKA_HOME", l.enclave_home())
-        .env("LANG", "C.UTF-8")
-        .current_dir(l.enclave_home())
-        // std drops root's supplementary groups before it changes the user.
-        .uid(user.uid)
-        .gid(user.gid);
-    if let Ok(t) = std::env::var("TERM") {
-        c.env("TERM", t);
-    }
-    if terminal {
-        let status = c
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|e| failed(format!("running {} as {}: {e}", program.display(), user.name)))?;
-        return Ok(Output { status, stdout: Vec::new(), stderr: Vec::new() });
-    }
-    c.stdin(Stdio::null()).output().map_err(|e| failed(format!("running {} as {}: {e}", program.display(), user.name)))
-}
-
-/// Who is signed in in the Enclave's home, as `ekka whoami --json` says it (`signed_in_as`, or the live answer's
-/// email), if anyone.
-/// Its exit status is not read: `whoami` exits 1 while the Enclave is not set up yet (`initialized: false`), which
-/// is exactly when install signs in, and still names who is signed in.
-fn signed_in(l: &Layout, env: &str) -> Option<String> {
-    let o = ekka(l, env, &["whoami", "--json"], false).ok()?;
-    signed_in_as(&serde_json::from_slice(&o.stdout).ok()?)
-}
-
-/// The signed-in address in `ekka whoami --json`'s answer.
-pub fn signed_in_as(v: &Value) -> Option<String> {
-    v["signed_in_as"].as_str().or_else(|| v["live"]["email"].as_str()).filter(|e| e.contains('@')).map(str::to_string)
-}
-
-/// What `ekka org list --json` says of `org` (by its id): its slug, and whether it is the session's active one.
-pub fn org_row(list: &Value, org: &str) -> Result<(String, bool)> {
-    let row = list["organizations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|r| r["org_id"] == org)
-        .ok_or_else(|| refused(format!("the signed-in administrator is not a member of organization {org}")))?;
-    let slug = row["slug"].as_str().ok_or_else(|| failed("ekka org list named no slug for the organization"))?;
-    Ok((slug.to_string(), row["active"] == true))
-}
-
-/// The same signed-in org lookup as setup. A missing first-install session
-/// cannot authorize package changes on the strength of --org alone.
-pub fn verify_docker_authority(l: &Layout, env: &str, org: &str) -> Result<()> {
-    let orgs = ekka(l, env, &["org", "list", "--json"], false)
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| serde_json::from_slice(&out.stdout).ok());
-    crate::docker_install::require_admin(orgs.as_ref(), org)
-}
-
-/// Makes `org` the active organization of the session in the Enclave's home (by its slug, as `ekka org switch`
-/// takes it). `ekka desk setup` checks again that this machine's organization is the signed-in one.
-fn use_org(l: &Layout, env: &str, org: &str) -> Result<()> {
-    let o = ekka(l, env, &["org", "list", "--json"], false)?;
-    let list: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
-    let (slug, active) = org_row(&list, org)?;
-    if active {
-        return Ok(());
-    }
-    let o = ekka(l, env, &["org", "switch", &slug], false)?;
-    if !o.status.success() {
-        return Err(failed(format!("ekka org switch {slug}: {}", String::from_utf8_lossy(&o.stderr).trim())));
-    }
-    Ok(())
-}
-
-/// What one run of `ekka desk setup --this-server` came to.
-enum Answer {
-    /// It answered (`--json`, exit 0).
-    Answered(Setup),
-    /// It refused, in its own words (no JSON: a refusal is said on stderr). A refusal before Govern's registration
-    /// is applied is the normal second step; the same refusal twice is the end.
-    Refused(String),
-}
-
-/// What `ekka` said on stderr, without its environment banner and blank lines.
-fn said(stderr: &[u8]) -> String {
-    // The banner can sit inside a line (a child's own output, passed on): only the banner goes, never the line.
-    let banner = regex_lite_strip(&String::from_utf8_lossy(stderr));
-    banner
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ")
-}
-
-/// `text` without `ekka`'s environment banners ("DEV   a sandbox: data here is disposable" and the like).
-fn regex_lite_strip(text: &str) -> String {
-    const TAIL: &str = "a sandbox: data here is disposable";
-    let mut out = String::new();
-    for line in text.lines() {
-        let mut rest = line;
-        let mut kept = String::new();
-        while let Some(at) = rest.find(TAIL) {
-            // Drop the tier word before it ("DEV", "STAGING", ...) and the spaces around it.
-            let before = rest[..at].trim_end();
-            let cut = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-            kept.push_str(&before[..cut]);
-            rest = &rest[at + TAIL.len()..];
-        }
-        kept.push_str(rest);
-        out.push_str(&kept);
-        out.push('\n');
-    }
-    out
-}
-
-/// One run of `ekka desk setup --this-server`, as the service user, its output shown.
-fn setup_once(l: &Layout, env: &str, profile: &Path) -> Result<Answer> {
-    let profile = profile.display().to_string();
-    let o = ekka(l, env, &["desk", "setup", "--this-server", "--identity-profile", &profile, "--json"], false)?;
-    for line in String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.starts_with("   ")) {
-        say(line.trim());
-    }
-    if !o.status.success() {
-        return Ok(Answer::Refused(said(&o.stderr)));
-    }
-    let v: Value = serde_json::from_slice(&o.stdout).map_err(|_| {
-        failed(format!(
-            "ekka desk setup answered without JSON (exit 0). stdout: {:?}; stderr: {}",
-            String::from_utf8_lossy(&o.stdout).chars().take(300).collect::<String>(),
-            said(&o.stderr)
-        ))
-    })?;
-    for (k, val) in v.as_object().into_iter().flatten() {
-        if !val.is_object() {
-            say(format!("{k}: {}", val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string())));
-        }
-    }
-    Ok(Answer::Answered(read_setup(&v)))
-}
-
-/// The EKKA part of install, after the machine part: sign in once, set up, apply, set up again; then sign out.
-/// `again` runs install's machine part once more (with the same flags).
-pub fn finish(
-    l: &Layout,
-    env: &str,
-    org: &str,
-    admin_email: Option<&str>,
-    profile: &Path,
-    again: &mut dyn FnMut() -> Result<()>,
-) -> Result<()> {
-    println!("== EKKA: this server's Enclave and gateway");
-    let had_session = signed_in(l, env).is_some();
-    if !had_session {
-        say("sign in to EKKA once, as an organization owner or admin, for this server's Enclave:");
-        // A login that fails leaves nothing behind; one that succeeds is signed out below, whatever happens next.
-        let o = ekka(l, env, &login_args(admin_email), true)?;
-        if !o.status.success() {
-            return Err(refused("the sign-in did not complete; nothing more was changed. Run install again"));
-        }
-    }
-    let result = (|| {
-        let who = signed_in(l, env)
-            .ok_or_else(|| refused("the sign-in did not complete; nothing more was changed. Run install again"))?;
-        say(format!("signed in as {who}"));
-        use_org(l, env, org)?;
-        // Setup refuses until this machine has applied what it wrote (Govern's registration). One apply, then
-        // a refusal is setup's real answer: each names a new run, so two refusals are never compared as text.
-        let mut applied_for_refusal = false;
-        for _ in 0..5 {
-            match setup_once(l, env, profile)? {
-                Answer::Answered(Setup::Complete) => {
-                    say("set up: the gateway, the desks agent, its plans and grants, and the connection");
-                    return Ok(());
-                }
-                Answer::Answered(Setup::InstallAgain) => {
-                    say("applying Govern's answer on this machine");
-                    again()?;
-                    applied_for_refusal = false;
-                }
-                Answer::Answered(Setup::Again) => applied_for_refusal = false,
-                Answer::Refused(why) if applied_for_refusal => {
-                    return Err(refused(format!("ekka desk setup: {why}")));
-                }
-                Answer::Refused(_) => {
-                    say("setup waits on this machine: applying what it wrote, then asking again");
-                    again()?;
-                    applied_for_refusal = true;
-                }
-            }
-        }
-        Err(failed("setup did not finish after five rounds; run install again, it resumes"))
-    })();
-    // A person's session never stays in the service user's home, whoever left it there: the Enclave keeps only its
-    // own identity.
-    let logged_out = ekka(l, env, &["logout"], false).is_ok_and(|o| o.status.success());
-    if logged_out {
-        say("signed the administrator out of the Enclave's home");
-    }
-    crate::server_ready::after_logout(result, logged_out)
-}
-
-/// `ekka login` on a server: a link mailed to the address given, or a link printed here to open on any machine
-/// (a server has no browser to open).
-fn login_args(admin_email: Option<&str>) -> Vec<&str> {
-    match admin_email {
-        Some(e) => vec!["login", "--email", e],
-        None => vec!["login", "--no-browser"],
-    }
+fn sudo_user() -> Result<Option<os::User>> {
+    use crate::server_install as policy;
+    let read =
+        |key| std::env::var_os(key).map(|v| v.into_string().map_err(|_| refused("Invalid sudo identity."))).transpose();
+    let Some(sudo) = policy::sudo_identity(read("SUDO_UID")?.as_deref(), read("SUDO_USER")?.as_deref())? else {
+        return Ok(None);
+    };
+    let user = os::user_by_uid(sudo.0)?;
+    let defs = std::fs::read_to_string("/etc/login.defs")
+        .map_err(|e| failed(format!("Reading the account UID range: {e}")))?;
+    policy::personal_account(&sudo, user.uid, &user.name, &user.shell, policy::uid_min(&defs)?)?;
+    Ok(Some(user))
 }
 
 /// Stops and removes the services and the programs. With `purge`, also every desk, the data, the records, the
@@ -548,44 +328,5 @@ mod tests {
         recorded(&mut rec, &alone.join("backend.json"), b"{}");
         remove_our_files(&alone, top, uid, &["backend.json"], &rec, &mut done).unwrap();
         assert!(!alone.exists(), "a folder holding only install's files goes: {done:?}");
-    }
-
-    /// The shapes `ekka` really prints (0.6.24): `org list --json` names each organization's id, slug and whether
-    /// it is active; `whoami --json` names the signed-in address as `signed_in_as` and in its live answer.
-    #[test]
-    fn the_org_is_found_by_its_id_and_the_admin_by_whoamis_own_fields() {
-        let list = serde_json::json!({"email": "a@example.com", "organizations": [
-            {"org_id": "46ed2ecf-7513-4546-83f5-f4352793f5af", "slug": "proof", "name": "P", "role": "owner",
-             "status": null, "active": false},
-            {"org_id": "0d0e0f10-1112-4314-8516-171819202122", "slug": "other", "name": "O", "role": "owner",
-             "status": null, "active": true}]});
-        assert_eq!(org_row(&list, "46ed2ecf-7513-4546-83f5-f4352793f5af").unwrap(), ("proof".into(), false));
-        assert_eq!(org_row(&list, "0d0e0f10-1112-4314-8516-171819202122").unwrap(), ("other".into(), true));
-        assert!(org_row(&list, "proof").is_err(), "by id only, never by slug");
-        assert!(org_row(&serde_json::json!({"organizations": [{"slug": "x", "active": true}]}), "x").is_err());
-        let who = serde_json::json!({"signed_in_as": "a@example.com", "live": {"email": "a@example.com"}});
-        assert_eq!(signed_in_as(&who).as_deref(), Some("a@example.com"));
-        assert_eq!(
-            signed_in_as(&serde_json::json!({"live": {"email": "b@example.com"}})).as_deref(),
-            Some("b@example.com")
-        );
-        assert_eq!(signed_in_as(&serde_json::json!({"signed_in_as": null, "token_present": false})), None);
-        assert_eq!(login_args(None), ["login", "--no-browser"]);
-        let err = b"\n  DEV   a sandbox: data here is disposable\n\n   the desks write grant, with its limits\n\
-            ekka desk setup: `ekka desk grant update --yes` failed (exit 2):   DEV   a sandbox: data here is disposable \
-            Dispatching plan\n";
-        assert_eq!(
-            said(err),
-            "the desks write grant, with its limits | ekka desk setup: `ekka desk grant update --yes` failed (exit 2): \
-             Dispatching plan"
-        );
-        assert_eq!(login_args(Some("a@example.com")), ["login", "--email", "a@example.com"]);
-    }
-
-    #[test]
-    fn ekka_is_told_its_environment_except_prod() {
-        assert_eq!(env_flag("dev").as_deref(), Some("--dev"));
-        assert_eq!(env_flag("staging").as_deref(), Some("--staging"));
-        assert_eq!(env_flag("prod"), None);
     }
 }
