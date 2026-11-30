@@ -177,6 +177,18 @@ pub fn desk_limits(
 /// The identity profile: the one named, or on a Linux server its fixed place, `D/run/identity-profile.json`,
 /// made on the first install with only this organization in it. It is the `ekka` service user's (0600): `ekka desk
 /// setup`, run as that user, writes Govern's registration answer into it.
+/// The identity profile install will read, when it is already there: the one named, or a server's own. Read only.
+fn existing_identity_profile(args: &Args, user: &os::User) -> Result<Option<PathBuf>> {
+    if !args.identity_profile.as_os_str().is_empty() {
+        return Ok(Some(args.identity_profile.clone()));
+    }
+    if cfg!(target_os = "macos") {
+        return Err(usage("install needs --identity-profile <file>"));
+    }
+    let path = Layout::system(user.uid, user.home.clone()).run_dir().join("identity-profile.json");
+    Ok(std::fs::symlink_metadata(&path).is_ok().then_some(path))
+}
+
 fn identity_profile_path(args: &Args, user: &os::User) -> Result<PathBuf> {
     if !args.identity_profile.as_os_str().is_empty() {
         return Ok(args.identity_profile.clone());
@@ -209,9 +221,14 @@ fn identity_profile_path(args: &Args, user: &os::User) -> Result<PathBuf> {
 /// the one `ekka desk setup` wrote in the Enclave's home, as root's world-readable copy. Root publishes only a file
 /// that names this installation's own gateway: its address, CA, TLS name and workspace, and the issuer and audience
 /// of the registration install just verified. Anything else is refused, so the service user's file can never point
-/// people at another gateway. Nothing is published before setup has written it.
+/// people at another gateway. Nothing is published before setup has written it. Returns the sha256 of the bytes it
+/// published (for install's record) and, when the file changed, what it did.
 #[cfg(target_os = "linux")]
-fn publish_person_backend(l: &Layout, env: &str, gateway: Option<&crate::identity::Gateway>) -> Result<Option<String>> {
+fn publish_person_backend(
+    l: &Layout,
+    env: &str,
+    gateway: Option<&crate::identity::Gateway>,
+) -> Result<Option<(String, Option<String>)>> {
     let home = if env == "prod" { l.enclave_home() } else { l.enclave_home().join(env) };
     let src = home.join("openshell/backend.json");
     if std::fs::symlink_metadata(&src).is_err() {
@@ -242,8 +259,11 @@ fn publish_person_backend(l: &Layout, env: &str, gateway: Option<&crate::identit
     let dfd = crate::fsx::open_trusted_dir(dir, &l.top, 0, Some(0o755))?;
     let root = Owner { uid: 0, gid: 0 };
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("backend.json");
-    Ok((crate::fsx::write_at(&dfd, name, &bytes, 0o644, root)? == crate::fsx::Wrote::Changed)
-        .then(|| format!("wrote {} for people on this server", dest.display())))
+    let changed = crate::fsx::write_at(&dfd, name, &bytes, 0o644, root)? == crate::fsx::Wrote::Changed;
+    Ok(Some((
+        crate::util::sha256_hex(&bytes),
+        changed.then(|| format!("wrote {} for people on this server", dest.display())),
+    )))
 }
 
 /// Whose files a local build may be on a Linux server: root's or the administrator's who ran sudo (`SUDO_UID`). On a
@@ -285,30 +305,50 @@ pub fn run(args: &Args) -> Result<Outcome> {
     // developer's processes can change.
     let exe = std::env::current_exe().map_err(|e| failed(format!("finding this program: {e}")))?;
     os::trusted_self(&exe, Path::new(os::HOST_BINARY), Path::new("/"), 0)?;
-    // A Linux server's two service users, made once (a Mac runs everything as the developer: nothing to make).
-    out.changes.extend(os::ensure_service_users()?);
-    let user = os::developer()?;
+    // A Linux server's two service users: checked first (an account someone else made by the same name is refused),
+    // made only after every read-only refusal below, so a refusal changes nothing at all. A Mac runs everything as the
+    // developer: nothing to check or make.
+    let users = os::plan_service_users()?;
+    // Who runs the services: on a server the `ekka` service user, which a first install has not made yet. Until it is
+    // made, only paths are read, and a server's paths never depend on it.
+    let known = os::existing_developer()?;
+    let pre = known.clone().unwrap_or_else(os::future_developer);
     let or = |given: &str, default: &str| if given.is_empty() { default.to_string() } else { given.to_string() };
-    let want = Want {
+    let mut want = Want {
         org: args.org.clone(),
-        uid: user.uid,
+        uid: pre.uid,
         env: args.env.clone(),
         profile: or(&args.profile, os::PROFILE),
         runtime: or(&args.runtime, os::RUNTIME),
     };
     want.check()?;
-    let identity_profile = identity_profile_path(args, &user)?;
-    let profile = Profile::load(&identity_profile)?;
-    if profile.org != want.org {
-        return Err(refused(format!(
-            "the identity profile is for organization {}, not --org {}; nothing was changed",
-            profile.org, want.org
-        )));
-    }
-    let l = Layout::system(user.uid, user.home.clone());
+    // An identity profile already there (the one named, or a server's own) must be for this organization. A first
+    // install on a server has none yet: its default (this organization, no registration) is written with the users.
+    let pre_profile = match existing_identity_profile(args, &pre)? {
+        Some(path) => {
+            let profile = Profile::load(&path)?;
+            if profile.org != want.org {
+                return Err(refused(format!(
+                    "the identity profile is for organization {}, not --org {}; nothing was changed",
+                    profile.org, want.org
+                )));
+            }
+            Some(profile)
+        }
+        None => None,
+    };
+    let l = Layout::system(pre.uid, pre.home.clone());
 
     println!("== the installation's binding");
     if let Some(b) = Binding::read(&l.binding())? {
+        if known.is_none() {
+            return Err(refused(format!(
+                "{} names an installation, but its service user is gone: this {} is half removed. Run sudo \
+                 ekka-desk-host uninstall --purge, then install; nothing was changed",
+                l.binding().display(),
+                os::MACHINE
+            )));
+        }
         b.check_same(&want)?;
         say(format!("bound to organization {} (installation {}): the same, continuing", b.org, b.installation_id));
     }
@@ -396,7 +436,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
         // A local adapter is checked here, read as root will read it, before anything changes; root hashes it again.
         Some(pin) if pins.adapter_local => {
             let path = PathBuf::from(&local.as_ref().and_then(|lb| lb.ekka_backend.as_ref()).expect("local").path);
-            let fd = crate::fsx::open_owned_path(&path, local_owner(&user))?;
+            let fd = crate::fsx::open_owned_path(&path, local_owner(&pre))?;
             release::verify_binary(pin, &crate::fsx::read_regular(fd, &pin.binary, 256 * 1024 * 1024)?)
                 .map_err(|e| refused(format!("the local adapter {}: {}", path.display(), e.reason)))?;
             say(format!("the backend adapter {}: {}", path.display(), local_build::LOUD));
@@ -462,7 +502,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
         _ => None,
     };
     // A registration that is not well-formed is no registration: the gateway is stopped and its trust removed.
-    let registration = match profile.registration.as_ref().map(Registration::from_answer) {
+    let registration = match pre_profile.as_ref().and_then(|p| p.registration.as_ref()).map(Registration::from_answer) {
         Some(Ok(r)) => Some(r),
         Some(Err(e)) => {
             out.pending.push(format!("the gateway: {}; it is stopped and its configuration removed", e.reason));
@@ -470,6 +510,16 @@ pub fn run(args: &Args) -> Result<Outcome> {
         }
         None => None,
     };
+
+    // Every read-only refusal has passed (the profile, binding, Enclave, ekka, Docker, the desk limits, the downloads
+    // and the images): from here on, install changes what root owns, first the service users.
+    out.changes.extend(os::apply_service_users(users)?);
+    let user = os::developer()?;
+    want.uid = user.uid;
+    // A first install's default identity profile (this organization, no registration), now that its owner exists.
+    // One already there was checked against --org above, before anything changed, and is not read again.
+    identity_profile_path(args, &user)?;
+    let l = Layout::system(user.uid, user.home.clone());
 
     println!("== what root owns");
     let dev = Owner { uid: user.uid, gid: user.gid };
@@ -709,11 +759,23 @@ pub fn run(args: &Args) -> Result<Outcome> {
         say(format!("a fresh {} runs on your Docker Desktop", meter::NAME));
     }
 
+    // What install wrote in the shared /etc folders, by the sha256 of the bytes it wrote: the adapter's copy of the
+    // baseline (the root step above wrote it, or found it already exactly so), and the backend file for people when
+    // it was published now. Purge removes such a file only while it still holds those bytes.
     #[cfg(target_os = "linux")]
-    match publish_person_backend(&l, &want.env, registration.as_ref().and_then(|r| r.verify(&binding).ok()).as_ref()) {
-        Ok(Some(c)) => out.changes.push(c),
-        Ok(None) => {}
-        Err(e) => out.pending.push(format!("the desk backend file for people on this server: {}", e.reason)),
+    {
+        let baseline = l.top.join(os::ADAPTER_BASELINE_DIR).join(crate::records::BASELINE);
+        let mut written = vec![(baseline, crate::util::sha256_hex(&crate::records::baseline_bytes()?))];
+        let gateway = registration.as_ref().and_then(|r| r.verify(&binding).ok());
+        match publish_person_backend(&l, &want.env, gateway.as_ref()) {
+            Ok(Some((sha, change))) => {
+                written.push((l.person_backend(), sha));
+                out.changes.extend(change);
+            }
+            Ok(None) => {}
+            Err(e) => out.pending.push(format!("the desk backend file for people on this server: {}", e.reason)),
+        }
+        os::record_installed_files(&written)?;
     }
 
     println!("== the gateway's one-time setup");
