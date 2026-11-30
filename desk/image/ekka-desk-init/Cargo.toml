@@ -1,0 +1,19 @@
+[package]
+name = "ekka-desk-init"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "A desk's main program: starts the desk's declared services and restarts only the one that fails"
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

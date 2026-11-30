@@ -12,6 +12,24 @@
 # and allowing node to reach Anthropic would allow every node process to. The
 # native binary connects as /usr/local/bin/claude, the path the desk's Claude
 # Code provider names.
+# ekka-desk-init, the desk's main program when a desk declares services, built here from
+# ekka-desk-init/ as one static program, so the desk image needs no Rust and no C library of its own for it. The
+# compiler image is pinned by digest like the base image, and the lock file pins every crate.
+FROM rust:1.92-bookworm@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 AS init
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY ekka-desk-init/ .
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) target=x86_64-unknown-linux-musl ;; \
+      arm64) target=aarch64-unknown-linux-musl ;; \
+      *) echo "no ekka-desk-init for processor type '$TARGETARCH': amd64 and arm64 only" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "$target"; \
+    cargo build --release --locked --target "$target"; \
+    cp "target/$target/release/ekka-desk-init" /ekka-desk-init
+
 # Node 24 LTS on Debian trixie, pinned by digest. Node 20 reached end of life in April
 # 2026, and bookworm's GLIBC 2.36 cannot start binaries built on current Ubuntu (APM 0.35.0 needs 2.38). A tag alone
 # is whatever was last pushed under it; the digest is the image we tested.
@@ -85,6 +103,11 @@ RUN chown root:root /usr/local/bin/ekka-git-credential && chmod 0755 /usr/local/
 # Disposable server checkouts permit unattended edits and ordinary Git commands.
 # On a desk, the OpenShell policy enforces filesystem and network access, including any push refusal.
 COPY managed-settings.json /etc/claude-code/managed-settings.json
+
+# The desk's starter for declared services, root-owned so the desk user cannot change the program that supervises
+# its services. EKKA's backend adapter names this path; a desk with no services never runs it.
+COPY --from=init /ekka-desk-init /usr/local/bin/ekka-desk-init
+RUN chown root:root /usr/local/bin/ekka-desk-init && chmod 0755 /usr/local/bin/ekka-desk-init
 
 # /sandbox itself is the default workspace; the Docker driver creates it and
 # owns it to the sandbox identity. The two folders under it are ours.
