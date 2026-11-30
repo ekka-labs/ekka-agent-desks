@@ -79,6 +79,20 @@ pub fn parse(arg: Option<&str>) -> Result<Vec<Service>, String> {
 mod tests {
     use super::*;
 
+    /// The argument the adapter sends, byte for byte (the adapter's tests pin
+    /// the same text): quotes, a backslash, shell characters and non-ASCII text
+    /// arrive as the program and arguments the desk file declared, untouched.
+    const ADAPTER_ARGUMENT: &str = r#"{"version":1,"services":[{"name":"x1","command":["/bin/sh","-c","echo \"a\\b\" 'c' $HOME é"],"restart":"always"}]}"#;
+
+    #[test]
+    fn the_adapters_argument_reads_as_its_exact_program_and_arguments() {
+        let l = parse(Some(ADAPTER_ARGUMENT)).unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].name, "x1");
+        assert_eq!(l[0].command, ["/bin/sh", "-c", r#"echo "a\b" 'c' $HOME é"#]);
+        assert_eq!(l[0].restart, Restart::Always);
+    }
+
     #[test]
     fn no_argument_means_no_services() {
         assert!(parse(None).unwrap().is_empty());
