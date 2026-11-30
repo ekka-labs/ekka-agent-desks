@@ -252,14 +252,20 @@ pub struct Owners {
     pub gateway: Owner,
 }
 
-/// The `ekka` program a Linux server runs for everyone: where install found it, its sha256 (what install verified:
-/// the signed release, or the local build's pin), and whose it may be (root, or the administrator who ran sudo).
+/// The `ekka` program a Linux server runs for everyone: its sha256 (what install verified: the signed release, or
+/// the local build's pin), and either the bytes install fetched and checked (EKKA's pinned release, held in memory,
+/// never written anywhere before root installs them) or where a local build is and whose it may be (root, or the
+/// administrator who ran sudo).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EkkaProgram {
     pub path: PathBuf,
     pub sha256: String,
     pub owner_uid: u32,
+    /// The pinned release's program, checked by install. Never serialized: a plan read back without it falls back
+    /// to `path`, which for a release names nothing, and is refused.
+    #[serde(skip)]
+    pub bytes: Option<Vec<u8>>,
 }
 
 /// Everything the root step needs from the developer's side. Root re-checks every value: it is input, not trust.
@@ -309,6 +315,13 @@ impl RootPlan {
     pub fn check(&self, pins: &Pins) -> Result<()> {
         if self.schema != PLAN_SCHEMA {
             return Err(refused(format!("the root plan is not {PLAN_SCHEMA}")));
+        }
+        // A Mac's root step installs no `ekka`: the developer's own is checked against EKKA's release and stays theirs.
+        // A plan from the developer's side that names one is refused before anything changes, never installed by root.
+        if cfg!(target_os = "macos") && self.ekka.is_some() {
+            return Err(refused(
+                "the root plan names an ekka to install; on a Mac root installs none. Nothing was changed",
+            ));
         }
         self.want.check()?;
         if let Some(r) = &self.resources {
@@ -410,7 +423,11 @@ fn ekka_program(ctx: &mut Ctx, bin: Option<&OwnedFd>, bin_path: &Path, e: &EkkaP
         ctx.note(format!("install {}", bin_path.join("ekka").display()));
         return Ok(());
     }
-    let bytes = fsx::read_regular(fsx::open_owned_path(&e.path, e.owner_uid)?, "ekka", MAX_PROGRAM)?;
+    let bytes = match &e.bytes {
+        // EKKA's pinned release, fetched and checked by install before anything changed: those same bytes.
+        Some(b) => b.clone(),
+        None => fsx::read_regular(fsx::open_owned_path(&e.path, e.owner_uid)?, "ekka", MAX_PROGRAM)?,
+    };
     let got = crate::util::sha256_hex(&bytes);
     if got != e.sha256 {
         return Err(refused(format!(
@@ -874,20 +891,18 @@ pub fn root_apply(
     rec.push(b'\n');
     ctx.file(rel.as_ref(), &rel_path, "release.json", &rec, 0o644, root)?;
     ctx.link(ofd.as_ref(), &opt, "current", &format!("releases/{release}"))?;
+    // A server's `ekka` for everyone: a root-owned link to the current release's program, and `ekka-desk-host` itself
+    // on root's PATH. Both under the layout's own root.
+    #[cfg(target_os = "linux")]
     if plan.ekka.is_some() {
-        // `ekka` for everyone on this server: a root-owned link to the current release's program.
-        let link = Path::new(crate::platform::os::EKKA_LINK);
-        let (parent, name) = (link.parent().expect("an absolute path"), "ekka");
+        let link = l.ekka_link();
+        let parent = link.parent().expect("an absolute path");
         let pfd = ctx.trusted_dir(top, parent, root.uid, 0o755)?;
-        ctx.link(pfd.as_ref(), parent, name, &l.current_bin("ekka").display().to_string())?;
-        // And on a server, `ekka-desk-host` itself on root's PATH.
-        #[cfg(target_os = "linux")]
-        {
-            let link = Path::new(crate::platform::os::HOST_LINK);
-            let parent = link.parent().expect("an absolute path");
-            let pfd = ctx.trusted_dir(top, parent, root.uid, 0o755)?;
-            ctx.link(pfd.as_ref(), parent, "ekka-desk-host", crate::platform::os::HOST_BINARY)?;
-        }
+        ctx.link(pfd.as_ref(), parent, "ekka", &l.current_bin("ekka").display().to_string())?;
+        let link = l.host_link();
+        let parent = link.parent().expect("an absolute path");
+        let pfd = ctx.trusted_dir(top, parent, root.uid, 0o755)?;
+        ctx.link(pfd.as_ref(), parent, "ekka-desk-host", crate::platform::os::HOST_BINARY)?;
     }
 
     // The records EKKA's desk commands build a grant from. The desk image only by a published, pinned digest.
@@ -1326,6 +1341,54 @@ pub(crate) mod tests {
         root_apply(&release_plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
         assert!(!r.layout.records().join(local_build::MARKER).exists());
         assert!(!r.layout.records().join(records::IMAGE).exists());
+    }
+
+    /// A Mac's root step never installs an `ekka` a plan names: the plan comes from the developer's side, and root
+    /// installing a program it names would put that program on everyone's PATH.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_root_step_refuses_a_plan_that_names_an_ekka() {
+        let r = rig();
+        let mut plan = r.plan.clone();
+        plan.ekka = Some(EkkaProgram {
+            path: PathBuf::from("/Users/someone/ekka"),
+            sha256: "a".repeat(64),
+            owner_uid: 501,
+            bytes: None,
+        });
+        let back: RootPlan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        let before = snapshot(r.dir.path());
+        let e = root_apply(&back, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("on a Mac root installs none"), "{e}");
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
+    }
+
+    /// EKKA's pinned `ekka`, fetched and checked by install, reaches root's step as bytes: those bytes are installed
+    /// and nothing on disk is read for them; bytes other than the ones install verified are refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pinned_ekka_is_installed_from_the_bytes_install_checked() {
+        let r = rig();
+        let mut program = crate::release::tests::native_header();
+        program.extend_from_slice(b" the rest of ekka");
+        let sha = crate::util::sha256_hex(&program);
+        let mut plan = r.plan.clone();
+        plan.ekka = Some(EkkaProgram {
+            path: PathBuf::from("/nonexistent/ekka"),
+            sha256: sha.clone(),
+            owner_uid: 0,
+            bytes: Some(program.clone()),
+        });
+        let mut other = plan.clone();
+        other.ekka.as_mut().unwrap().bytes = Some(b"not the ekka install checked".to_vec());
+        let e = root_apply(&other, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("hashes to"), "{e}");
+        root_apply(&plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let rel = r.layout.release_dir(&format!("{}-{}", r.pins.release_id(), &sha[..12]));
+        assert_eq!(std::fs::read(rel.join("bin/ekka")).unwrap(), program);
+        // A plan read back loses the bytes (never serialized), and a release's path names nothing: refused.
+        let back: RootPlan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        assert!(back.ekka.as_ref().unwrap().bytes.is_none());
     }
 
     #[test]

@@ -61,9 +61,11 @@ prints the command.
 **Why:** the server's Enclave is EKKA's own program, and every person on the server uses the same one.
 
 `ekka-desk-host` installs `ekka` into its release folder for the Enclave and links `/usr/local/bin/ekka` to it, so every
-person on the server has it. It never runs a program as root that it has not checked first, not even to ask its
-version. Until it fetches EKKA's signed `ekka` release itself, a Linux install takes `ekka` from a local build only
-(`--env dev`), checked by sha256 against `local-build.json`.
+person on the server has it. You do not install `ekka` first. It never runs a program as root that it has not checked
+first, not even to ask its version: it downloads the `ekka` release this `ekka-desk-host` release pins from get.ekka.ai,
+and installs it only when the archive matches the pin, EKKA's release manifest and EKKA's signature for exactly that
+version. A newer `ekka` comes with a newer `ekka-desk-host` release. A local build (`--env dev --local-build <dir>`) is
+checked by sha256 against `local-build.json` instead.
 
 ## 5. Install
 
@@ -171,4 +173,3 @@ Plainly, these are not part of this release on a Linux server:
 - **Backup and restore.**
 - **Project desks, private registries and the discovery window.**
 - **Moving a server installed with the old installer** to this one. Existing servers move later, one at a time.
-- **Fetching the signed `ekka` for you.** Until it does, a Linux install takes `ekka` from a local build (step 4).

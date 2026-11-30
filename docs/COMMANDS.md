@@ -12,7 +12,7 @@ It acts as root only from its root-owned copy, `/usr/local/libexec/ekka-desk-hos
 
 | Command | What it does |
 |---|---|
-| `sudo ekka-desk-host install --env <env> --org <organization id>` | Installs or updates everything on the server, then sets up EKKA's part with one sign-in. Safe to run again. `--no-setup` stops after the machine part. `--ekka <absolute path>` names the `ekka` program to install. |
+| `sudo ekka-desk-host install --env <env> --org <organization id>` | Installs or updates everything on the server, then sets up EKKA's part with one sign-in. Safe to run again. `--no-setup` stops after the machine part. `--ekka <absolute path>` names the `ekka` to use on a Mac; a Linux server installs the `ekka` release this host pins. |
 | `ekka-desk-host status [--json]` | What the server observes, with a reason for each failure. Any user. |
 | `ekka-desk-host doctor [--json]` | Status, plus live checks that change nothing. Any user. |
 | `sudo ekka-desk-host uninstall` | Stops and removes the services and programs. Keeps the Enclave, its keys, the gateway's state and every desk. |

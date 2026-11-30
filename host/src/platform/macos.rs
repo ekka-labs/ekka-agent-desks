@@ -37,9 +37,6 @@ pub const GATEWAY_DNS: &str = "host.docker.internal";
 pub const GATEWAY_HOST: &str = GATEWAY_DNS;
 /// OpenShell's supervisor network mode on a Mac: bridge, inside Docker Desktop's VM.
 pub const SUPERVISOR_NETWORK_MODE: &str = "bridge";
-/// Where a Linux server links `ekka` for everyone. A Mac never installs it (the developer's own `ekka` runs): the
-/// root plan never names one there.
-pub const EKKA_LINK: &str = "/usr/local/bin/ekka";
 /// Where the adapter reads the installation's baseline policy (`/etc/ekka-backend/baseline-policy.json`, compiled
 /// into ekka-backend), relative to `/` and without a link on the way.
 pub const ADAPTER_BASELINE_DIR: &str = "private/etc/ekka-backend";

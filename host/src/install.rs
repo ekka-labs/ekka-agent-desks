@@ -393,6 +393,15 @@ pub fn run(args: &Args) -> Result<Outcome> {
     for line in local.iter().flat_map(LocalBuild::lines) {
         println!("   {line}");
     }
+    // On a Linux server the ekka is the release this host pins, or a dev local build: never a program named here.
+    if cfg!(target_os = "linux") && args.ekka.is_some() {
+        return Err(refused(
+            "on a Linux server install places the ekka release this host pins (or a dev local build); --ekka names \
+             the ekka of a Mac. Nothing was changed",
+        ));
+    }
+    // EKKA's pinned release, as install fetched and checked it: kept in memory and handed to root's step.
+    let mut ekka_bytes: Option<Vec<u8>> = None;
     let ekka = match local.as_ref().and_then(|lb| lb.ekka.as_ref()) {
         Some(p) => {
             if args.ekka.as_deref().is_some_and(|e| e != Path::new(&p.path)) {
@@ -401,6 +410,26 @@ pub fn run(args: &Args) -> Result<Outcome> {
             let v = crate::ekka::verify_local(Path::new(&p.path), &p.sha256)?;
             say(format!("the Enclave runs {}: ekka {}, {}", v.path.display(), v.version, local_build::LOUD));
             v
+        }
+        // A Linux server: root never runs a program to learn its version. It installs the ekka release this host
+        // pins, fetched and checked before anything runs it, staged where root reads and hashes it again (`apply`).
+        None if cfg!(target_os = "linux") => {
+            let pin = Pins::embedded()?.ekka.ok_or_else(|| {
+                refused("this ekka-desk-host release pins no ekka for this server; nothing was changed")
+            })?;
+            let (version, bytes) = crate::ekka::fetch_pinned(
+                &pin,
+                &crate::ekka::PublicRelease,
+                &crate::sigstore::Trust::embedded()?,
+                &crate::sigstore::PublicRekor,
+            )?;
+            say(format!(
+                "ekka {version}: EKKA's signed release, its archive matching this host's pin and EKKA's signature, \
+                 checked before anything ran it"
+            ));
+            let sha256 = crate::util::sha256_hex(&bytes);
+            ekka_bytes = Some(bytes);
+            crate::ekka::Verified { path: l.current_bin("ekka"), version, sha256 }
         }
         None => {
             let v = crate::ekka::verify(
@@ -547,7 +576,8 @@ pub fn run(args: &Args) -> Result<Outcome> {
     let ekka_program = cfg!(target_os = "linux").then(|| apply::EkkaProgram {
         path: ekka.clone(),
         sha256: ekka_sha256.clone(),
-        owner_uid: local_owner(&user),
+        owner_uid: if ekka_bytes.is_some() { 0 } else { local_owner(&user) },
+        bytes: ekka_bytes.clone(),
     });
     let plan = RootPlan {
         schema: PLAN_SCHEMA.into(),

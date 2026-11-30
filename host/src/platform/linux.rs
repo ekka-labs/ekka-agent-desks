@@ -163,6 +163,14 @@ impl Layout {
     pub fn current_bin(&self, name: &str) -> PathBuf {
         self.opt().join("current/bin").join(name)
     }
+    /// The public `ekka` link every person runs (`EKKA_LINK`), under this layout's root.
+    pub fn ekka_link(&self) -> PathBuf {
+        self.top.join(EKKA_LINK.trim_start_matches('/'))
+    }
+    /// `ekka-desk-host` on root's PATH (`HOST_LINK`), under this layout's root.
+    pub fn host_link(&self) -> PathBuf {
+        self.top.join(HOST_LINK.trim_start_matches('/'))
+    }
     pub fn records(&self) -> PathBuf {
         self.top.join(crate::records::RECORDS_DIR.trim_start_matches('/'))
     }
