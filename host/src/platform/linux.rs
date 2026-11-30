@@ -351,12 +351,22 @@ fn login_possible(name: &str, a: &Seen) -> Result<Option<String>> {
 #[serde(deny_unknown_fields)]
 pub struct Installed {
     #[serde(default)]
-    pub accounts: std::collections::BTreeMap<String, (u32, u32)>,
+    pub accounts: std::collections::BTreeMap<String, Made>,
     /// The accounts install was about to make when it wrote this record, each with the mark it gives it.
     #[serde(default)]
     pub making: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub files: std::collections::BTreeMap<String, String>,
+}
+
+/// An account install made: its uid and gid, and the mark it gave the account as its comment. All three must still
+/// match for the account to be install's.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Made {
+    pub uid: u32,
+    pub gid: u32,
+    pub mark: String,
 }
 
 fn lower_hex(h: &str, len: usize) -> bool {
@@ -368,7 +378,9 @@ impl Installed {
     /// never uid or gid 0, each mark 32 hex digits, and only absolute paths, each with a sha256.
     fn wrong(&self) -> Option<String> {
         let ours = |n: &str| n == SERVICE_USER || n == GATEWAY_USER;
-        if let Some((n, _)) = self.accounts.iter().find(|(n, ids)| !ours(n) || ids.0 == 0 || ids.1 == 0) {
+        if let Some((n, _)) =
+            self.accounts.iter().find(|(n, m)| !ours(n) || m.uid == 0 || m.gid == 0 || !lower_hex(&m.mark, 32))
+        {
             return Some(format!("its entry for the account {n} is not one install makes"));
         }
         if let Some((n, _)) = self.making.iter().find(|(n, mark)| !ours(n) || !lower_hex(mark, 32)) {
@@ -497,10 +509,14 @@ impl Account {
 pub fn classify(name: &str, found: Option<&Seen>, rec: &Installed) -> Account {
     let Some(a) = found else { return Account::Missing };
     match rec.accounts.get(name) {
-        Some(&ids) if ids == (a.uid, a.gid) => Account::Installers,
-        Some(&(u, g)) => {
-            Account::Stranger(format!("it is uid {} gid {}, not the uid {u} gid {g} install made", a.uid, a.gid))
+        Some(m) if (m.uid, m.gid) == (a.uid, a.gid) && a.comment == account_comment(&m.mark) => Account::Installers,
+        Some(m) if (m.uid, m.gid) == (a.uid, a.gid) => {
+            Account::Stranger("it has install's uid and gid but not the mark install gave it".into())
         }
+        Some(m) => Account::Stranger(format!(
+            "it is uid {} gid {}, not the uid {} gid {} install made",
+            a.uid, a.gid, m.uid, m.gid
+        )),
         None => match rec.making.get(name) {
             Some(mark) if a.comment == account_comment(mark) => Account::Unrecorded,
             Some(_) => Account::Stranger("install was making one by this name, and this is not it".into()),
@@ -585,11 +601,15 @@ fn check_still_as_made(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Records the service user `name` as install's, by the uid and gid it has now.
+/// Records the service user `name` as install's, by the uid and gid it has now and the mark install gave it, which
+/// the record keeps for as long as the account is install's.
 fn record_account(rec: &mut Installed, name: &str) -> Result<()> {
     let a = seen(name)?.ok_or_else(|| failed(format!("the service user {name} cannot be found")))?;
-    rec.accounts.insert(name.to_string(), (a.uid, a.gid));
-    rec.making.remove(name);
+    let mark = rec.making.remove(name).ok_or_else(|| failed(format!("install was not making {name}")))?;
+    if a.comment != account_comment(&mark) {
+        return Err(refused(format!("the account {name} does not carry the mark install gave it")));
+    }
+    rec.accounts.insert(name.to_string(), Made { uid: a.uid, gid: a.gid, mark });
     write_installed(rec)
 }
 
@@ -609,14 +629,19 @@ pub fn apply_service_users(plan: UsersPlan) -> Result<Vec<String>> {
     require_root()?;
     let mut changes = Vec::new();
     let mut rec = read_installed()?;
-    for (name, home, g) in plan.make {
-        if g == GroupFor::Replace {
-            // Install's own group, left by a purge or `userdel`: removed and made fresh with its user. `groupdel`
-            // refuses while it is any account's primary group, so it never takes a group someone else depends on.
-            run_root("groupdel", &[name], &format!("removing the group {name} an earlier install left"))?;
+    // Install's own leftover groups go first, before any account is made: `groupdel` refuses while a group is any
+    // account's primary group, and that refusal must come before anything else changes.
+    for (name, _, g) in &plan.make {
+        if *g == GroupFor::Replace {
+            run_root("groupdel", &[*name], &format!("removing the group {name} an earlier install left"))?;
             changes.push(format!("removed the group {name} an earlier install left, to make it again"));
         }
+    }
+    for (name, home, _) in plan.make {
+        // The intent, in one write that also retires any earlier account install made by this name: from here on
+        // only the new mark can make an account by this name install's.
         let mark = new_mark()?;
+        rec.accounts.remove(name);
         rec.making.insert(name.to_string(), mark.clone());
         write_installed(&rec)?;
         let home = home.display().to_string();
@@ -687,14 +712,22 @@ pub enum GroupFor {
 /// Enclave's interceptor socket (`ekka-gateway`) or own the Enclave's files (`ekka`), so it is never reused: install's
 /// own is made fresh, and anyone else's is refused.
 pub fn group_for(name: &str, existing: Option<(u32, Vec<String>)>, rec: &Installed) -> GroupFor {
-    let Some((gid, _)) = existing else {
+    let Some((gid, members)) = existing else {
         return GroupFor::New;
     };
-    if rec.accounts.get(name).map(|ids| ids.1) != Some(gid) {
+    if rec.accounts.get(name).map(|m| m.gid) != Some(gid) {
         return GroupFor::Refuse(format!(
             "a group {name} exists (gid {gid}) that install has no record of making; it would give the desk \
              services' access, so it is not used. Remove it (sudo groupdel {name}), then run install again; nothing \
              was changed"
+        ));
+    }
+    let strangers = group_strangers(name, &members);
+    if !strangers.is_empty() {
+        return GroupFor::Refuse(format!(
+            "the group {name} an earlier install made holds {}, who may not be in it. Remove them (sudo gpasswd \
+             --delete <user> {name}) or the group (sudo groupdel {name}), then run install again; nothing was changed",
+            strangers.join(", ")
         ));
     }
     GroupFor::Replace
@@ -1083,10 +1116,14 @@ mod tests {
     #[test]
     fn a_leftover_group_is_made_fresh_only_when_install_s_record_says_it_made_it() {
         let mut rec = Installed::default();
-        rec.accounts.insert("ekka-gateway".into(), (987, 987));
+        rec.accounts.insert("ekka-gateway".into(), Made { uid: 987, gid: 987, mark: "c".repeat(32) });
         assert_eq!(group_for("ekka-gateway", None, &rec), GroupFor::New);
         assert_eq!(group_for("ekka-gateway", Some((987, vec![])), &rec), GroupFor::Replace);
-        assert_eq!(group_for("ekka-gateway", Some((987, vec!["mallory".into()])), &rec), GroupFor::Replace);
+        assert_eq!(group_for("ekka-gateway", Some((987, vec!["ekka".into()])), &rec), GroupFor::Replace);
+        let GroupFor::Refuse(why) = group_for("ekka-gateway", Some((987, vec!["mallory".into()])), &rec) else {
+            panic!("a leftover group listing someone who may not be in it is refused")
+        };
+        assert!(why.contains("mallory") && why.contains("nothing was changed"), "{why}");
         let GroupFor::Refuse(why) = group_for("ekka", Some((986, vec![])), &rec) else {
             panic!("a group install has no record of is refused")
         };
@@ -1214,8 +1251,13 @@ mod tests {
         assert_eq!(classify("ekka", None, &rec), Account::Missing);
         let Account::Stranger(why) = classify("ekka", Some(&seen(997, 997, "")), &rec) else { panic!("no record") };
         assert!(why.contains("no record"), "{why}");
-        rec.accounts.insert("ekka".into(), (997, 997));
-        assert_eq!(classify("ekka", Some(&seen(997, 997, "")), &rec), Account::Installers);
+        let ekka_mark = "c".repeat(32);
+        rec.accounts.insert("ekka".into(), Made { uid: 997, gid: 997, mark: ekka_mark.clone() });
+        assert_eq!(classify("ekka", Some(&seen(997, 997, &account_comment(&ekka_mark))), &rec), Account::Installers);
+        let Account::Stranger(why) = classify("ekka", Some(&seen(997, 997, "")), &rec) else {
+            panic!("the same ids without install's mark: a recycled uid and gid, not install's account")
+        };
+        assert!(why.contains("not the mark"), "{why}");
         let Account::Stranger(why) = classify("ekka", Some(&seen(997, 1000, "")), &rec) else { panic!("another gid") };
         assert!(why.contains("gid 1000") && why.contains("gid 997 install made"), "{why}");
         assert!(matches!(classify("ekka", Some(&seen(2000, 997, "")), &rec), Account::Stranger(_)), "another uid");
@@ -1254,20 +1296,22 @@ mod tests {
         let sha = "a".repeat(64);
         let mark = "b".repeat(32);
         let good = format!(
-            r#"{{"accounts":{{"ekka":[997,997]}},"making":{{"ekka-gateway":"{mark}"}},"files":{{"/etc/x.json":"{sha}"}}}}"#
+            r#"{{"accounts":{{"ekka":{{"uid":997,"gid":997,"mark":"{mark}"}}}},"making":{{"ekka-gateway":"{mark}"}},"files":{{"/etc/x.json":"{sha}"}}}}"#
         );
         put(&good, 0o600);
         let rec = read_installed_in(&dir, t.path(), uid).unwrap().unwrap();
-        assert_eq!(rec.accounts["ekka"], (997, 997));
+        assert_eq!(rec.accounts["ekka"], Made { uid: 997, gid: 997, mark: mark.clone() });
         assert!(rec.making["ekka-gateway"] == mark && rec.files["/etc/x.json"] == sha);
         for mode in [0o640, 0o620, 0o604, 0o602, 0o700] {
             put(&good, mode);
             assert!(read_installed_in(&dir, t.path(), uid).is_err(), "mode {mode:o} is refused");
         }
         let wrong = [
-            r#"{"accounts":{"root":[997,997]}}"#.to_string(),
-            r#"{"accounts":{"ekka":[0,997]}}"#.to_string(),
-            r#"{"accounts":{"ekka-gateway":[998,0]}}"#.to_string(),
+            format!(r#"{{"accounts":{{"root":{{"uid":997,"gid":997,"mark":"{mark}"}}}}}}"#),
+            format!(r#"{{"accounts":{{"ekka":{{"uid":0,"gid":997,"mark":"{mark}"}}}}}}"#),
+            format!(r#"{{"accounts":{{"ekka-gateway":{{"uid":998,"gid":0,"mark":"{mark}"}}}}}}"#),
+            r#"{"accounts":{"ekka":{"uid":997,"gid":997,"mark":"short"}}}"#.to_string(),
+            r#"{"accounts":{"ekka":[997,997]}}"#.to_string(),
             format!(r#"{{"making":{{"mallory":"{mark}"}}}}"#),
             r#"{"making":{"ekka":"not-a-mark"}}"#.to_string(),
             r#"{"making":["ekka"]}"#.to_string(),

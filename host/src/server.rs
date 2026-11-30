@@ -395,7 +395,7 @@ fn purge_plan(l: &Layout) -> Result<PurgePlan> {
         let account = os::check_ours(user, &rec)?;
         // An account an install made but had not recorded yet: its group is the gid it has now.
         let gid = match (&account, rec.accounts.get(user)) {
-            (_, Some(&(_, gid))) => Some(gid),
+            (_, Some(made)) => Some(made.gid),
             (os::Account::Unrecorded, None) => os::seen(user)?.map(|a| a.gid),
             _ => None,
         };
@@ -449,9 +449,8 @@ fn remove_our_link(link: &Path, target: &Path, done: &mut Vec<String>) -> Result
 
 /// Removes the named files install wrote in a shared folder, each only while it still holds exactly the bytes
 /// install recorded writing, then the folder only when nothing else is left in it. The folder is reached only
-/// through folders `owner` owns that nobody else can write. Each file is first moved aside, atomically and never
-/// over another, to purge's own name for it in the same folder, so the bytes judged are the bytes removed: a file
-/// that differs is moved back. A file a purge that stopped left aside is moved back first.
+/// through folders `owner` owns that nobody else can write, so nobody but its owner can change a file between the
+/// read that judges it and its removal. A file is read through a descriptor opened without following a link.
 fn remove_our_files(
     dir: &Path,
     top: &Path,
@@ -460,31 +459,19 @@ fn remove_our_files(
     rec: &os::Installed,
     done: &mut Vec<String>,
 ) -> Result<()> {
-    use rustix::fs::{renameat_with, statat, unlinkat, AtFlags, FileType, RenameFlags};
+    use rustix::fs::{statat, unlinkat, AtFlags, FileType};
     use rustix::io::Errno;
     let dfd = match crate::fsx::walk_trusted(dir, top, owner, None)? {
         crate::fsx::Walk::Found(fd, _) => fd,
         crate::fsx::Walk::Missing(_) => return Ok(()),
     };
-    let there = |name: &str| match statat(&dfd, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => Ok(Some(st)),
-        Err(Errno::NOENT) => Ok(None),
-        Err(e) => Err(failed(format!("reading {}: {e}", dir.join(name).display()))),
-    };
     for name in names {
         let p = dir.join(name);
-        let aside = format!(".{name}.ekka-desk-host-purge");
-        if there(&aside)?.is_some() {
-            match renameat_with(&dfd, aside.as_str(), &dfd, *name, RenameFlags::NOREPLACE) {
-                Ok(()) => done.push(format!("moved {} back, where a purge that stopped had left it", p.display())),
-                Err(Errno::EXIST) => {
-                    done.push(format!("kept {} and {}: a purge that stopped left one aside", p.display(), aside));
-                    continue;
-                }
-                Err(e) => return Err(failed(format!("moving {} back: {e}", p.display()))),
-            }
-        }
-        let Some(st) = there(name)? else { continue };
+        let st = match statat(&dfd, *name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => continue,
+            Err(e) => return Err(failed(format!("reading {}: {e}", p.display()))),
+        };
         let Some(want) = rec.files.get(&p.display().to_string()) else {
             done.push(format!("kept {}: install has no record of writing it", p.display()));
             continue;
@@ -493,33 +480,17 @@ fn remove_our_files(
             done.push(format!("kept {}: it is not a regular file, so not what install wrote", p.display()));
             continue;
         }
-        match renameat_with(&dfd, *name, &dfd, aside.as_str(), RenameFlags::NOREPLACE) {
-            Ok(()) => {}
-            Err(Errno::NOENT) => continue,
-            Err(Errno::EXIST) => {
-                done.push(format!("kept {}: {aside} appeared while purge ran", p.display()));
-                continue;
-            }
-            Err(e) => return Err(failed(format!("moving {} aside: {e}", p.display()))),
-        }
-        let same = crate::fsx::open_file_at(&dfd, &aside)
+        let same = crate::fsx::open_file_at(&dfd, name)
             .ok()
             .flatten()
-            .and_then(|fd| crate::fsx::read_regular(fd, &aside, 16 << 20).ok())
+            .and_then(|fd| crate::fsx::read_regular(fd, name, 16 << 20).ok())
             .is_some_and(|bytes| crate::util::sha256_hex(&bytes) == *want);
-        if same {
-            unlinkat(&dfd, aside.as_str(), AtFlags::empty())
-                .map_err(|e| failed(format!("removing {}: {e}", p.display())))?;
-            done.push(format!("removed {}", p.display()));
-        } else if renameat_with(&dfd, aside.as_str(), &dfd, *name, RenameFlags::NOREPLACE).is_ok() {
+        if !same {
             done.push(format!("kept {}: it is not what install wrote (changed since)", p.display()));
-        } else {
-            done.push(format!(
-                "kept {} as {}: it is not what install wrote, and a new {name} appeared meanwhile",
-                p.display(),
-                dir.join(&aside).display()
-            ));
+            continue;
         }
+        unlinkat(&dfd, *name, AtFlags::empty()).map_err(|e| failed(format!("removing {}: {e}", p.display())))?;
+        done.push(format!("removed {}", p.display()));
     }
     let left = std::fs::read_dir(dir).map_err(|e| failed(format!("reading {}: {e}", dir.display())))?.count();
     if left == 0 {
@@ -578,7 +549,6 @@ mod tests {
         recorded(&mut rec, &replaced.join("backend.json"), b"{}");
         remove_our_files(&replaced, top, uid, &["backend.json"], &rec, &mut done).unwrap();
         assert_eq!(std::fs::read(replaced.join("backend.json")).unwrap(), b"{\"theirs\":true}", "{done:?}");
-        assert_eq!(std::fs::read_dir(&replaced).unwrap().count(), 1, "nothing is left aside: {done:?}");
 
         // A file install has no record of writing is kept; so is a link by that name, whatever it points to.
         let unrecorded = folder("unrecorded");
@@ -597,18 +567,6 @@ mod tests {
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(remove_our_files(&open, top, uid, &["backend.json"], &rec, &mut done).is_err());
         assert!(open.join("backend.json").exists());
-
-        // A file a purge that stopped left aside goes back first, and is then judged like any other.
-        let stopped = folder("stopped");
-        std::fs::write(stopped.join(".backend.json.ekka-desk-host-purge"), b"{\"theirs\":true}").unwrap();
-        recorded(&mut rec, &stopped.join("backend.json"), b"{}");
-        remove_our_files(&stopped, top, uid, &["backend.json"], &rec, &mut done).unwrap();
-        assert_eq!(std::fs::read(stopped.join("backend.json")).unwrap(), b"{\"theirs\":true}", "{done:?}");
-        assert_eq!(std::fs::read_dir(&stopped).unwrap().count(), 1, "nothing left aside: {done:?}");
-        // Both there: neither is touched.
-        std::fs::write(stopped.join(".backend.json.ekka-desk-host-purge"), b"{}").unwrap();
-        remove_our_files(&stopped, top, uid, &["backend.json"], &rec, &mut done).unwrap();
-        assert_eq!(std::fs::read_dir(&stopped).unwrap().count(), 2, "{done:?}");
 
         let alone = folder("ekka-desk-host");
         std::fs::write(alone.join("backend.json"), b"{}").unwrap();
