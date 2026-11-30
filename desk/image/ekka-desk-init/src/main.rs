@@ -15,15 +15,22 @@
 //!     run together;
 //!   - with no services it waits quietly for a stop;
 //!   - never runs a service as anyone but itself (OpenShell starts it as the desk user).
-//! It writes one line per event to stderr, which the desk's supervisor keeps. It records nothing anywhere else.
+//!
+//! It writes one line per event to stderr, which the desk's supervisor keeps, and keeps the service state snapshot
+//! (state.rs, documented in STATE.md) current at /tmp/ekka-desk-init/state.json. `ekka-desk-init --state` prints
+//! that snapshot and does nothing else.
 
 mod manifest;
 mod services;
+mod state;
 
 use std::time::{Duration, Instant};
 
 fn main() {
     let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("--state") {
+        std::process::exit(print_state());
+    }
     let list = match manifest::parse(arg.as_deref()) {
         Ok(list) => list,
         Err(why) => {
@@ -32,10 +39,12 @@ fn main() {
         }
     };
     let signals = services::block_signals();
-    let mut desk = services::Desk::new(list);
+    let mut desk = services::Desk::new(list, state::Publisher::new(state::DIR));
     desk.start_all(Instant::now());
     loop {
-        let timeout = desk.next_wake(Instant::now()).unwrap_or(Duration::from_secs(3600));
+        let timeout = desk
+            .next_wake(Instant::now())
+            .unwrap_or(Duration::from_secs(3600));
         match services::wait_signal(&signals, timeout) {
             Some(libc::SIGCHLD) => desk.reap(Instant::now()),
             Some(libc::SIGTERM) | Some(libc::SIGINT) => {
@@ -45,5 +54,28 @@ fn main() {
             _ => {}
         }
         desk.restart_due(Instant::now());
+        desk.publish_if_behind();
+    }
+}
+
+/// `--state`: the snapshot on stdout and exit 0; why not on stderr and exit 3 (none yet) or 4 (refused).
+fn print_state() -> i32 {
+    use std::io::Write;
+    match state::read(std::path::Path::new(state::DIR)) {
+        Ok(body) => {
+            let mut out = std::io::stdout().lock();
+            if out.write_all(&body).and_then(|()| out.flush()).is_err() {
+                return 4;
+            }
+            0
+        }
+        Err(why) => {
+            eprintln!("ekka-desk-init: {why}");
+            if why == "no service state yet" {
+                3
+            } else {
+                4
+            }
+        }
     }
 }

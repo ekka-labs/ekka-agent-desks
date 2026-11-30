@@ -38,18 +38,25 @@ fn plain_name(s: &str) -> bool {
     let b = s.as_bytes();
     (1..=40).contains(&b.len())
         && b[0].is_ascii_lowercase()
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 /// The checked service list. No argument at all means no services.
 pub fn parse(arg: Option<&str>) -> Result<Vec<Service>, String> {
-    let Some(text) = arg else { return Ok(Vec::new()) };
+    let Some(text) = arg else {
+        return Ok(Vec::new());
+    };
     if text.len() > MAX_BYTES {
         return Err(format!("the service list is larger than {MAX_BYTES} bytes"));
     }
-    let m: Manifest = serde_json::from_str(text).map_err(|e| format!("the service list is not valid: {e}"))?;
+    let m: Manifest =
+        serde_json::from_str(text).map_err(|e| format!("the service list is not valid: {e}"))?;
     if m.version != 1 {
-        return Err(format!("service list version {} is not known (1 is)", m.version));
+        return Err(format!(
+            "service list version {} is not known (1 is)",
+            m.version
+        ));
     }
     if m.services.len() > MAX_SERVICES {
         return Err(format!("at most {MAX_SERVICES} services"));
@@ -57,7 +64,10 @@ pub fn parse(arg: Option<&str>) -> Result<Vec<Service>, String> {
     let mut seen = std::collections::BTreeSet::new();
     for s in &m.services {
         if !plain_name(&s.name) {
-            return Err(format!("'{}' is not a service name (lowercase letters, digits and '-')", s.name));
+            return Err(format!(
+                "'{}' is not a service name (lowercase letters, digits and '-')",
+                s.name
+            ));
         }
         if !seen.insert(s.name.clone()) {
             return Err(format!("service '{}' is declared twice", s.name));
@@ -66,10 +76,16 @@ pub fn parse(arg: Option<&str>) -> Result<Vec<Service>, String> {
             return Err(format!("service '{}' has no command", s.name));
         };
         if !program.starts_with('/') {
-            return Err(format!("service '{}': the program must be an absolute path (no shell, no PATH lookup)", s.name));
+            return Err(format!(
+                "service '{}': the program must be an absolute path (no shell, no PATH lookup)",
+                s.name
+            ));
         }
         if s.command.len() > 32 || s.command.iter().any(|a| a.len() > 1024 || a.contains('\0')) {
-            return Err(format!("service '{}': at most 32 arguments, each at most 1024 bytes", s.name));
+            return Err(format!(
+                "service '{}': at most 32 arguments, each at most 1024 bytes",
+                s.name
+            ));
         }
     }
     Ok(m.services)
