@@ -132,6 +132,20 @@ fn clear_pending(marker: &Path, confirmed: &RestartPending, uid: u32) -> Result<
     }
 }
 
+/// What install says when the pinned desk image is in Docker: on this machine (a Mac or a server), never another's.
+fn pinned_image_line(image: &str, id: &str) -> String {
+    format!("the desk image {image} is the pinned one, {id} to Docker on this {}", os::MACHINE)
+}
+
+/// What install leaves pending when no published desk image is pinned for this kind of machine.
+fn no_pinned_image_line() -> String {
+    let m = os::MACHINE;
+    format!(
+        "desks: no published desk image is pinned for a {m} yet, so no desk-image record is written and desks wait \
+         (closed). An image built on this {m} is never recorded"
+    )
+}
+
 /// What status, doctor and install say about desk limits on a developer's Mac.
 pub fn no_desk_limits(vm: Option<(u64, u64)>) -> String {
     let size = match vm {
@@ -478,15 +492,11 @@ pub fn run(args: &Args) -> Result<Outcome> {
             let img = docker.image(&pin.image)?.ok_or_else(|| failed(format!("Docker does not have {}", pin.image)))?;
             // Its id (the index digest or the pinned config digest), its RepoDigests and its platform.
             let id = pin.check_pulled(&img)?;
-            say(format!("the desk image {} is the pinned one, {id} to Docker on this Mac", pin.image));
+            say(pinned_image_line(&pin.image, &id));
             Some(id)
         }
         (None, None) => {
-            out.pending.push(
-                "desks: no published desk image is pinned for a Mac yet, so no desk-image record is written and desks \
-             wait (closed). An image built on this Mac is never recorded"
-                    .into(),
-            );
+            out.pending.push(no_pinned_image_line());
             None
         }
     };
@@ -866,6 +876,18 @@ fn write_executor_record(path: &Path, digest: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Install speaks of the machine it runs on: a server is never told about "this Mac".
+    #[test]
+    fn install_names_the_machine_it_runs_on() {
+        let lines = [pinned_image_line("ghcr.io/ekka-labs/ekka-desk@sha256:00", "sha256:00"), no_pinned_image_line()];
+        for line in &lines {
+            #[cfg(target_os = "linux")]
+            assert!(line.contains("this server") && !line.contains("Mac"), "{line}");
+            #[cfg(target_os = "macos")]
+            assert!(line.contains("this Mac") && !line.contains("server"), "{line}");
+        }
+    }
 
     #[test]
     fn the_enclave_is_restarted_only_when_its_executor_settings_changed() {
