@@ -1908,6 +1908,8 @@ pub(crate) mod tests {
 
     /// As root (CI runs this with sudo; never on a developer's Mac): what root writes, the developer who ran
     /// sudo cannot replace, and the CA key is root's alone. Each attempt is a real program run as that developer.
+    /// The Mac's layout (the developer's own gateway, /private/tmp), so it is built on a Mac only.
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "needs root: CI runs it with sudo"]
     fn root_a_developer_cannot_replace_a_record_nor_read_the_ca_key() {
