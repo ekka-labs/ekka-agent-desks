@@ -533,7 +533,7 @@ pub fn check_ours(name: &str, rec: &Installed) -> Result<Account> {
 /// What install will do to the two service users, decided before anything changes.
 #[derive(Debug, Default)]
 pub struct UsersPlan {
-    make: Vec<(&'static str, PathBuf, GroupFor)>,
+    make: Vec<(&'static str, PathBuf)>,
     record: Vec<&'static str>,
 }
 
@@ -564,7 +564,7 @@ pub fn plan_service_users() -> Result<UsersPlan> {
             }
             Account::Missing => match group_for(name, group_by_name(name)?, &rec) {
                 GroupFor::Refuse(why) => return Err(refused(why)),
-                g => plan.make.push((name, service_home(name), g)),
+                GroupFor::New => plan.make.push((name, service_home(name))),
             },
             Account::Installers | Account::Unrecorded => {
                 check_still_as_made(name)?;
@@ -629,15 +629,7 @@ pub fn apply_service_users(plan: UsersPlan) -> Result<Vec<String>> {
     require_root()?;
     let mut changes = Vec::new();
     let mut rec = read_installed()?;
-    // Install's own leftover groups go first, before any account is made: `groupdel` refuses while a group is any
-    // account's primary group, and that refusal must come before anything else changes.
-    for (name, _, g) in &plan.make {
-        if *g == GroupFor::Replace {
-            run_root("groupdel", &[*name], &format!("removing the group {name} an earlier install left"))?;
-            changes.push(format!("removed the group {name} an earlier install left, to make it again"));
-        }
-    }
-    for (name, home, _) in plan.make {
+    for (name, home) in plan.make {
         // The intent, in one write that also retires any earlier account install made by this name: from here on
         // only the new mark can make an account by this name install's.
         let mark = new_mark()?;
@@ -702,35 +694,30 @@ pub fn apply_service_users(plan: UsersPlan) -> Result<Vec<String>> {
 pub enum GroupFor {
     /// No group of that name: `useradd --user-group` makes it.
     New,
-    /// The group an earlier install made (its gid is in install's record), left behind: removed and made fresh.
-    Replace,
-    /// A group of that name install did not make: refused, nothing changed.
+    /// A group of that name is already there: refused, nothing changed.
     Refuse(String),
 }
 
 /// What install does about an existing group named like a missing service user. It is the group that may reach the
-/// Enclave's interceptor socket (`ekka-gateway`) or own the Enclave's files (`ekka`), so it is never reused: install's
-/// own is made fresh, and anyone else's is refused.
+/// Enclave's interceptor socket (`ekka-gateway`) or own the Enclave's files (`ekka`), so it is never reused, and
+/// install changes nothing to get rid of it: an earlier install's (its gid in the record) is left by a stopped purge
+/// or a `userdel` by hand, and the refusal names the command that removes it; anyone else's is refused as theirs.
 pub fn group_for(name: &str, existing: Option<(u32, Vec<String>)>, rec: &Installed) -> GroupFor {
-    let Some((gid, members)) = existing else {
+    let Some((gid, _)) = existing else {
         return GroupFor::New;
     };
-    if rec.accounts.get(name).map(|m| m.gid) != Some(gid) {
+    if rec.accounts.get(name).map(|m| m.gid) == Some(gid) {
         return GroupFor::Refuse(format!(
-            "a group {name} exists (gid {gid}) that install has no record of making; it would give the desk \
-             services' access, so it is not used. Remove it (sudo groupdel {name}), then run install again; nothing \
-             was changed"
+            "the group {name} (gid {gid}) an earlier install made is still here without its account. Finish \
+             removing that install (sudo ekka-desk-host uninstall --purge), or remove the group (sudo groupdel \
+             {name}), then run install again; nothing was changed"
         ));
     }
-    let strangers = group_strangers(name, &members);
-    if !strangers.is_empty() {
-        return GroupFor::Refuse(format!(
-            "the group {name} an earlier install made holds {}, who may not be in it. Remove them (sudo gpasswd \
-             --delete <user> {name}) or the group (sudo groupdel {name}), then run install again; nothing was changed",
-            strangers.join(", ")
-        ));
-    }
-    GroupFor::Replace
+    GroupFor::Refuse(format!(
+        "a group {name} exists (gid {gid}) that install has no record of making; it would give the desk services' \
+         access, so it is not used. Remove or rename it (sudo groupdel {name}), then run install again; nothing was \
+         changed"
+    ))
 }
 
 /// The `ekka` service user: the "developer" of the Mac's design, whose services these are. Root runs install; the
@@ -1110,27 +1097,24 @@ pub fn trusted_self(exe: &Path, fixed: &Path, top: &Path, owner: u32) -> Result<
 #[cfg(test)]
 mod tests {
 
-    /// A purge used to leave `ekka-gateway` behind (measured on a server: `useradd: group ekka-gateway exists`).
-    /// A leftover group is never reused: install's own (by its record) is removed and made fresh, and any other is
-    /// refused.
+    /// A leftover group is never reused and never removed by install: an earlier install's is named as such, with
+    /// the command that removes it, and anyone else's is refused as theirs. Only no group at all lets install make
+    /// one.
     #[test]
-    fn a_leftover_group_is_made_fresh_only_when_install_s_record_says_it_made_it() {
+    fn install_makes_a_service_group_only_where_there_is_none() {
         let mut rec = Installed::default();
         rec.accounts.insert("ekka-gateway".into(), Made { uid: 987, gid: 987, mark: "c".repeat(32) });
         assert_eq!(group_for("ekka-gateway", None, &rec), GroupFor::New);
-        assert_eq!(group_for("ekka-gateway", Some((987, vec![])), &rec), GroupFor::Replace);
-        assert_eq!(group_for("ekka-gateway", Some((987, vec!["ekka".into()])), &rec), GroupFor::Replace);
-        let GroupFor::Refuse(why) = group_for("ekka-gateway", Some((987, vec!["mallory".into()])), &rec) else {
-            panic!("a leftover group listing someone who may not be in it is refused")
+        let GroupFor::Refuse(why) = group_for("ekka-gateway", Some((987, vec![])), &rec) else {
+            panic!("install's own leftover group is not reused")
         };
-        assert!(why.contains("mallory") && why.contains("nothing was changed"), "{why}");
+        assert!(why.contains("earlier install made") && why.contains("uninstall --purge"), "{why}");
+        assert!(why.contains("nothing was changed"), "{why}");
         let GroupFor::Refuse(why) = group_for("ekka", Some((986, vec![])), &rec) else {
             panic!("a group install has no record of is refused")
         };
         assert!(why.contains("gid 986") && why.contains("no record") && why.contains("nothing was changed"), "{why}");
         assert!(matches!(group_for("ekka-gateway", Some((988, vec![])), &rec), GroupFor::Refuse(_)), "another gid");
-        rec.making.insert("ekka".into(), "a".repeat(32));
-        assert!(matches!(group_for("ekka", Some((986, vec![])), &rec), GroupFor::Refuse(_)), "an intent is no gid");
     }
 
     /// Only the Enclave's user may be listed in the gateway's group, and nobody in the Enclave's.
