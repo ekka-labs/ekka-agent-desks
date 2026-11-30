@@ -12,6 +12,7 @@ name = "ekka-desk-host"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = "3.25.0"
 base64 = "0.22.1"
 flate2 = "1.1.9"
 getrandom = "0.2.15"
@@ -47,7 +48,6 @@ tonic-prost-build = "=0.14.6"
 [dev-dependencies]
 # Tests only: the vendored contract schemas' `pattern` rules (src/schema_check.rs). Never in the program.
 regex-lite = "0.1.9"
-tempfile = "3.25.0"
 # Tests only: a fake OpenShell gateway over TLS for the gateway client (src/gateway_grpc.rs). Never in the program.
 tonic = { version = "=0.14.6", default-features = false, features = ["codegen", "channel", "tls-ring", "server", "router"] }
 tokio = { version = "=1.53.3", default-features = false, features = ["rt", "net", "time", "sync"] }

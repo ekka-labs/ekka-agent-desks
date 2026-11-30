@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::error::{failed, refused, Result};
 use crate::platform::os::{self, Layout, LABEL_BACKEND, LABEL_ENCLAVE, LABEL_GATEWAY};
+use crate::server_ready::{read_setup, Setup};
 
 fn say(s: impl AsRef<str>) {
     println!("   {}", s.as_ref());
@@ -86,6 +87,16 @@ pub fn org_row(list: &Value, org: &str) -> Result<(String, bool)> {
     Ok((slug.to_string(), row["active"] == true))
 }
 
+/// The same signed-in org lookup as setup. A missing first-install session
+/// cannot authorize package changes on the strength of --org alone.
+pub fn verify_docker_authority(l: &Layout, env: &str, org: &str) -> Result<()> {
+    let orgs = ekka(l, env, &["org", "list", "--json"], false)
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice(&out.stdout).ok());
+    crate::docker_install::require_admin(orgs.as_ref(), org)
+}
+
 /// Makes `org` the active organization of the session in the Enclave's home (by its slug, as `ekka org switch`
 /// takes it). `ekka desk setup` checks again that this machine's organization is the signed-in one.
 fn use_org(l: &Layout, env: &str, org: &str) -> Result<()> {
@@ -100,40 +111,6 @@ fn use_org(l: &Layout, env: &str, org: &str) -> Result<()> {
         return Err(failed(format!("ekka org switch {slug}: {}", String::from_utf8_lossy(&o.stderr).trim())));
     }
     Ok(())
-}
-
-/// What one run of `ekka desk setup --this-server --json` said.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Setup {
-    /// Everything is set up: the gateway, the agent, its plans and grants and the connection. The host does not wait
-    /// for any desk: desks come from desk files (`ekka desk create -f`).
-    Complete,
-    /// Govern's registration (or another change) must be applied by the host first: run install again.
-    InstallAgain,
-    /// Setup finished a step and has more to do on its next run.
-    Again,
-}
-
-/// Reads setup's JSON answer. Setup says itself whether it is finished (`complete`). An `ekka` from before that field
-/// made a first desk and finished with it, so its answer is read the old way; a `complete` that is present always
-/// wins over a desk.
-pub fn read_setup(v: &Value) -> Setup {
-    if !v["install"].is_null() {
-        return Setup::InstallAgain;
-    }
-    let gateway_done = v["gateway_setup"].as_str().is_some_and(|g| g.ends_with("done"));
-    let finished = match v.get("complete") {
-        Some(c) => c.as_bool() == Some(true),
-        None => {
-            let desk = v["provided"]["desk"].as_str().unwrap_or("");
-            desk == "made" || desk == "already there"
-        }
-    };
-    if gateway_done && finished {
-        Setup::Complete
-    } else {
-        Setup::Again
-    }
 }
 
 /// What one run of `ekka desk setup --this-server` came to.
@@ -257,13 +234,11 @@ pub fn finish(
     })();
     // A person's session never stays in the service user's home, whoever left it there: the Enclave keeps only its
     // own identity.
-    if signed_in(l, env).is_some() {
-        match ekka(l, env, &["logout"], false) {
-            Ok(o) if o.status.success() => say("signed the administrator out of the Enclave's home"),
-            _ => say("WARNING: could not sign the administrator out of the Enclave's home; run install again"),
-        }
+    let logged_out = ekka(l, env, &["logout"], false).is_ok_and(|o| o.status.success());
+    if logged_out {
+        say("signed the administrator out of the Enclave's home");
     }
-    result
+    crate::server_ready::after_logout(result, logged_out)
 }
 
 /// `ekka login` on a server: a link mailed to the address given, or a link printed here to open on any machine
@@ -573,42 +548,6 @@ mod tests {
         recorded(&mut rec, &alone.join("backend.json"), b"{}");
         remove_our_files(&alone, top, uid, &["backend.json"], &rec, &mut done).unwrap();
         assert!(!alone.exists(), "a folder holding only install's files goes: {done:?}");
-    }
-
-    #[test]
-    fn setup_is_complete_only_when_the_gateway_is_set_up_and_setup_says_it_is_finished() {
-        let v = |j: &str| serde_json::from_str::<Value>(j).unwrap();
-        assert_eq!(
-            read_setup(&v(r#"{"install":"sudo ekka-desk-host install ...","gateway_setup":"after the install"}"#)),
-            Setup::InstallAgain
-        );
-        assert_eq!(
-            read_setup(&v(r#"{"install":null,"gateway_setup":"done","provided":{"desk":"made"}}"#)),
-            Setup::Complete
-        );
-        assert_eq!(
-            read_setup(&v(r#"{"install":null,"gateway_setup":"already done","provided":{"desk":"already there"}}"#)),
-            Setup::Complete
-        );
-        assert_eq!(read_setup(&v(r#"{"install":null,"gateway_setup":"waiting: x","provided":null}"#)), Setup::Again);
-        assert_eq!(
-            read_setup(&v(r#"{"install":null,"gateway_setup":"done","provided":{"desk":"waiting"}}"#)),
-            Setup::Again
-        );
-        // Setup says it is finished: no desk is needed (every desk comes from a desk file).
-        assert_eq!(
-            read_setup(&v(r#"{"install":null,"gateway_setup":"done","complete":true,"provided":{"agent":"kept"}}"#)),
-            Setup::Complete
-        );
-        // A `complete` that is present wins: an old desk field cannot finish a setup that says it is not done.
-        assert_eq!(
-            read_setup(&v(r#"{"install":null,"gateway_setup":"done","complete":false,"provided":{"desk":"made"}}"#)),
-            Setup::Again
-        );
-        // Finished only with the gateway set up, whatever `complete` says.
-        assert_eq!(read_setup(&v(r#"{"install":null,"gateway_setup":"waiting: x","complete":true}"#)), Setup::Again);
-        // Only the JSON true finishes it.
-        assert_eq!(read_setup(&v(r#"{"install":null,"gateway_setup":"done","complete":"true"}"#)), Setup::Again);
     }
 
     /// The shapes `ekka` really prints (0.6.24): `org list --json` names each organization's id, slug and whether

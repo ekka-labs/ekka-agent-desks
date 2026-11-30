@@ -550,12 +550,6 @@ pub struct UsersPlan {
 /// given Docker or a socket. Every missing one has a safe group. Nothing changes.
 pub fn plan_service_users() -> Result<UsersPlan> {
     require_root()?;
-    if group_by_name("docker")?.is_none() {
-        return Err(refused(
-            "Docker Engine is not installed (no `docker` group). Install Docker Engine from Docker's own packages \
-             (https://docs.docker.com/engine/install/), then run install again; nothing was changed",
-        ));
-    }
     let rec = read_installed()?;
     let mut plan = UsersPlan::default();
     for name in [SERVICE_USER, GATEWAY_USER] {

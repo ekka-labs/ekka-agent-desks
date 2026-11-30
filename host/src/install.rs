@@ -48,6 +48,7 @@ pub struct Args {
     pub local_build: Option<PathBuf>,
     /// Linux only: stop after the machine part (no `ekka desk setup`).
     pub no_setup: bool,
+    pub no_docker_install: bool,
     /// Linux only: sign the administrator in with a link mailed to this address, instead of a link printed here.
     pub admin_email: Option<String>,
 }
@@ -314,6 +315,14 @@ fn root_step(plan: &RootPlan, _l: &Layout, _owners: Owners, _pins: &Pins, _roots
 }
 
 pub fn run(args: &Args) -> Result<Outcome> {
+    run_with_docker_authority(args, || crate::docker_install::require_admin(None, &args.org))
+}
+
+/// The machine pass after the installer has checked the administrator and
+/// selected the tenant. Only a missing Engine needs that authority to write.
+pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result<()>) -> Result<Outcome> {
+    #[cfg(target_os = "macos")]
+    let _ = authorize;
     let mut out = Outcome::default();
     // A local build is for dev only: refused for any other environment before anything else is read or changed.
     let local = match &args.local_build {
@@ -452,12 +461,22 @@ pub fn run(args: &Args) -> Result<Outcome> {
 
     println!("== Docker");
     let docker = Docker::new(&l.docker_socket());
-    docker.ping()?;
-    let info = docker.info()?;
-    let arch = crate::runtime::docker::ENGINE_ARCH;
-    if info.os_type != "linux" || info.arch != arch {
-        return Err(refused(format!("Docker is {}/{}; desks here need linux/{arch}", info.os_type, info.arch)));
-    }
+    #[cfg(target_os = "linux")]
+    let info = {
+        let info = crate::docker_install::ensure(&docker, &l.docker_socket(), args.no_docker_install, authorize)?;
+        crate::docker_install::require_group(os::group_by_name("docker")?.is_some())?;
+        info
+    };
+    #[cfg(target_os = "macos")]
+    let info = {
+        docker.ping()?;
+        let info = docker.info()?;
+        let arch = crate::runtime::docker::ENGINE_ARCH;
+        if info.os_type != "linux" || info.arch != arch {
+            return Err(refused(format!("Docker is {}/{}; desks here need linux/{arch}", info.os_type, info.arch)));
+        }
+        info
+    };
     say(format!(
         "{} {}, {} CPUs, {} MiB",
         info.operating_system,

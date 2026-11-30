@@ -334,21 +334,21 @@ fn check_gateway_config(l: &Layout, binding: Option<&Binding>) -> Check {
     )
 }
 
-fn services(l: &Layout, pins: &Pins) -> Vec<Service> {
+fn services(l: &Layout, pins: &Pins, server: bool) -> Vec<Service> {
     let mut labels = vec![LABEL_ENCLAVE, LABEL_GATEWAY];
-    if pins.adapter.is_some() {
+    if server || pins.adapter.is_some() {
         labels.push(LABEL_BACKEND);
     }
     labels
         .into_iter()
         .map(|label| {
             let s = os::service_state(l.uid, label);
-            Service { label, loaded: s.loaded, running: s.running, pid: s.pid }
+            Service { label, loaded: s.loaded, running: s.running && (!server || s.pid.is_some()), pid: s.pid }
         })
         .collect()
 }
 
-fn check_socket(id: &'static str, p: &Path, uid: u32, mode: u32) -> Check {
+fn check_socket(id: &'static str, p: &Path, uid: u32, gid: Option<u32>, mode: u32) -> Check {
     from(
         id,
         (|| {
@@ -356,6 +356,11 @@ fn check_socket(id: &'static str, p: &Path, uid: u32, mode: u32) -> Check {
                 .map_err(|_| format!("{} does not exist (is its service running?)", p.display()))?;
             if !m.file_type().is_socket() {
                 return Err(format!("{} is not a socket", p.display()));
+            }
+            if let Some(gid) = gid {
+                if m.gid() != gid {
+                    return Err(format!("{} must have group {gid}. Restart its service.", p.display()));
+                }
             }
             if m.uid() != uid || m.permissions().mode() & 0o777 != mode {
                 return Err(format!("{} must be owned by uid {uid} with mode {mode:o}", p.display()));
@@ -490,7 +495,7 @@ fn check_adapter_signin(l: &Layout, pins: &Pins, binding: &Binding, key: &KeySta
 
 /// The status of this Mac's desk host for the developer `l.uid`.
 pub fn status(l: &Layout, pins: &Pins, env: Option<&str>) -> Status {
-    let dev = crate::fsx::Owner { uid: l.uid, gid: rustix::process::getgid().as_raw() };
+    let dev = crate::fsx::Owner { uid: l.uid, gid: os::user_by_uid(l.uid).map(|u| u.gid).unwrap_or(u32::MAX) };
     // On a Linux server the gateway is its own user's; on a Mac it is the developer's.
     #[cfg(target_os = "linux")]
     let gateway = os::gateway_user()
@@ -504,6 +509,10 @@ pub fn status(l: &Layout, pins: &Pins, env: Option<&str>) -> Status {
 
 /// `status`, with who owns what given (root is uid 0 on a real install; tests own everything themselves).
 pub fn status_with(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners) -> Status {
+    status_for(l, pins, env, owners, cfg!(target_os = "linux"))
+}
+
+fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server: bool) -> Status {
     let (b, binding) = check_binding(l);
     let mut checks = vec![check_host_binary(), b];
     let local = match local_marker(l, owners.root.uid) {
@@ -527,7 +536,7 @@ pub fn status_with(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners) -
     let vm = docker.info().ok().map(|i| (i.cpus, i.memory_bytes >> 20));
     checks.push(check_docker(&docker));
     // Only a Mac runs the memory meter; a Linux server's Enclave reads its own /proc.
-    if cfg!(target_os = "macos") {
+    if !server {
         checks.push(check_meter(&docker, pins));
     }
     let env = env.or(binding.as_ref().map(|b| b.env.as_str())).unwrap_or("prod");
@@ -537,13 +546,25 @@ pub fn status_with(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners) -
             checks.push(fail("enclave", "the Enclave is enrolled in another organization than this host is bound to"));
         }
     }
-    let services = services(l, pins);
+    if server {
+        checks.push(from(
+            "server_setup",
+            crate::server_ready::check(l, owners.root, binding.as_ref(), enrolled.as_ref()).map_err(|e| e.reason),
+        ));
+    }
+    let services = services(l, pins, server);
     let stopped: Vec<&str> = services.iter().filter(|s| !s.running).map(|s| s.label).collect();
     checks.push(if stopped.is_empty() {
         pass("services")
     } else {
-        fail("services", format!("not running: {}", stopped.join(", ")))
+        fail(
+            "services",
+            format!("not running: {}. Inspect the service logs and restart the stopped services.", stopped.join(", ")),
+        )
     });
+    if server {
+        checks.extend(live_checks(l, true, true, Some((owners.gateway.gid, owners.dev.gid))));
+    }
     let key = adapter_key::inspect(l, owners);
     if let Some(b) = &binding {
         checks.push(check_adapter_key(&key));
@@ -603,47 +624,19 @@ fn lan_ipv4() -> Option<std::net::IpAddr> {
 
 /// Everything `status` checks, and the live probes.
 pub fn doctor(l: &Layout, pins: &Pins) -> Doctor {
-    let s = status(l, pins, None);
+    doctor_from(l, pins, status(l, pins, None), cfg!(target_os = "linux"))
+}
+
+fn doctor_from(l: &Layout, pins: &Pins, s: Status, server: bool) -> Doctor {
     let desk_limits = s.desk_limits.clone();
     let local_build = s.local_build.clone();
-    let pins = &pins.with_local(local_build.as_ref().map(|lb| &lb.parts));
     let mut checks = s.checks;
-    // The interceptor's socket is shared with the gateway's group on a Linux server (0660); every other is 0600.
-    let interceptor_mode = if l.interceptor_dir() == l.run_dir() { 0o600 } else { 0o660 };
-    checks.push(check_socket("interceptor_socket", &l.interceptor_socket(), l.uid, interceptor_mode));
-    checks.push(from(
-        "interceptor_answers",
-        std::os::unix::net::UnixStream::connect(l.interceptor_socket())
-            .map(|_| ())
-            .map_err(|e| format!("the Enclave's interceptor does not answer: {e}")),
-    ));
-    if pins.adapter.is_some() {
-        checks.push(check_socket("adapter_socket", &l.adapter_socket(), l.uid, 0o600));
-        checks.push(check_socket("claim_socket", &l.claim_socket(), l.uid, 0o600));
+    if server {
+        checks.push(s.bootstrap);
+    } else {
+        let pins = pins.with_local(local_build.as_ref().map(|lb| &lb.parts));
+        checks.extend(live_checks(l, pins.adapter.is_some(), false, None));
     }
-    let gw = SocketAddr::from((GATEWAY_IP, GATEWAY_PORT));
-    checks.push(from(
-        "gateway_tls",
-        (|| {
-            let ca = std::fs::read(l.tls_dir().join(CA_CERT)).map_err(|e| format!("the installation CA: {e}"))?;
-            tls::probe(gw, GATEWAY_DNS, &ca).map_err(|e| e.reason)?;
-            tls::probe(gw, &GATEWAY_IP.to_string(), &ca).map_err(|e| e.reason)?;
-            if tls::probe(gw, "wrong-name.invalid", &ca).is_ok() {
-                return Err("the gateway's certificate was accepted for a wrong name".into());
-            }
-            Ok(())
-        })(),
-    ));
-    checks.push(from(
-        "gateway_loopback_only",
-        match lan_ipv4() {
-            None => Ok(()),
-            Some(ip) => match TcpStream::connect_timeout(&SocketAddr::new(ip, GATEWAY_PORT), Duration::from_secs(1)) {
-                Ok(_) => Err(gateway_on_network(&ip.to_string())),
-                Err(_) => Ok(()),
-            },
-        },
-    ));
     checks.push(from("gateway_state_in_d", {
         let found: Vec<String> = l
             .default_xdg_gateway_dirs()
@@ -660,6 +653,94 @@ pub fn doctor(l: &Layout, pins: &Pins) -> Doctor {
     }));
     let ok = checks.iter().all(|c| c.ok);
     Doctor { schema: DOCTOR_SCHEMA, host_version: env!("CARGO_PKG_VERSION"), ok, local_build, desk_limits, checks }
+}
+
+fn live_checks(l: &Layout, adapter: bool, server: bool, groups: Option<(u32, u32)>) -> Vec<Check> {
+    let mut checks = Vec::new();
+    // The interceptor's socket is shared with the gateway's group on a Linux server (0660); every other is 0600.
+    let interceptor_mode = if l.interceptor_dir() == l.run_dir() { 0o600 } else { 0o660 };
+    checks.push(check_socket(
+        "interceptor_socket",
+        &l.interceptor_socket(),
+        l.uid,
+        groups.map(|g| g.0),
+        interceptor_mode,
+    ));
+    checks.push(from(
+        "interceptor_answers",
+        std::os::unix::net::UnixStream::connect(l.interceptor_socket())
+            .map(|_| ())
+            .map_err(|e| format!("the Enclave's interceptor does not answer: {e}")),
+    ));
+    if adapter {
+        checks.push(check_socket("adapter_socket", &l.adapter_socket(), l.uid, groups.map(|g| g.1), 0o600));
+        checks.push(check_socket("claim_socket", &l.claim_socket(), l.uid, groups.map(|g| g.1), 0o600));
+    }
+    let gw = SocketAddr::from((GATEWAY_IP, GATEWAY_PORT));
+    let ca = std::fs::read(l.tls_dir().join(CA_CERT))
+        .map_err(|e| format!("Cannot read the gateway CA: {e}. Restore the installation CA."));
+    let mut names = Vec::new();
+    for (id, name) in [
+        ("gateway_tls_name", GATEWAY_DNS),
+        ("gateway_tls_ip", "127.0.0.1"),
+        ("gateway_tls_wrong_name", "wrong-name.invalid"),
+    ] {
+        let result = ca.as_ref().map_err(Clone::clone).and_then(|ca| {
+            let probe =
+                if id == "gateway_tls_wrong_name" { tls::probe_wrong_name(gw, ca) } else { tls::probe(gw, name, ca) };
+            probe.map_err(|e| format!("{}. Check the gateway service and its certificate.", e.reason))
+        });
+        names.push(from(id, result));
+    }
+    checks.push(from("gateway_tls", names.iter().find_map(|c| c.reason.clone()).map_or(Ok(()), Err)));
+    if server {
+        checks.extend(names);
+    }
+    checks.push(from(
+        "gateway_loopback_only",
+        if server {
+            server_listeners()
+        } else {
+            match lan_ipv4() {
+                None => Ok(()),
+                Some(ip) => {
+                    match TcpStream::connect_timeout(&SocketAddr::new(ip, GATEWAY_PORT), Duration::from_secs(1)) {
+                        Ok(_) => Err(gateway_on_network(&ip.to_string())),
+                        Err(_) => Ok(()),
+                    }
+                }
+            }
+        },
+    ));
+    checks
+}
+
+fn server_listeners() -> Result<(), String> {
+    let filter = format!("sport = :{GATEWAY_PORT}");
+    let out = std::process::Command::new("/usr/bin/ss")
+        .env_clear()
+        .args(["-H", "-lnt", &filter])
+        .output()
+        .map_err(|e| format!("Cannot inspect TCP listeners: {e}. Install iproute2."))?;
+    if !out.status.success() {
+        return Err("Cannot inspect TCP listeners. Check ss -lnt on the server.".into());
+    }
+    loopback_listeners(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn loopback_listeners(rows: &str) -> Result<(), String> {
+    if rows.trim().is_empty() {
+        return Err(format!("No gateway listener on port {GATEWAY_PORT}. Start the gateway service."));
+    }
+    for row in rows.lines() {
+        let address = row.split_whitespace().nth(3).unwrap_or("");
+        if !address.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback() && a.port() == GATEWAY_PORT) {
+            return Err(format!(
+                "Unexpected gateway listener {address}. Bind the gateway only to loopback and restart its service."
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// What doctor says when the gateway answers on this machine's network address instead of only on 127.0.0.1.
@@ -684,6 +765,65 @@ pub(crate) fn no_adapter_pinned_no_config() -> String {
 mod tests {
     use super::*;
     use crate::apply::{root_apply, tests as apply_tests, Ctx};
+
+    #[test]
+    fn every_listener_on_the_gateway_port_must_be_loopback() {
+        let listener = |addr: &str| format!("LISTEN 0 128 {addr} *:*\n");
+        let local = listener("127.0.0.1:8080");
+        assert!(loopback_listeners(&(local.clone() + &listener("[::1]:8080"))).is_ok());
+        for address in
+            ["0.0.0.0:8080", "*:8080", "[::]:8080", "10.0.0.9:8080", "[2001:db8::3]:8080", "127.0.0.1:8081", "bad"]
+        {
+            assert!(loopback_listeners(&(local.clone() + &listener(address))).is_err(), "{address}");
+        }
+        assert!(loopback_listeners("").is_err());
+    }
+
+    #[test]
+    fn server_commands_share_all_required_findings_even_without_an_adapter_pin() {
+        let mut r = apply_tests::rig();
+        r.pins.adapter = None;
+        let s = status_for(&r.layout, &r.pins, None, apply_tests::owners(), true);
+        assert_eq!(
+            s.services.iter().map(|s| s.label).collect::<Vec<_>>(),
+            [LABEL_ENCLAVE, LABEL_GATEWAY, LABEL_BACKEND]
+        );
+        for id in [
+            "server_setup",
+            "services",
+            "adapter_socket",
+            "claim_socket",
+            "interceptor_socket",
+            "gateway_tls",
+            "gateway_tls_ip",
+            "gateway_tls_wrong_name",
+            "gateway_loopback_only",
+        ] {
+            assert!(s.checks.iter().any(|c| c.id == id && !c.ok), "{id}");
+        }
+        let mut findings = s.checks.clone();
+        findings.push(s.bootstrap.clone());
+        let d = doctor_from(&r.layout, &r.pins, s, true);
+        assert!(!d.ok);
+        assert!(findings.iter().all(|c| d.checks.contains(c)));
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["checks"].as_array().unwrap().len(), d.checks.len());
+    }
+
+    #[test]
+    fn install_shows_the_first_failure_and_requires_bootstrap_and_no_pending_work() {
+        let r = apply_tests::rig();
+        let mut s = status_with(&r.layout, &r.pins, None, apply_tests::owners());
+        s.checks = vec![fail("first", "first remedy"), fail("second", "second remedy")];
+        assert!(crate::install_ready(&s, &[]).unwrap_err().reason.contains("first remedy"));
+        s.checks.clear();
+        assert!(crate::install_ready(&s, &[]).unwrap_err().reason.contains("bootstrap"));
+        s.bootstrap = pass("bootstrap");
+        assert!(crate::install_ready(&s, &["waiting for setup".into()]).is_err());
+        assert!(crate::install_ready(&s, &[]).is_ok());
+        assert_eq!(crate::check_exit(false), std::process::ExitCode::FAILURE);
+        assert_eq!(crate::check_exit(true), std::process::ExitCode::SUCCESS);
+    }
 
     // The real check, not only its message: with no adapter pinned, a server is told about a server.
     #[test]
@@ -787,9 +927,12 @@ mod tests {
         let _l = std::os::unix::net::UnixListener::bind(&p).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         let me = rustix::process::getuid().as_raw();
-        assert!(check_socket("s", &p, me, 0o600).ok);
+        assert!(check_socket("s", &p, me, None, 0o600).ok);
+        let gid = p.symlink_metadata().unwrap().gid();
+        assert!(check_socket("s", &p, me, Some(gid), 0o600).ok);
+        assert!(!check_socket("s", &p, me, Some(gid + 1), 0o600).ok);
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(!check_socket("s", &p, me, 0o600).ok);
-        assert!(!check_socket("s", &t.path().join("none.sock"), me, 0o600).ok);
+        assert!(!check_socket("s", &p, me, None, 0o600).ok);
+        assert!(!check_socket("s", &t.path().join("none.sock"), me, None, 0o600).ok);
     }
 }

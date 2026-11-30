@@ -106,7 +106,25 @@ impl Docker {
         if resp.status != 200 {
             return Err(failed(format!("Docker answered {} to a ping", resp.status)));
         }
+        if resp.bytes(128)? != b"OK" {
+            return Err(failed("The Docker socket returned an invalid ping response"));
+        }
         Ok(())
+    }
+
+    pub fn verify_engine(&self) -> Result<()> {
+        let (status, version) = self.json("GET", "/version", None)?;
+        if status == 200
+            && version["Platform"]["Name"]
+                .as_str()
+                .is_some_and(|n| n == "Docker Engine" || n.starts_with("Docker Engine - "))
+        {
+            Ok(())
+        } else {
+            Err(refused(
+                "The local socket does not report Docker Engine. Point docker.service at the native Docker Engine",
+            ))
+        }
     }
 
     pub fn info(&self) -> Result<Info> {
