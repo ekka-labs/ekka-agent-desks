@@ -64,23 +64,45 @@ fn save(dir: &std::os::fd::OwnedFd, owner: fsx::Owner, token: &str) -> Result<()
     Ok(())
 }
 
-/// Save each refresh token before another CLI call can replace it, especially before an org switch.
-pub fn checkpoint(home: &Path, tier: &str, owner: fsx::Owner) -> Result<Option<String>> {
+/// What the root sign-in's CLI folder holds.
+enum Held {
+    /// Its refresh credential, saved for revocation first and named by its hash.
+    Refresh(String),
+    Nothing,
+    /// An access credential without a usable refresh credential. `ekka login` writes the access credential first,
+    /// and makes each file before writing into it: a kill between the two writes leaves no refresh file, and a full
+    /// disk on the second leaves it empty. Either way Govern may hold a session this machine cannot revoke.
+    NoRefresh,
+}
+
+fn held(home: &Path, tier: &str, owner: fsx::Owner) -> Result<Held> {
     let dir = fsx::open_trusted_dir(home, home, owner.uid, None)?;
     let state = state(home, tier);
     match std::fs::read_to_string(state.join("refresh.jwt")) {
+        Ok(token) if token.trim().is_empty() => Ok(Held::NoRefresh),
         Ok(token) => {
             let token = Zeroizing::new(token);
             save(&dir, owner, token.trim())?;
-            Ok(Some(crate::util::sha256_hex(token.trim().as_bytes())))
+            Ok(Held::Refresh(crate::util::sha256_hex(token.trim().as_bytes())))
         }
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && !state.join("token.jwt").try_exists().map_err(|e| failed(e.to_string()))? =>
-        {
-            Ok(None)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if state.join("token.jwt").try_exists().map_err(|e| failed(e.to_string()))? {
+                Ok(Held::NoRefresh)
+            } else {
+                Ok(Held::Nothing)
+            }
         }
         Err(_) => Err(refused("The root sign-in refresh credential could not be read. Cleanup is pending.")),
+    }
+}
+
+/// Save each refresh token before another CLI call can replace it, especially before an org switch.
+pub fn checkpoint(home: &Path, tier: &str, owner: fsx::Owner) -> Result<Option<String>> {
+    match held(home, tier, owner)? {
+        Held::Refresh(hash) => Ok(Some(hash)),
+        Held::Nothing => Ok(None),
+        // No further CLI call: cleanup names the way past it.
+        Held::NoRefresh => Err(refused("The root sign-in saved no usable refresh credential. Cleanup is pending.")),
     }
 }
 
@@ -115,15 +137,20 @@ pub fn login_ended_without_session(home: &Path, owner: fsx::Owner) -> Result<()>
 }
 
 /// Why a session may still be live at Govern after every saved credential was revoked and proven dead, or `None`
-/// when nothing is left. `current` is the CLI's saved credential (its hash), `login` the `login-started` marker and
-/// `before` the `switch-pending` marker (the credential's hash before an organization switch).
-fn unconfirmed(current: Option<&str>, login: Option<&[u8]>, before: Option<&[u8]>) -> Option<&'static str> {
-    if current.is_none() && login.is_some_and(|marker| marker != NO_SESSION) {
+/// when nothing is left. `current` is what the CLI's folder holds, `login` the `login-started` marker and `before`
+/// the `switch-pending` marker (the credential's hash before an organization switch). An access credential without
+/// a usable refresh credential is a sign-in that started and saved no refresh credential, whatever the marker says.
+fn unconfirmed(current: &Held, login: Option<&[u8]>, before: Option<&[u8]>) -> Option<&'static str> {
+    let refresh = match current {
+        Held::Refresh(hash) => Some(hash.as_bytes()),
+        Held::Nothing | Held::NoRefresh => None,
+    };
+    if matches!(current, Held::NoRefresh) || (refresh.is_none() && login.is_some_and(|marker| marker != NO_SESSION)) {
         return Some(
             "Root sign-in started but saved no refresh credential, so its session may still be live at Govern.",
         );
     }
-    if before.is_some() && (current.is_none() || before == current.map(str::as_bytes)) {
+    if before.is_some() && (refresh.is_none() || before == refresh) {
         return Some(
             "The organization switch saved no replacement credential, so a session it made may still be live at Govern.",
         );
@@ -164,7 +191,7 @@ pub fn cleanup(
     if stat.st_uid != owner.uid || fsx::mode_bits(stat.st_mode) != 0o700 || crate::acl::has_entries(&dir)? {
         return Err(refused("The temporary sign-in folder must be private and owned by root."));
     }
-    let current = checkpoint(home, tier, owner);
+    let current = held(home, tier, owner);
     let before = fsx::read_at(&dir, "switch-pending", 128)?;
     let origin = identity::govern_origin(tier)?;
     for entry in std::fs::read_dir(home).map_err(|e| failed(e.to_string()))? {
@@ -197,7 +224,7 @@ pub fn cleanup(
     }
     let current = current?;
     let login = fsx::read_at(&dir, "login-started", 64)?;
-    if let Some(why) = unconfirmed(current.as_deref(), login.as_deref(), before.as_deref()) {
+    if let Some(why) = unconfirmed(&current, login.as_deref(), before.as_deref()) {
         if !sessions_revoked {
             return Err(refused(format!("{why} {REVOKED_REMEDY}")));
         }
@@ -319,6 +346,61 @@ mod tests {
         .unwrap();
         assert_eq!(seen, [("logout".to_owned(), "old".to_owned()), ("refresh".to_owned(), "old".to_owned())]);
         assert!(pending(&r.layout).unwrap().is_empty());
+    }
+
+    /// `ekka login` writes the access credential before the refresh credential, and makes each file before writing
+    /// into it. A kill between the two writes leaves the access credential alone; a full disk on the second write
+    /// (exit 70) leaves the refresh file empty. Either is a sign-in that started and saved no refresh credential:
+    /// every later install stops with the `--sessions-revoked` line, not for good, and a credential the folder did
+    /// save is still revoked and proven dead first, even with the word.
+    #[test]
+    fn a_root_sign_in_that_saved_only_its_access_credential_is_cleared_with_the_administrators_word() {
+        let r = crate::apply::tests::rig();
+        let owner = crate::apply::tests::me();
+        std::fs::create_dir_all(r.layout.top.join("var/lib")).unwrap();
+        assert!(!login_made_no_session(Some(70)));
+        for empty_refresh_file in [None, Some(""), Some("\n")] {
+            let home = begin(&r.layout, "prod").unwrap();
+            before_login(&home, owner).unwrap();
+            let store = state(&home, "prod");
+            std::fs::create_dir(&store).unwrap();
+            std::fs::write(store.join("token.jwt"), "access").unwrap();
+            if let Some(empty) = empty_refresh_file {
+                std::fs::write(store.join("refresh.jwt"), empty).unwrap();
+            }
+            for _ in 0..2 {
+                let stop = recover(&r.layout, owner, false).unwrap_err();
+                assert!(stop.reason.contains("saved no refresh credential"), "{empty_refresh_file:?}: {}", stop.reason);
+                assert!(stop.reason.ends_with(REVOKED_REMEDY), "{}", stop.reason);
+                assert!(home.exists());
+            }
+            recover(&r.layout, owner, true).unwrap();
+            assert!(!home.exists());
+            assert!(pending(&r.layout).unwrap().is_empty());
+        }
+
+        // A credential an earlier step saved is revoked first. With no marker left, the lone access credential
+        // still needs the word.
+        let home = begin(&r.layout, "prod").unwrap();
+        let store = state(&home, "prod");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(store.join("refresh.jwt"), "old").unwrap();
+        checkpoint(&home, "prod", owner).unwrap();
+        std::fs::remove_file(store.join("refresh.jwt")).unwrap();
+        std::fs::write(store.join("token.jwt"), "access").unwrap();
+        let stop = cleanup(&home, "prod", owner, false, revoked).unwrap_err();
+        assert!(stop.reason.ends_with(REVOKED_REMEDY), "{}", stop.reason);
+        let refused_by_govern = cleanup(&home, "prod", owner, true, |_, _| Ok((503, vec![].into())));
+        assert!(refused_by_govern.unwrap_err().reason.contains("install again"));
+        assert!(home.exists());
+        let mut seen = Vec::new();
+        cleanup(&home, "prod", owner, true, |url, token| {
+            seen.push((url.rsplit('/').next().unwrap().to_owned(), token.to_owned()));
+            revoked(url, token)
+        })
+        .unwrap();
+        assert_eq!(seen, [("logout".to_owned(), "old".to_owned()), ("refresh".to_owned(), "old".to_owned())]);
+        assert!(!home.exists());
     }
 
     /// When install fails and its own sign-in cannot be cleaned up either, one line names both.

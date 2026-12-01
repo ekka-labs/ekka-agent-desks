@@ -160,8 +160,7 @@ pub fn admin_command(program: &Path, home: &Path, env: &str, person: Option<(u32
 fn check_occupied(l: &os::Layout, tenant: &Tenant, fleet: &Value, saved_node: Option<&str>) -> Result<Option<String>> {
     use crate::{adapter, identity, registration};
     let issuer = identity::issuer(&tenant.env, &tenant.org)?;
-    let rows =
-        fleet["enclaves"].as_array().ok_or_else(|| refused("Govern did not return the organization's Enclaves."))?;
+    let rows = fleet_rows(fleet)?;
     let mut node = None;
     for (tier, origin) in identity::GOVERN_ORIGINS {
         if let Some(e) = adapter::read_enclave_values(&adapter::enclave_env_path(l, tier))? {
@@ -211,6 +210,30 @@ fn check_occupied(l: &os::Layout, tenant: &Tenant, fleet: &Value, saved_node: Op
     Ok(node)
 }
 
+/// The rows of `ekka enclave list --json`: the organization's Enclaves, without revoked ones.
+fn fleet_rows(fleet: &Value) -> Result<&[Value]> {
+    fleet["enclaves"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| refused("Govern did not return the organization's Enclaves."))
+}
+
+/// The saved claim, unless the Enclave it names is no longer in the organization's fleet list. Govern leaves a
+/// revoked Enclave out of that list, and a revoked Enclave's claim can never be redeemed: presenting it again would
+/// stop every later install, and keeping it would refuse the fresh claim setup issues for a new Enclave. Such a
+/// claim is cleared, so install continues as a fresh install would.
+fn redeemable(claims: &Claims<'_>, saved: Option<Value>, fleet: &Value) -> Result<Option<Value>> {
+    let rows = fleet_rows(fleet)?;
+    let Some(claim) = saved else { return Ok(None) };
+    if rows.iter().any(|r| r["enclave_id"] == claim["enclave_id"]) {
+        return Ok(Some(claim));
+    }
+    claims.clear()?;
+    let id = claim["enclave_id"].as_str().unwrap_or_default();
+    eprintln!("   cleared the saved enrollment claim: its Enclave {id} is no longer in the organization");
+    Ok(None)
+}
+
 /// The name `ekka desk setup --this-server` gives the server's Enclave.
 const SERVER_ENCLAVE: &str = "server-desks";
 
@@ -218,7 +241,8 @@ const SERVER_ENCLAVE: &str = "server-desks";
 /// server's, naming each one and how an admin removes it. `ekka desk setup` would otherwise take such a row by its
 /// name alone. The one proof that an unclaimed row is this server's is the claim Govern issued for it bound to this
 /// server's service key, which install saves (root's) before the service redeems it: Govern records an Enclave's key
-/// only when a claim is redeemed, so it has none to compare for an unclaimed row.
+/// only when a claim is redeemed, so it has none to compare for an unclaimed row. Such a row may be another
+/// server's install still in progress, so the advice is to check for one before removing the row.
 fn unclaimed_not_ours(rows: &[Value], saved_node: Option<&str>) -> Result<()> {
     let mut foreign = Vec::new();
     for row in rows.iter().filter(|r| r["name"] == SERVER_ENCLAVE && r["claimed_by"].is_null()) {
@@ -230,22 +254,26 @@ fn unclaimed_not_ours(rows: &[Value], saved_node: Option<&str>) -> Result<()> {
             foreign.push(id);
         }
     }
-    let (rows, it, each) = match foreign.as_slice() {
+    let (rows, it, whose, each) = match foreign.as_slice() {
         [] => return Ok(()),
         [id] => (
             format!("Unclaimed Enclave {id} ({SERVER_ENCLAVE}) is"),
             "it",
+            "It may belong to another server's install that is still in progress",
             format!("it with `ekka enclave revoke {id}"),
         ),
         ids => (
             format!("Unclaimed Enclaves {} ({SERVER_ENCLAVE}) are", ids.join(", ")),
             "them",
+            "They may belong to other servers' installs that are still in progress",
             "each with `ekka enclave revoke <id>".into(),
         ),
     };
     Err(refused(format!(
-        "{rows} not this server's: no enrollment claim this server saved names {it}. An organization owner or admin \
-         removes {each} --confirm {SERVER_ENCLAVE}`, then runs sudo ekka-desk-host install again."
+        "{rows} not this server's: no enrollment claim this server saved names {it}. {whose}. Check first: if such \
+         an install is running, let it finish, then run sudo ekka-desk-host install here again. If none is running, \
+         an organization owner or admin removes {each} --confirm {SERVER_ENCLAVE}`, then runs sudo ekka-desk-host \
+         install again."
     )))
 }
 
@@ -327,9 +355,12 @@ fn setup_once(admin: &Admin, profile: &Path, key: &Path) -> Result<Answer> {
 
 /// A saved claim is tried before setup can issue another. A refusal permits one
 /// fresh claim. Uncertain errors keep the exact claim for a later install.
+/// Until the service is enrolled, each setup run first reads the fleet again (`fleet`): setup takes an unclaimed
+/// `server-desks` Enclave by its name, and one may have appeared since install's first check, minutes earlier.
 fn finish(
     claims: &Claims<'_>,
     mut node: Option<String>,
+    mut fleet: impl FnMut() -> Result<Value>,
     mut setup: impl FnMut() -> Result<Answer>,
     mut enroll: impl FnMut(&Value) -> Result<Redemption>,
     mut apply: impl FnMut(Option<(&Value, &str)>) -> Result<()>,
@@ -353,6 +384,10 @@ fn finish(
     }
     let mut applied_for_refusal = false;
     for _ in 0..5 {
+        if node.is_none() {
+            let saved = claims.pending()?;
+            unclaimed_not_ours(fleet_rows(&fleet()?)?, saved.as_ref().and_then(|c| c["enclave_id"].as_str()))?;
+        }
         match setup()? {
             Answer::Answered(v) => {
                 applied_for_refusal = false;
@@ -518,8 +553,10 @@ pub fn install(mut args: install::Args, caller: impl FnOnce() -> Result<Option<o
         if saved.is_some() && (reserved.as_ref() != Some(&tenant) || key.is_none()) {
             return Err(refused("The saved claim has no matching reservation and service key."));
         }
+        let fleet = admin.json(&["enclave", "list", "--json"])?;
+        let saved = redeemable(&claims, saved, &fleet)?;
         let saved_node = saved.as_ref().and_then(|v| v["enclave_id"].as_str());
-        let node = check_occupied(&l, &tenant, &admin.json(&["enclave", "list", "--json"])?, saved_node)?;
+        let node = check_occupied(&l, &tenant, &fleet, saved_node)?;
         let default_profile = args.identity_profile.as_os_str().is_empty();
         let profile = service_setup::install_profile(&l, &held.dir, &mut args.identity_profile, &tenant, ROOT)?;
         tenant.reserve(&l, ROOT, &held)?;
@@ -553,6 +590,7 @@ pub fn install(mut args: install::Args, caller: impl FnOnce() -> Result<Option<o
         finish(
             &claims,
             node,
+            || admin.json(&["enclave", "list", "--json"]),
             || {
                 admin.verify(&tenant.org)?;
                 let answer = setup_once(&admin, &input, &key_path)?;
@@ -622,7 +660,16 @@ mod tests {
     }
 
     fn complete() -> Answer {
-        Answer::Answered(serde_json::json!({"gateway_setup":"done","complete":true,"service_setup":{"node_id":B}}))
+        complete_for(B)
+    }
+
+    fn complete_for(node: &str) -> Answer {
+        Answer::Answered(serde_json::json!({"gateway_setup":"done","complete":true,"service_setup":{"node_id":node}}))
+    }
+
+    /// The fleet as setup finds it when nothing stray is listed.
+    fn no_strays() -> Result<Value> {
+        Ok(serde_json::json!({"enclaves":[]}))
     }
 
     #[test]
@@ -634,6 +681,7 @@ mod tests {
             let failed_enroll = finish(
                 claims,
                 None,
+                no_strays,
                 || Ok(Answer::Answered(reply.clone())),
                 |received| {
                     assert_eq!(received, &claim);
@@ -651,6 +699,7 @@ mod tests {
             finish(
                 claims,
                 None,
+                no_strays,
                 || {
                     assert!(claims.pending().unwrap().is_none());
                     calls.borrow_mut().push("admin setup");
@@ -693,6 +742,7 @@ mod tests {
             finish(
                 claims,
                 None,
+                no_strays,
                 || Ok(replies.next().unwrap()),
                 |v| {
                     assert_eq!(claims.pending().unwrap().as_ref(), Some(v));
@@ -723,6 +773,7 @@ mod tests {
             let err = finish(
                 claims,
                 None,
+                no_strays,
                 || {
                     setup_count += 1;
                     Ok(Answer::Answered(serde_json::json!({"enroll":fresh})))
@@ -742,6 +793,7 @@ mod tests {
             let err = finish(
                 claims,
                 None,
+                no_strays,
                 || {
                     passes += 1;
                     Ok(Answer::Answered(serde_json::json!({"complete":false,"service_setup":{"node_id":B}})))
@@ -962,7 +1014,9 @@ mod tests {
             one.reason,
             format!(
                 "Unclaimed Enclave {B} (server-desks) is not this server's: no enrollment claim this server saved \
-                 names it. An organization owner or admin removes it with `ekka enclave revoke {B} --confirm \
+                 names it. It may belong to another server's install that is still in progress. Check first: if \
+                 such an install is running, let it finish, then run sudo ekka-desk-host install here again. If none \
+                 is running, an organization owner or admin removes it with `ekka enclave revoke {B} --confirm \
                  server-desks`, then runs sudo ekka-desk-host install again."
             )
         );
@@ -975,8 +1029,11 @@ mod tests {
         let both = occupied(vec![row(B), row(C)], None).unwrap_err();
         assert!(both.reason.starts_with(&format!("Unclaimed Enclaves {B}, {C} (server-desks) are not")));
         assert!(both.reason.contains(
-            "saved names them. An organization owner or admin removes each with `ekka \
-                                      enclave revoke <id> --confirm server-desks`"
+            "saved names them. They may belong to other servers' installs that are still in progress. Check first:"
+        ));
+        assert!(both.reason.contains(
+            "If none is running, an organization owner or admin removes each with `ekka enclave revoke <id> \
+             --confirm server-desks`"
         ));
         assert!(!both.reason.contains('\n'));
 
@@ -986,6 +1043,173 @@ mod tests {
         assert_eq!(occupied(vec![claimed, laptop], None).unwrap(), None);
         let bad = json!({"name":"server-desks","enclave_id":"../x","claimed_by":null});
         assert!(occupied(vec![bad], None).unwrap_err().reason.contains("without a valid id"));
+    }
+
+    /// A row as `ekka enclave list --json` shows an unclaimed server Enclave.
+    fn server_row(id: &str) -> Value {
+        serde_json::json!({"name":"server-desks","enclave_id":id,"claimed_by":null,"health":"unclaimed"})
+    }
+
+    /// The new Enclave setup makes once the saved claim's Enclave is gone.
+    const Y: &str = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
+
+    /// What setup answers a fresh install: a claim for the new Enclave `Y`, then, once it is redeemed, done.
+    fn new_enclave_replies(saved: &Value) -> impl FnMut() -> Result<Answer> {
+        let mut fresh = saved.clone();
+        fresh["enclave_id"] = serde_json::json!(Y);
+        fresh["claim_id"] = serde_json::json!(Y);
+        let mut replies = vec![complete_for(Y), Answer::Answered(serde_json::json!({"complete":false,"enroll":fresh}))];
+        move || Ok(replies.pop().expect("setup ran more often than a fresh install needs"))
+    }
+
+    /// Servers A and B are in one organization. A saved claim X and was interrupted before redeeming it. B's
+    /// install names X as possibly another server's install in progress, and an admin revokes X anyway. Govern then
+    /// leaves X out of the fleet list, so A's next install clears the saved claim, continues as a fresh install and
+    /// enrolls with a fresh claim for a new Enclave. The install after that has nothing to refuse or clear.
+    #[test]
+    fn a_saved_claim_whose_enclave_was_revoked_for_another_servers_install_is_cleared_and_install_recovers() {
+        use serde_json::json;
+        const X: &str = B;
+        let server_a = crate::apply::tests::rig();
+        let server_b = crate::apply::tests::rig();
+        with_claims(|claims, x| {
+            assert_eq!(x["enclave_id"], X);
+            claims.save(&x).unwrap();
+            let listed = json!({"enclaves":[server_row(X)]});
+            let named = check_occupied(&server_b.layout, claims.tenant, &listed, None).unwrap_err();
+            assert!(named.reason.starts_with(&format!("Unclaimed Enclave {X} ")), "{}", named.reason);
+            assert!(named.reason.contains("may belong to another server's install that is still in progress"));
+
+            // The admin revokes X, and Govern lists the organization's Enclaves without it.
+            let revoked = json!({"enclaves":[]});
+            assert_eq!(redeemable(claims, claims.pending().unwrap(), &revoked).unwrap(), None);
+            assert!(!claims.path.join("enrollment-claim.json").exists());
+            assert_eq!(check_occupied(&server_a.layout, claims.tenant, &revoked, None).unwrap(), None);
+            let mut presented = Vec::new();
+            finish(
+                claims,
+                None,
+                || Ok(revoked.clone()),
+                new_enclave_replies(&x),
+                |claim| {
+                    presented.push(claim["enclave_id"].clone());
+                    // Govern refuses a revoked Enclave's claim.
+                    Ok(if claim["enclave_id"] == X { Redemption::Refresh } else { Redemption::Enrolled })
+                },
+                |_| panic!("no machine pass is needed"),
+            )
+            .unwrap();
+            assert_eq!(presented, [json!(Y)]);
+            assert_eq!(claims.pending().unwrap(), None);
+
+            // The next install: the new Enclave is the service's, and nothing is left to refuse or clear.
+            let after =
+                json!({"enclaves":[{"name":"server-desks","enclave_id":Y,"claimed_by":"enclave","health":"online"}]});
+            assert_eq!(redeemable(claims, claims.pending().unwrap(), &after).unwrap(), None);
+            assert_eq!(check_occupied(&server_a.layout, claims.tenant, &after, None).unwrap(), None);
+        });
+    }
+
+    /// One server saved claim X and was interrupted, then an admin revoked X from `ekka enclave list`. Govern may
+    /// answer a revoked Enclave's claim with anything (here an unclear failure, which keeps a claim for the next
+    /// install), so the next install never presents it: it clears the claim and enrolls with a fresh one. A claim
+    /// whose Enclave is still listed is kept, and an unreadable list clears nothing.
+    #[test]
+    fn a_saved_claim_whose_enclave_an_admin_revoked_on_a_single_server_is_cleared() {
+        use serde_json::json;
+        let r = crate::apply::tests::rig();
+        with_claims(|claims, x| {
+            claims.save(&x).unwrap();
+            // Still listed, as after any interrupted install: kept, and its row is this server's own.
+            let listed = json!({"enclaves":[server_row(B)]});
+            assert_eq!(redeemable(claims, claims.pending().unwrap(), &listed).unwrap(), Some(x.clone()));
+            assert_eq!(check_occupied(&r.layout, claims.tenant, &listed, Some(B)).unwrap(), None);
+            assert!(redeemable(claims, claims.pending().unwrap(), &json!({"error":"unavailable"})).is_err());
+            assert_eq!(claims.pending().unwrap(), Some(x.clone()));
+
+            let revoked = json!({"enclaves":[]});
+            assert_eq!(redeemable(claims, claims.pending().unwrap(), &revoked).unwrap(), None);
+            assert_eq!(claims.pending().unwrap(), None);
+            let mut presented = Vec::new();
+            finish(
+                claims,
+                None,
+                || Ok(revoked.clone()),
+                new_enclave_replies(&x),
+                |claim| {
+                    presented.push(claim["enclave_id"].clone());
+                    if claim["enclave_id"] == B {
+                        return Err(failed(
+                            "The Enclave could not confirm enrollment. The claim is saved for the next install.",
+                        ));
+                    }
+                    Ok(Redemption::Enrolled)
+                },
+                |_| panic!("no machine pass is needed"),
+            )
+            .unwrap();
+            assert_eq!(presented, [json!(Y)]);
+            assert_eq!(claims.pending().unwrap(), None);
+        });
+    }
+
+    /// Until the service is enrolled, the fleet is read again right before each setup run. An unclaimed server
+    /// Enclave that another install makes after install's first check (while Docker Engine and images install) is
+    /// named before setup can take it by its name. The row this server's own saved claim names is not, and once the
+    /// service is enrolled setup resumes its own Enclave without another read.
+    #[test]
+    fn a_stray_server_enclave_that_appears_after_the_first_check_is_named_before_setup_runs() {
+        use serde_json::json;
+        const C: &str = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+        let r = crate::apply::tests::rig();
+        with_claims(|claims, x| {
+            let quiet = json!({"enclaves":[]});
+            assert_eq!(check_occupied(&r.layout, claims.tenant, &quiet, None).unwrap(), None, "the first check");
+            // Read before setup run 1: nothing stray. Read before setup run 2: another install's row.
+            let mut lists = vec![json!({"enclaves":[server_row(C)]}), quiet];
+            let mut runs = 0;
+            let err = finish(
+                claims,
+                None,
+                || Ok(lists.pop().expect("one fleet read per setup run")),
+                || {
+                    runs += 1;
+                    assert_eq!(runs, 1, "setup ran while a stray server Enclave was listed");
+                    Ok(Answer::Refused("The gateway is not ready yet.".into()))
+                },
+                |_| panic!("nothing to redeem"),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert!(
+                err.reason.starts_with(&format!("Unclaimed Enclave {C} (server-desks) is not this server's")),
+                "{}",
+                err.reason
+            );
+            assert_eq!(runs, 1);
+            assert!(lists.is_empty());
+
+            // This server's own claim: its row is not stray, and after enrollment the fleet is not read again.
+            claims.save(&x).unwrap();
+            let mut fresh = x.clone();
+            fresh["claim_id"] = json!(C);
+            let mut replies = vec![complete(), Answer::Answered(json!({"complete":false,"enroll":fresh}))];
+            let mut reads = 0;
+            finish(
+                claims,
+                None,
+                || {
+                    reads += 1;
+                    Ok(json!({"enclaves":[server_row(B)]}))
+                },
+                || Ok(replies.pop().unwrap()),
+                |claim| Ok(if claim == &x { Redemption::Refresh } else { Redemption::Enrolled }),
+                |_| panic!("no machine pass is needed"),
+            )
+            .unwrap();
+            assert_eq!(reads, 1, "one read, before the run that issued the fresh claim");
+            assert_eq!(claims.pending().unwrap(), None);
+        });
     }
 
     #[test]
