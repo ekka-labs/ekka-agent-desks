@@ -84,11 +84,59 @@ pub fn checkpoint(home: &Path, tier: &str, owner: fsx::Owner) -> Result<Option<S
     }
 }
 
+/// What `login-started` holds once `ekka login` itself said no session was made.
+const NO_SESSION: &[u8] = b"no session";
+
+/// The supported way past a sign-in whose session cannot be confirmed revoked from this machine.
+pub const REVOKED_REMEDY: &str = "After revoking at Govern every EKKA session of the account used for the root \
+                                  sign-in, run: sudo ekka-desk-host install --sessions-revoked";
+
 /// A crash after Govern answers but before the CLI saves a token is an unknown outcome.
 pub fn before_login(home: &Path, owner: fsx::Owner) -> Result<()> {
     let dir = fsx::open_trusted_dir(home, home, owner.uid, None)?;
     fsx::write_at(&dir, "login-started", b"pending", 0o600, owner)?;
     Ok(())
+}
+
+/// Whether the pinned `ekka login`'s exit code shows Govern made no session. Govern makes one only when the device
+/// code is redeemed, which deletes the code. `ekka login` exits 2 when Govern's last answer was that the code was
+/// still waiting or had expired, which a redeemed (deleted) code never answers; once a code is redeemed and the
+/// answer lost, it ends otherwise. Any other ending, a signal included, may have left a session behind.
+pub fn login_made_no_session(code: Option<i32>) -> bool {
+    code == Some(2)
+}
+
+/// Records, after `ekka login` failed, that it made no session (`login_made_no_session`), so recovery may clear the
+/// folder without asking anyone to revoke anything.
+pub fn login_ended_without_session(home: &Path, owner: fsx::Owner) -> Result<()> {
+    let dir = fsx::open_trusted_dir(home, home, owner.uid, None)?;
+    fsx::write_at(&dir, "login-started", NO_SESSION, 0o600, owner)?;
+    Ok(())
+}
+
+/// Why a session may still be live at Govern after every saved credential was revoked and proven dead, or `None`
+/// when nothing is left. `current` is the CLI's saved credential (its hash), `login` the `login-started` marker and
+/// `before` the `switch-pending` marker (the credential's hash before an organization switch).
+fn unconfirmed(current: Option<&str>, login: Option<&[u8]>, before: Option<&[u8]>) -> Option<&'static str> {
+    if current.is_none() && login.is_some_and(|marker| marker != NO_SESSION) {
+        return Some(
+            "Root sign-in started but saved no refresh credential, so its session may still be live at Govern.",
+        );
+    }
+    if before.is_some() && (current.is_none() || before == current.map(str::as_bytes)) {
+        return Some(
+            "The organization switch saved no replacement credential, so a session it made may still be live at Govern.",
+        );
+    }
+    None
+}
+
+/// One line naming what failed and why the install's own sign-in could not be cleaned up after it.
+pub fn with_cleanup_error(original: crate::error::Error, cleanup: &crate::error::Error) -> crate::error::Error {
+    crate::error::Error {
+        kind: original.kind,
+        reason: format!("{} The root sign-in was not cleaned up: {}", original.reason, cleanup.reason),
+    }
 }
 
 /// An org switch may issue a separate refresh token. Remember which credential was current before it started.
@@ -101,10 +149,14 @@ pub fn before_switch(home: &Path, tier: &str, owner: fsx::Owner) -> Result<()> {
 
 pub type Response = (u16, Zeroizing<Vec<u8>>);
 
+/// Revokes every credential the folder saved and proves each can no longer refresh, then removes the folder. A
+/// session that may still be live without a saved credential stops it, unless `sessions_revoked`: the
+/// administrator's word, given with `--sessions-revoked`, that they revoked that account's sessions at Govern.
 pub fn cleanup(
     home: &Path,
     tier: &str,
     owner: fsx::Owner,
+    sessions_revoked: bool,
     mut post: impl FnMut(&str, &str) -> Result<Response>,
 ) -> Result<()> {
     let dir = fsx::open_trusted_dir(home, home, owner.uid, None)?;
@@ -121,9 +173,10 @@ pub fn cleanup(
         let bytes =
             Zeroizing::new(fsx::read_at(&dir, name, 65536)?.ok_or_else(|| failed("Missing cleanup credential."))?);
         let token = std::str::from_utf8(&bytes).map_err(|_| failed("Unreadable cleanup credential."))?;
+        let retry = "Run sudo ekka-desk-host install again to finish it.";
         let (status, _) = post(&format!("{origin}/govern/auth/logout"), token)?;
         if status != 204 {
-            return Err(refused(format!("Govern did not confirm sign-out (HTTP {status}). Cleanup is pending.")));
+            return Err(refused(format!("Govern did not confirm sign-out (HTTP {status}). {retry}")));
         }
         let (status, body) = post(&format!("{origin}/govern/auth/refresh"), token)?;
         #[derive(Deserialize)]
@@ -139,15 +192,16 @@ pub fn cleanup(
             save(&dir, owner, next)?;
         }
         return Err(refused(format!(
-            "Govern did not confirm rejection of the refresh credential (HTTP {status}). Cleanup is pending."
+            "Govern did not confirm rejection of the refresh credential (HTTP {status}). {retry}"
         )));
     }
     let current = current?;
-    if current.is_none() && fsx::read_at(&dir, "login-started", 64)?.is_some() {
-        return Err(refused("Root sign-in started but saved no refresh credential. Confirm the session outcome at Govern. Cleanup is pending."));
-    }
-    if before.is_some() && (current.is_none() || before.as_deref() == current.as_ref().map(String::as_bytes)) {
-        return Err(refused("The organization switch has no saved replacement credential. Confirm the outstanding session at Govern. Cleanup is pending."));
+    let login = fsx::read_at(&dir, "login-started", 64)?;
+    if let Some(why) = unconfirmed(current.as_deref(), login.as_deref(), before.as_deref()) {
+        if !sessions_revoked {
+            return Err(refused(format!("{why} {REVOKED_REMEDY}")));
+        }
+        eprintln!("   removed the unfinished root sign-in for {tier}: you revoked its sessions at Govern");
     }
     // A restart partway through deletion must not mistake a lone access file for a lost refresh credential.
     for path in [home.join("login-started"), home.join("switch-pending"), state(home, tier).join("token.jwt")] {
@@ -161,9 +215,9 @@ pub fn cleanup(
     sync_parent(home)
 }
 
-pub fn recover(l: &Layout, owner: fsx::Owner) -> Result<()> {
+pub fn recover(l: &Layout, owner: fsx::Owner, sessions_revoked: bool) -> Result<()> {
     for (tier, home) in pending(l)? {
-        cleanup(&home, tier, owner, crate::net::session_request)?;
+        cleanup(&home, tier, owner, sessions_revoked, crate::net::session_request)?;
     }
     Ok(())
 }
@@ -179,7 +233,7 @@ mod tests {
         std::fs::create_dir_all(r.layout.top.join("var/lib")).unwrap();
         let home = begin(&r.layout, "prod").unwrap();
         before_login(&home, owner).unwrap();
-        assert!(cleanup(&home, "prod", owner, |_, _| panic!("no refresh token was saved")).is_err());
+        assert!(cleanup(&home, "prod", owner, false, |_, _| panic!("no refresh token was saved")).is_err());
         assert_eq!(pending(&r.layout).unwrap(), [("prod", home)]);
     }
 
@@ -193,15 +247,89 @@ mod tests {
         std::fs::create_dir(&store).unwrap();
         std::fs::write(store.join("refresh.jwt"), "old").unwrap();
         before_switch(&home, "prod", owner).unwrap();
-        let result = cleanup(&home, "prod", owner, |url, _| {
+        let result = cleanup(&home, "prod", owner, false, |url, _| {
             if url.ends_with("/logout") {
                 Ok((204, vec![].into()))
             } else {
                 Ok((401, br#"{"error":"invalid_grant"}"#.to_vec().into()))
             }
         });
-        assert!(result.unwrap_err().reason.contains("no saved replacement"));
+        assert!(result.unwrap_err().reason.contains("saved no replacement"));
         assert!(home.exists());
+    }
+
+    fn revoked(url: &str, _: &str) -> Result<Response> {
+        let body: &[u8] = if url.ends_with("/logout") { b"" } else { br#"{"error":"invalid_grant"}"# };
+        Ok((if url.ends_with("/logout") { 204 } else { 401 }, body.to_vec().into()))
+    }
+
+    /// `ekka login` that ended with Govern's own "still waiting" or "expired" (exit 2) made no session, so the
+    /// next install clears the folder by itself. Any other ending may have made one.
+    #[test]
+    fn a_root_login_that_made_no_session_is_cleared_without_anyone_revoking_anything() {
+        assert!(login_made_no_session(Some(2)));
+        for code in [None, Some(0), Some(1), Some(66), Some(70), Some(130)] {
+            assert!(!login_made_no_session(code), "{code:?}");
+        }
+        let r = crate::apply::tests::rig();
+        let owner = crate::apply::tests::me();
+        std::fs::create_dir_all(r.layout.top.join("var/lib")).unwrap();
+        let home = begin(&r.layout, "prod").unwrap();
+        before_login(&home, owner).unwrap();
+        login_ended_without_session(&home, owner).unwrap();
+        cleanup(&home, "prod", owner, false, |_, _| panic!("nothing was saved to revoke")).unwrap();
+        assert!(!home.exists());
+        assert!(pending(&r.layout).unwrap().is_empty(), "a later install is not blocked");
+    }
+
+    /// A root sign-in whose session may be live stops install with the one supported way past it, and only that
+    /// way (`--sessions-revoked`, after the administrator revoked the sessions at Govern) clears it. A credential
+    /// the folder did save is still revoked and proven dead first; Govern refusing that still stops install.
+    #[test]
+    fn a_session_that_may_be_live_needs_the_administrators_word_after_revoking_it_at_govern() {
+        let r = crate::apply::tests::rig();
+        let owner = crate::apply::tests::me();
+        std::fs::create_dir_all(r.layout.top.join("var/lib")).unwrap();
+        let home = begin(&r.layout, "prod").unwrap();
+        before_login(&home, owner).unwrap();
+        let stop = cleanup(&home, "prod", owner, false, revoked).unwrap_err();
+        assert!(stop.reason.contains("may still be live at Govern"), "{}", stop.reason);
+        assert!(stop.reason.ends_with(REVOKED_REMEDY));
+        assert!(!stop.reason.contains('\n'));
+        assert!(home.exists());
+        cleanup(&home, "prod", owner, true, |_, _| panic!("nothing was saved to revoke")).unwrap();
+        assert!(!home.exists());
+
+        // A switch that saved no replacement: the known credential is revoked first, even with the word.
+        let home = begin(&r.layout, "prod").unwrap();
+        let store = state(&home, "prod");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(store.join("refresh.jwt"), "old").unwrap();
+        before_switch(&home, "prod", owner).unwrap();
+        let refused_by_govern = cleanup(&home, "prod", owner, true, |_, _| Ok((503, vec![].into())));
+        assert!(refused_by_govern.unwrap_err().reason.contains("install again"));
+        assert!(home.exists());
+        let stop = cleanup(&home, "prod", owner, false, revoked).unwrap_err();
+        assert!(stop.reason.contains("saved no replacement") && stop.reason.ends_with(REVOKED_REMEDY));
+        let mut seen = Vec::new();
+        cleanup(&home, "prod", owner, true, |url, token| {
+            seen.push((url.rsplit('/').next().unwrap().to_owned(), token.to_owned()));
+            revoked(url, token)
+        })
+        .unwrap();
+        assert_eq!(seen, [("logout".to_owned(), "old".to_owned()), ("refresh".to_owned(), "old".to_owned())]);
+        assert!(pending(&r.layout).unwrap().is_empty());
+    }
+
+    /// When install fails and its own sign-in cannot be cleaned up either, one line names both.
+    #[test]
+    fn a_failed_install_and_a_failed_cleanup_are_named_together() {
+        let both = with_cleanup_error(refused("EKKA sign-in did not complete."), &failed("Govern did not answer."));
+        assert_eq!(both.kind, crate::error::Kind::Refused);
+        assert_eq!(
+            both.reason,
+            "EKKA sign-in did not complete. The root sign-in was not cleaned up: Govern did not answer."
+        );
     }
 
     #[test]
@@ -218,25 +346,19 @@ mod tests {
         std::fs::write(&refresh, "second").unwrap();
         let resp = |s, b: &str| Ok((s, Zeroizing::new(b.as_bytes().to_vec())));
         for (status, body) in [(503, ""), (401, "{}"), (200, r#"{"refresh_token":"third"}"#)] {
-            let attempt =
-                cleanup(
-                    &home,
-                    "dev",
-                    owner,
-                    |url, _| {
-                        if url.ends_with("/logout") {
-                            resp(204, "")
-                        } else {
-                            resp(status, body)
-                        }
-                    },
-                );
+            let attempt = cleanup(&home, "dev", owner, false, |url, _| {
+                if url.ends_with("/logout") {
+                    resp(204, "")
+                } else {
+                    resp(status, body)
+                }
+            });
             assert!(attempt.is_err());
             assert_eq!(pending(&r.layout).unwrap(), [("dev", home.clone())]);
         }
         let mut revoked = Vec::new();
         let mut proved = Vec::new();
-        cleanup(&home, "dev", owner, |url, token| {
+        cleanup(&home, "dev", owner, false, |url, token| {
             assert!(url.starts_with("https://govern.dev.ekka.ai/govern/auth/"));
             if url.ends_with("/logout") {
                 revoked.push(token.to_owned());

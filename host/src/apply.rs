@@ -515,14 +515,23 @@ fn local_adapter(pin: &Pinned, staged: &Path, dev_uid: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// How many more times a lock file is opened after the system says it is missing.
+const LOCK_OPEN_RETRIES: u32 = 5;
+
 pub fn exclusive_lock(dir: &OwnedFd, name: &str) -> Result<OwnedFd> {
-    let fd = openat(
-        dir,
-        name,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|e| errno("opening the install lock", e))?;
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // macOS can tell one of two callers creating the same new file at once that it is missing (ENOENT), although
+    // the open creates it. The other caller's file is there a moment later, so the open is tried again, a few times.
+    let mut retries = 0;
+    let fd = loop {
+        match openat(dir, name, flags, Mode::from_raw_mode(0o600)) {
+            Err(Errno::NOENT) if retries < LOCK_OPEN_RETRIES => {
+                retries += 1;
+                std::thread::yield_now();
+            }
+            opened => break opened.map_err(|e| errno("opening the install lock", e))?,
+        }
+    };
     rustix::fs::flock(&fd, rustix::fs::FlockOperation::LockExclusive)
         .map_err(|e| errno("taking the install lock", e))?;
     Ok(fd)
@@ -1088,6 +1097,30 @@ pub(crate) mod tests {
             }
         }
         out
+    }
+
+    /// Callers that create the same new lock file at once each get it: none is told the file is missing.
+    #[test]
+    fn callers_creating_the_same_new_lock_at_once_all_get_it() {
+        use std::sync::Barrier;
+        for _ in 0..40 {
+            let temp = tempfile::tempdir().unwrap();
+            let dir: OwnedFd = std::fs::File::open(temp.path()).unwrap().into();
+            let start = Barrier::new(6);
+            std::thread::scope(|scope| {
+                let callers: Vec<_> = (0..6)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            exclusive_lock(&dir, ".install.lock").map(drop)
+                        })
+                    })
+                    .collect();
+                for c in callers {
+                    c.join().unwrap().unwrap();
+                }
+            });
+        }
     }
 
     #[test]

@@ -59,12 +59,14 @@ const HELP: &str =
     "ekka-desk-host: installs and checks one EKKA desk server on Linux. With `ekka`, it is one of the two
 programs an EKKA server runs: no shell script, no Python, no Compose.
 
-  sudo ekka-desk-host install [--env <env>] [--org <slug or id>] [--admin-email <address>] [--local-build <dir>] [--no-setup] [--no-docker-install]
+  sudo ekka-desk-host install [--env <env>] [--org <slug or id>] [--admin-email <address>] [--local-build <dir>] [--no-setup] [--no-docker-install] [--sessions-revoked]
       Signs you in as the person who ran sudo. Install uses the organization where you are an owner or admin.
       If you manage several, choose one or pass --org. A retry uses the reserved organization and environment.
       A new server uses prod. Direct root sign-in uses a temporary private home.
       Installs Docker Engine if needed, the service accounts, the pinned programs and the system services.
       --no-setup stops after the machine part. --no-docker-install requires an existing Engine.
+      --sessions-revoked: an earlier root sign-in did not finish and its session may still be live. Revoke at Govern
+      every session of the account it used, then pass this so install removes that sign-in's local record.
       --local-build <dir> (--env dev only) installs the builds <dir>/local-build.json names, by their sha256.
 
   Who may read the desks is Govern's: an owner or admin runs `ekka desk access add <email>` (or `remove`), on
@@ -147,6 +149,7 @@ fn parse_install_for(args: &[String], server: bool) -> Result<install::Args> {
             "--admin-email" if server => {
                 a.admin_email = Some(value(args, &mut i, "--admin-email")?);
             }
+            "--sessions-revoked" if server => a.sessions_revoked = true,
             other => return Err(usage(format!("install does not take {other:?}"))),
         }
         i += 1;
@@ -418,6 +421,14 @@ mod tests {
     fn bare_install_is_valid_on_a_server() {
         assert!(parse_install_for(&[], true).is_ok());
         assert!(parse_install_for(&[], false).is_err());
+    }
+
+    #[test]
+    fn only_server_install_takes_the_revoked_sessions_word() {
+        let args = s(&["--sessions-revoked"]);
+        assert!(parse_install_for(&args, true).unwrap().sessions_revoked);
+        assert!(!parse_install_for(&[], true).unwrap().sessions_revoked);
+        assert!(parse_install_for(&args, false).is_err());
     }
 
     #[test]

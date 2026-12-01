@@ -105,7 +105,9 @@ mod tests {
         let session = crate::session_cleanup::begin(&r.layout, "prod").unwrap();
         std::fs::create_dir(session.join(".ekka")).unwrap();
         std::fs::write(session.join(".ekka/refresh.jwt"), "fixture").unwrap();
-        assert!(crate::session_cleanup::cleanup(&session, "prod", root, |_, _| Ok((503, vec![].into()))).is_err());
+        assert!(
+            crate::session_cleanup::cleanup(&session, "prod", root, false, |_, _| Ok((503, vec![].into()))).is_err()
+        );
         assert!(ready().unwrap_err().reason.contains("cleanup is pending"));
         std::fs::remove_dir_all(session).unwrap();
         ready().unwrap();

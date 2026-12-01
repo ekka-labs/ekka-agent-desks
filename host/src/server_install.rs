@@ -28,9 +28,11 @@ pub fn tier(request: &str, reservation: Option<&Tenant>) -> Result<String> {
     Ok(env.into())
 }
 
+/// The person who ran sudo, or `None` for a direct-root install: no sudo at all, or root running sudo from a root
+/// shell (sudo then names root itself, which only root can produce).
 pub fn sudo_identity(uid: Option<&str>, name: Option<&str>) -> Result<Option<(u32, String)>> {
     match (uid, name) {
-        (None, None) => Ok(None),
+        (None, None) | (Some("0"), Some("root")) => Ok(None),
         (Some(uid), Some(name)) if !name.is_empty() => {
             let uid = uid
                 .parse()
@@ -177,14 +179,7 @@ fn check_occupied(l: &os::Layout, tenant: &Tenant, fleet: &Value, saved_node: Op
         }
     }
     if node.is_none() {
-        let mut unclaimed = rows.iter().filter(|row| row["name"] == "server-desks" && row["claimed_by"].is_null());
-        if let Some(row) = unclaimed.next() {
-            // Only a persisted claim ties an unclaimed fleet row to this server.
-            let matches_retry = saved_node.is_some_and(|id| row["enclave_id"] == id);
-            if !matches_retry || unclaimed.next().is_some() {
-                return Err(refused("An unclaimed server Enclave does not match this installation's enrollment."));
-            }
-        }
+        unclaimed_not_ours(rows, saved_node)?;
     }
     let binding = crate::binding::Binding::read(&l.binding())?;
     let record = optional_json(&l.d().join(registration::RECORD))?
@@ -214,6 +209,44 @@ fn check_occupied(l: &os::Layout, tenant: &Tenant, fleet: &Value, saved_node: Op
         }
     }
     Ok(node)
+}
+
+/// The name `ekka desk setup --this-server` gives the server's Enclave.
+const SERVER_ENCLAVE: &str = "server-desks";
+
+/// Refuses, before enrollment, an unclaimed `server-desks` Enclave in the organization that is not provably this
+/// server's, naming each one and how an admin removes it. `ekka desk setup` would otherwise take such a row by its
+/// name alone. The one proof that an unclaimed row is this server's is the claim Govern issued for it bound to this
+/// server's service key, which install saves (root's) before the service redeems it: Govern records an Enclave's key
+/// only when a claim is redeemed, so it has none to compare for an unclaimed row.
+fn unclaimed_not_ours(rows: &[Value], saved_node: Option<&str>) -> Result<()> {
+    let mut foreign = Vec::new();
+    for row in rows.iter().filter(|r| r["name"] == SERVER_ENCLAVE && r["claimed_by"].is_null()) {
+        let id = row["enclave_id"]
+            .as_str()
+            .filter(|id| crate::util::is_uuid(id))
+            .ok_or_else(|| refused("Govern listed an unclaimed server Enclave without a valid id."))?;
+        if saved_node != Some(id) {
+            foreign.push(id);
+        }
+    }
+    let (rows, it, each) = match foreign.as_slice() {
+        [] => return Ok(()),
+        [id] => (
+            format!("Unclaimed Enclave {id} ({SERVER_ENCLAVE}) is"),
+            "it",
+            format!("it with `ekka enclave revoke {id}"),
+        ),
+        ids => (
+            format!("Unclaimed Enclaves {} ({SERVER_ENCLAVE}) are", ids.join(", ")),
+            "them",
+            "each with `ekka enclave revoke <id>".into(),
+        ),
+    };
+    Err(refused(format!(
+        "{rows} not this server's: no enrollment claim this server saved names {it}. An organization owner or admin \
+         removes {each} --confirm {SERVER_ENCLAVE}`, then runs sudo ekka-desk-host install again."
+    )))
 }
 
 fn optional_json(path: &Path) -> Result<Option<Value>> {
@@ -444,7 +477,8 @@ fn stage_bytes(parent: &Path, version: String, bytes: &[u8]) -> Result<(tempfile
 pub fn install(mut args: install::Args, caller: impl FnOnce() -> Result<Option<os::User>>) -> Result<ExitCode> {
     let l = crate::developer_layout()?;
     let _session_lock = session_cleanup::lock(&l, ROOT)?;
-    session_cleanup::recover(&l, ROOT)?;
+    // `--sessions-revoked` speaks only for sign-ins left before this run.
+    session_cleanup::recover(&l, ROOT, args.sessions_revoked)?;
     let person = caller()?;
     let reserved = Tenant::read(&l, ROOT)?;
     args.env = tier(&args.env, reserved.as_ref())?;
@@ -466,7 +500,11 @@ pub fn install(mut args: install::Args, caller: impl FnOnce() -> Result<Option<o
         if admin.person.is_none() {
             session_cleanup::before_login(&admin.home, ROOT)?;
         }
-        if !admin.run(&login_args(args.admin_email.as_deref()), true)?.status.success() {
+        let login = admin.run(&login_args(args.admin_email.as_deref()), true)?.status;
+        if !login.success() {
+            if admin.person.is_none() && session_cleanup::login_made_no_session(login.code()) {
+                session_cleanup::login_ended_without_session(&admin.home, ROOT)?;
+            }
             return Err(refused("EKKA sign-in did not complete."));
         }
         let tenant = admin.use_org(reserved.as_ref(), &args.org)?;
@@ -483,7 +521,7 @@ pub fn install(mut args: install::Args, caller: impl FnOnce() -> Result<Option<o
         let saved_node = saved.as_ref().and_then(|v| v["enclave_id"].as_str());
         let node = check_occupied(&l, &tenant, &admin.json(&["enclave", "list", "--json"])?, saved_node)?;
         let default_profile = args.identity_profile.as_os_str().is_empty();
-        let profile = service_setup::install_profile(&l, &held.dir, &mut args.identity_profile, &tenant)?;
+        let profile = service_setup::install_profile(&l, &held.dir, &mut args.identity_profile, &tenant, ROOT)?;
         tenant.reserve(&l, ROOT, &held)?;
         let owner = admin.person.map_or(ROOT, |(uid, gid)| Owner { uid, gid });
         let work = Workspace::open(&held.dir, &l, owner)?;
@@ -538,10 +576,13 @@ pub fn install(mut args: install::Args, caller: impl FnOnce() -> Result<Option<o
         )?;
         machine()
     })();
-    if admin.person.is_none() {
-        session_cleanup::recover(&l, ROOT)?;
-    }
-    let out = work?;
+    // This run's own sign-in: never cleared on `--sessions-revoked`, which predates it.
+    let cleaned = if admin.person.is_none() { session_cleanup::recover(&l, ROOT, false) } else { Ok(()) };
+    let out = match (work, cleaned) {
+        (Ok(out), Ok(())) => out,
+        (Err(e), Ok(())) | (Ok(_), Err(e)) => return Err(e),
+        (Err(original), Err(cleanup)) => return Err(session_cleanup::with_cleanup_error(original, &cleanup)),
+    };
     let l = crate::developer_layout()?;
     if !args.no_setup {
         crate::server_ready::record(&l, ROOT, true)?;
@@ -761,10 +802,16 @@ mod tests {
     #[test]
     fn sudo_requires_a_matching_personal_account() {
         assert_eq!(sudo_identity(None, None).unwrap(), None);
-        for facts in
-            [(Some("0"), Some("root")), (None, Some("alice")), (Some("1001"), None), (Some("x"), Some("alice"))]
-        {
-            assert!(sudo_identity(facts.0, facts.1).is_err());
+        // Root running sudo from a root shell is a direct-root install, not a person.
+        assert_eq!(sudo_identity(Some("0"), Some("root")).unwrap(), None);
+        for facts in [
+            (Some("0"), Some("alice")),
+            (Some("0"), Some("")),
+            (None, Some("alice")),
+            (Some("1001"), None),
+            (Some("x"), Some("alice")),
+        ] {
+            assert!(sudo_identity(facts.0, facts.1).is_err(), "{facts:?}");
         }
         let bash = Path::new("/bin/bash");
         let verify =
@@ -895,6 +942,50 @@ mod tests {
         std::fs::remove_file(r.layout.adapter_config()).unwrap();
         write("prod", B);
         assert!(check_occupied(&r.layout, &tenant, &fleet, None).is_err());
+    }
+
+    /// Before enrollment, an unclaimed `server-desks` Enclave is taken only when this server's saved claim names
+    /// it. Any other is refused in one line naming it and the command an admin removes it with, never adopted by
+    /// name. A claimed row (the runner resumes one only for its registered key) and other names are left alone.
+    #[test]
+    fn an_unclaimed_server_enclave_is_named_with_how_to_remove_it_unless_this_servers_claim_names_it() {
+        use serde_json::json;
+        const C: &str = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+        let r = crate::apply::tests::rig();
+        let tenant = Tenant { env: "dev".into(), org: A.into() };
+        let row = |id: &str| json!({"name":"server-desks","enclave_id":id,"claimed_by":null,"health":"unclaimed"});
+        let fleet = |rows: Vec<Value>| json!({ "enclaves": rows });
+        let occupied = |rows, saved| check_occupied(&r.layout, &tenant, &fleet(rows), saved);
+
+        let one = occupied(vec![row(B)], None).unwrap_err();
+        assert_eq!(
+            one.reason,
+            format!(
+                "Unclaimed Enclave {B} (server-desks) is not this server's: no enrollment claim this server saved \
+                 names it. An organization owner or admin removes it with `ekka enclave revoke {B} --confirm \
+                 server-desks`, then runs sudo ekka-desk-host install again."
+            )
+        );
+        assert!(occupied(vec![row(B)], Some(A)).unwrap_err().reason.contains(B));
+        assert_eq!(occupied(vec![row(B)], Some(B)).unwrap(), None, "the row this server's saved claim names");
+
+        // Beside the saved claim's row, only the other is named.
+        let other = occupied(vec![row(B), row(C)], Some(B)).unwrap_err();
+        assert!(other.reason.starts_with(&format!("Unclaimed Enclave {C} ")) && !other.reason.contains(B));
+        let both = occupied(vec![row(B), row(C)], None).unwrap_err();
+        assert!(both.reason.starts_with(&format!("Unclaimed Enclaves {B}, {C} (server-desks) are not")));
+        assert!(both.reason.contains(
+            "saved names them. An organization owner or admin removes each with `ekka \
+                                      enclave revoke <id> --confirm server-desks`"
+        ));
+        assert!(!both.reason.contains('\n'));
+
+        // Claimed rows, other names and a valid enrollment are not this check's.
+        let claimed = json!({"name":"server-desks","enclave_id":C,"claimed_by":"member","health":"offline"});
+        let laptop = json!({"name":"laptop","enclave_id":C,"claimed_by":null,"health":"unclaimed"});
+        assert_eq!(occupied(vec![claimed, laptop], None).unwrap(), None);
+        let bad = json!({"name":"server-desks","enclave_id":"../x","claimed_by":null});
+        assert!(occupied(vec![bad], None).unwrap_err().reason.contains("without a valid id"));
     }
 
     #[test]

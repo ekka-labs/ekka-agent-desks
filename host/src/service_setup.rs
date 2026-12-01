@@ -228,6 +228,37 @@ pub fn settings_match(v: &Value, binding: &Binding, node: &str, gateway: &str) -
     Ok(())
 }
 
+/// The OIDC subject the enrolled Enclave signs in to this gateway as (`user:oidc:enclave/<node>`, the form `ekka`
+/// gives its executor), from root's own record of the enrolled node (`machine/service-setup.json`), and only while
+/// that record is this installation's, for this gateway. `None` before the node is known.
+pub fn enclave_subject(l: &Layout, root: Owner, binding: &Binding, gateway: &str) -> Result<Option<String>> {
+    let machine = match fsx::walk_trusted(&l.ekka_dev(), &l.top, root.uid, None)? {
+        fsx::Walk::Found(fd, _) => fd,
+        fsx::Walk::Missing(_) => return Ok(None),
+    };
+    let Some(settings) = json_at(&machine, SETTINGS)? else { return Ok(None) };
+    let Some(node) = settings["node_id"].as_str() else { return Ok(None) };
+    Ok(settings_match(&settings, binding, node, gateway).ok().map(|()| format!("user:oidc:enclave/{node}")))
+}
+
+/// The previous installer's default profile, in the service account's run folder (`D/run`, which the service
+/// owns): read by root through folder handles, never through a link, without waiting on a FIFO, only as a regular
+/// file the service owns, and at most 64 KiB. `None` when it is not there.
+fn legacy_profile(l: &Layout, root: Owner) -> Result<Option<Vec<u8>>> {
+    let d = match fsx::walk_trusted(&l.d(), &l.top, root.uid, None)? {
+        fsx::Walk::Found(fd, _) => fd,
+        fsx::Walk::Missing(_) => return Ok(None),
+    };
+    let Some(run) = fsx::private_dir(&d, "run", &l.run_dir(), l.uid)? else { return Ok(None) };
+    let what = l.run_dir().join(PROFILE).display().to_string();
+    let Some(fd) = fsx::open_file_at(&run, PROFILE)? else { return Ok(None) };
+    let st = rustix::fs::fstat(&fd).map_err(|e| failed(format!("reading {what}: {e}")))?;
+    if st.st_uid != l.uid {
+        return Err(refused(format!("{what} is not the service account's file.")));
+    }
+    fsx::read_regular(fd, &what, MAX).map(Some)
+}
+
 /// Prefer the machine's saved profile. The previous installer kept its default
 /// in the service account's run directory, which the admin cannot open.
 pub fn install_profile(
@@ -235,13 +266,16 @@ pub fn install_profile(
     machine: &OwnedFd,
     requested: &mut PathBuf,
     tenant: &Tenant,
+    root: Owner,
 ) -> Result<crate::identity::Profile> {
     use crate::identity::Profile;
     let profile = if requested.as_os_str().is_empty() {
         if let Some(value) = json_at(machine, PROFILE)? {
             Profile::parse(&value.to_string())?
-        } else if l.run_dir().join(PROFILE).try_exists().map_err(|e| failed(e.to_string()))? {
-            Profile::load(&l.run_dir().join(PROFILE))?
+        } else if let Some(bytes) = legacy_profile(l, root)? {
+            let text =
+                std::str::from_utf8(&bytes).map_err(|_| refused("The previous identity profile is not text."))?;
+            Profile::parse(text)?
         } else {
             Profile { schema: crate::identity::SCHEMA.into(), org: tenant.org.clone(), registration: None }
         }
@@ -435,14 +469,17 @@ mod tests {
         let legacy = l.run_dir().join(PROFILE);
         std::fs::write(&legacy, profile.to_string()).unwrap();
         let work = Workspace::open(&dir, l, own.dev).unwrap();
-        let initial = install_profile(l, &dir, &mut PathBuf::new(), &tenant).unwrap();
+        let initial = install_profile(l, &dir, &mut PathBuf::new(), &tenant, own.root).unwrap();
         let admin = work.prepare_profile(&dir, &initial, own.root, own.dev).unwrap();
         assert!(!admin.starts_with(l.enclave_home()) && !admin.starts_with(l.run_dir()));
         profile["registration"] = answer.clone();
         std::fs::write(&admin, profile.to_string()).unwrap();
         work.save_profile(&dir, &tenant, own.root).unwrap();
-        assert_eq!(install_profile(l, &dir, &mut PathBuf::new(), &tenant).unwrap().registration, Some(answer.clone()));
-        assert!(install_profile(l, &dir, &mut enrollment.clone(), &tenant).is_err());
+        assert_eq!(
+            install_profile(l, &dir, &mut PathBuf::new(), &tenant, own.root).unwrap().registration,
+            Some(answer.clone())
+        );
+        assert!(install_profile(l, &dir, &mut enrollment.clone(), &tenant, own.root).is_err());
         let settings = json!({"node_id":node,"tenant_id":b.org,"tier":b.env,"installation_id":b.installation_id,
             "gateway_id":answer["gateway"]["gateway_id"],"catalog_version":"1.0.0","connection":{
                 "base_url":format!("unix:{}",l.adapter_socket().display()),"inputs":{"socket":l.adapter_socket()},
@@ -480,6 +517,55 @@ mod tests {
         save(&changed).unwrap();
         assert_ne!(restart_needed(&dir, own.root).unwrap().unwrap(), digest);
     }
+
+    /// Root reads the previous installer's profile in the service's run folder only as the service's own regular
+    /// file: a link in its place is refused, not followed; a FIFO is refused at once, never waited on; a file larger
+    /// than 64 KiB or someone else's is refused.
+    #[test]
+    fn the_previous_profile_is_never_read_through_a_link_or_a_fifo() {
+        use crate::apply::tests::{owners, registered, rig};
+        let mut r = rig();
+        let own = owners();
+        let b = registered(&mut r, own);
+        let l = r.layout.clone();
+        let dir = fsx::open_trusted_dir(&l.ekka_dev(), &l.top, own.root.uid, None).unwrap();
+        let tenant = Tenant { env: b.env.clone(), org: b.org.clone() };
+        let legacy = l.run_dir().join(PROFILE);
+        let profile = json!({"schema":crate::identity::SCHEMA,"org":b.org}).to_string();
+        let read = || install_profile(&l, &dir, &mut PathBuf::new(), &tenant, own.root);
+
+        let elsewhere = r.dir.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, &profile).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &legacy).unwrap();
+        assert!(read().unwrap_err().reason.contains("link"), "a link is refused, never followed");
+        std::fs::remove_file(&legacy).unwrap();
+
+        let made = Command::new("/usr/bin/mkfifo").arg(&legacy).status().unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (fifo_layout, fifo_dir, fifo_tenant) = (l.clone(), dir.try_clone().unwrap(), tenant.clone());
+        std::thread::spawn(move || {
+            let answer = install_profile(&fifo_layout, &fifo_dir, &mut PathBuf::new(), &fifo_tenant, own.root);
+            tx.send(answer.map(|_| ()).map_err(|e| e.reason)).unwrap();
+        });
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("reading a FIFO must not wait");
+        assert!(answer.unwrap_err().contains("not a regular file"));
+        std::fs::remove_file(&legacy).unwrap();
+
+        std::fs::write(&legacy, " ".repeat(64 * 1024 + 1)).unwrap();
+        assert!(read().unwrap_err().reason.contains("larger than"));
+        std::fs::remove_file(&legacy).unwrap();
+
+        // A file someone else owns (here root's, linked in where this platform lets a user do that).
+        if std::fs::hard_link("/private/etc/hosts", &legacy).is_ok() {
+            assert!(read().unwrap_err().reason.contains("not the service account's"));
+            std::fs::remove_file(&legacy).unwrap();
+        }
+
+        std::fs::write(&legacy, &profile).unwrap();
+        assert_eq!(read().unwrap().org, b.org, "the service's own regular file is read");
+    }
+
     #[test]
     fn the_published_service_key_has_only_public_fields() {
         let mut key = json!({"machine_id":"host-id","public_jwk":{"kty":"OKP","alg":"EdDSA","crv":"Ed25519",
