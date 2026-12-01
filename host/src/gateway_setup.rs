@@ -523,17 +523,21 @@ pub fn setup(
     let result = bootstrap::reconcile(&mut exchange, gateway, &ctx.gateway_id, &ctx.want, now);
     out.authorization_used = exchange.sent;
     let reached = exchange.issued;
-    // Stopped part way, any of the organization's profiles may be at the gateway: the wanted ones and those on their
-    // way out. A later setup removes only what it finds there, never a wanted or shipped one.
+    // Stopped part way, any of the organization's profiles may be at the gateway: the wanted ones, those whose files
+    // wait for install, and those on their way out. A later setup removes only what it finds there, never a wanted or
+    // shipped one.
     let mut found = ctx.want.organization.clone();
-    let leaving: Vec<_> = ctx
+    let earlier = ctx
         .want
-        .retire
+        .carried
         .iter()
-        .filter(|r| !found.iter().any(|l| l.name == r.name))
-        .map(|r| OrgRecord { state: OrgState::Leaving, ..r.clone() })
-        .collect();
-    found.extend(leaving);
+        .map(|r| OrgRecord { state: OrgState::Differs, ..r.clone() })
+        .chain(ctx.want.retire.iter().map(|r| OrgRecord { state: OrgState::Leaving, ..r.clone() }));
+    for r in earlier.collect::<Vec<_>>() {
+        if !found.iter().any(|l| l.name == r.name) {
+            found.push(r);
+        }
+    }
     let (ready, changed, problems) = match result {
         Ok(r) => {
             out.state = if r.ready { State::Done } else { State::NotReady };
@@ -1171,6 +1175,77 @@ mod tests {
         assert!(moved.changed.iter().any(|c| c.starts_with("removed the acme-push profile")), "{moved:?}");
         assert!(!gw.profiles.iter().any(|p| p.name == "acme-push"), "never left at the gateway");
         assert_eq!(check(l, owners()).unwrap().organization_profiles, [rec("acme2", &renamed, OrgState::Loaded)]);
+    }
+
+    /// A profile whose host is edited in place, set up again before install, then taken out, is never left untracked:
+    /// the setup before install still records it (as differing), and the setup after install removes it.
+    #[test]
+    fn a_profile_whose_host_is_edited_in_place_then_removed_is_never_left_untracked() {
+        let (r, _) = installed();
+        let l = &r.layout;
+        let good = crate::profiles::tests::GOOD;
+        let dir = l.org_profiles();
+        crate::profiles::tests::plant(&l.top, &dir, &[("acme-push.yaml", good)]);
+        install_again(&r);
+        let mut gw = FakeGateway::default();
+        assert!(run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw).ok);
+        // The host edited in place, and setup run with no install before it.
+        let moved = good.replace("git.acme.example.com", "git2.acme.example.com");
+        std::fs::write(dir.join("acme-push.yaml"), &moved).unwrap();
+        let ctx = Context::load(l, owners()).unwrap();
+        assert_eq!(ctx.want.waiting, ["acme-push"]);
+        assert_eq!(ctx.want.carried, [rec("acme-push", good, OrgState::Loaded)]);
+        let res = run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw);
+        assert_eq!(res.state, State::NotReady, "{res:?}");
+        let s = crate::status::status_with(l, &r.pins, None, owners());
+        assert_eq!(s.organization_profiles, [rec("acme-push", &moved, OrgState::Differs)], "still tracked");
+        // Taken out, then install: setup removes it.
+        std::fs::remove_file(dir.join("acme-push.yaml")).unwrap();
+        install_again(&r);
+        let done = run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw);
+        assert!(done.ok, "{done:?}");
+        assert!(done.changed.iter().any(|c| c.starts_with("removed the acme-push profile")), "{done:?}");
+        assert!(!gw.profiles.iter().any(|p| p.name == "acme-push"), "never left at the gateway");
+        assert!(crate::status::status_with(l, &r.pins, None, owners()).organization_profiles.is_empty());
+    }
+
+    /// The same when the setup before install stops part way: its record still carries the profile forward.
+    #[test]
+    fn a_setup_that_stops_part_way_still_carries_a_waiting_profile_forward() {
+        let (r, _) = installed();
+        let l = &r.layout;
+        let good = crate::profiles::tests::GOOD;
+        let dir = l.org_profiles();
+        crate::profiles::tests::plant(&l.top, &dir, &[("acme-push.yaml", good)]);
+        install_again(&r);
+        let mut gw = FakeGateway::default();
+        assert!(run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw).ok);
+        std::fs::write(dir.join("acme-push.yaml"), good.replace("git.acme.example.com", "git2.acme.example.com"))
+            .unwrap();
+        // The pass ends right after it is issued: the setup stops before it reads anything back.
+        let calls = std::cell::Cell::new(0);
+        let late = || {
+            calls.set(calls.get() + 1);
+            SystemTime::now() + Duration::from_secs(if calls.get() == 1 { 0 } else { 600 })
+        };
+        let ctx = Context::load(l, owners()).unwrap();
+        let stopped = setup(
+            &ctx,
+            auth(),
+            &mut FakeGovern::passes(1),
+            &mut gw,
+            &mut || Ok(()),
+            &mut |rec| keep_record(&r.layout, owners(), rec),
+            &late,
+        );
+        assert_eq!(stopped.state, State::Waiting, "{stopped:?}");
+        let record = last_record(l, owners()).unwrap();
+        assert_eq!(record.organization_profiles, [rec("acme-push", good, OrgState::Differs)], "carried forward");
+        std::fs::remove_file(dir.join("acme-push.yaml")).unwrap();
+        install_again(&r);
+        let done = run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw);
+        assert!(done.ok, "{done:?}");
+        assert!(!gw.profiles.iter().any(|p| p.name == "acme-push"), "never left at the gateway");
     }
 
     /// Setup imports only what install checked and listed in the ceiling record: a file added since, or a set install

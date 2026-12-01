@@ -178,8 +178,8 @@ a rule that may push to your Git host.
    the shipped ones, and its setup step (`ekka desk setup`, which install runs) imports each into the gateway. Setup
    imports only what install listed: a file added later waits, and setup says to run install.
 3. See where each stands: `sudo ekka-desk-host status` prints `organization profile: <name> (sha256 <digest>): <state>`,
-   with the SHA-256 of its file (compare `sha256sum`). The state is `loaded`, `waiting for setup`, `differs from its
-   file at the gateway`, or `its file is gone, still at the gateway`. With `--json` they are under
+   with the SHA-256 of its file (compare `sha256sum`). The state is `loaded`, `waiting for install and setup`, `differs
+   from its file at the gateway`, or `its file is gone, still at the gateway`. With `--json` they are under
    `organization_profiles`.
 
 **What a file must be.** At most 32 files, each at most 64 KiB, ending in `.yaml` (a `.yml` file is refused by name;
@@ -191,11 +191,16 @@ is refused when:
 - it has a field this server does not read, or it names no `binaries`;
 - an endpoint is not `enforcement: enforce`, names no port, or sets `tls`;
 - an endpoint names `access`, `rules` or `deny_rules` without `protocol: rest` or `protocol: graphql`. An inspected
-  endpoint names `access` or `rules`, not both, and each rule names a method and a path for `rest`;
-- a list is empty, or a method or path is empty;
+  endpoint names `access` or `rules`, not both. Each rule and deny rule names a method and a path for `rest`, and an
+  `operation_type` for `graphql`, and nothing that protocol's matching does not read (a `command` on `rest`, a `path`
+  on `graphql`);
+- `binaries`, `ports`, `rules`, `deny_rules` or `fields` is an empty list, an `allow` is empty, or a method, path,
+  command, operation type or operation name is empty;
 - its name is a shipped profile's (such as `github.yaml`). Give yours another name.
 
-A file named for a profile the gateway holds of its own is not imported, and setup names it.
+A file named for a profile the gateway holds of its own (`builtin` or `interceptor/...`) is not imported, and setup
+names it. A profile whose maker the gateway does not give as one of those or as an import (`user`) is never imported
+over and never removed: setup records it, names it with the value, and does not finish.
 
 **Changing a profile.** A changed file does not change the profile already in the gateway. Install's setup step says
 the two differ and does not finish, and `status` shows `differs from its file at the gateway`. Give the new version a

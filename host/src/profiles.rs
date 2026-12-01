@@ -68,7 +68,7 @@ impl OrgState {
             OrgState::Loaded => "loaded",
             OrgState::Differs => "differs from its file at the gateway",
             OrgState::Leaving => "its file is gone, still at the gateway",
-            OrgState::Waiting => "waiting for setup",
+            OrgState::Waiting => "waiting for install and setup",
         }
     }
 }
@@ -137,7 +137,8 @@ const INSPECTED: [&str; 2] = ["rest", "graphql"];
 ///   reads none of them; is `tcp` or names no protocol otherwise;
 /// - names access or rules when inspected, never both (OpenShell takes them as one or the other);
 /// - leaves `tls` out (`skip` relays the connection without inspection, so its rules would not apply);
-/// - names, in every rule and deny rule, what it matches: a method and a path for `rest`.
+/// - names, in every rule and deny rule, what it matches, and only what its protocol's matching reads: a method and a
+///   path for `rest`; an operation type, and at most an operation name and fields, for `graphql`.
 ///
 /// Returns the hosts, sorted, each once.
 pub fn check(name: &str, definition: &Value) -> std::result::Result<Vec<String>, String> {
@@ -193,17 +194,23 @@ pub fn check(name: &str, definition: &Value) -> std::result::Result<Vec<String>,
                 "{at} must name access or rules, and only one of them (OpenShell takes them as one or the other)"
             ));
         }
+        // What each protocol's matching reads: a rule naming anything else would be enforced as if it did not.
+        let (needs, reads): (&[&str], &[&str]) = match protocol {
+            "rest" => (&["method", "path"], &["method", "path"]),
+            _ => (&["operationType"], &["operationType", "operationName", "fields"]),
+        };
         let matches = |m: &Value, what: String| -> std::result::Result<(), String> {
-            let named = |k: &str| m[k].as_str().is_some_and(|v| !v.is_empty());
-            let ok = match protocol {
-                "rest" => named("method") && named("path"),
-                _ => m.as_object().is_some_and(|o| !o.is_empty()),
-            };
-            if ok {
-                Ok(())
-            } else {
-                Err(format!("{what} must name what it matches (a method and a path for rest)"))
+            let named = |k: &&str| m[*k].as_str().is_some_and(|v| !v.is_empty());
+            if !needs.iter().all(named) {
+                return Err(format!(
+                    "{what} must name what it matches: {} for {protocol}",
+                    if protocol == "rest" { "a method and a path" } else { "an operation type" }
+                ));
             }
+            if let Some(k) = m.as_object().into_iter().flat_map(|o| o.keys()).find(|k| !reads.contains(&k.as_str())) {
+                return Err(format!("{what} names {k}, which {protocol} matching does not read; leave it out"));
+            }
+            Ok(())
         };
         for (j, r) in rules.iter().enumerate() {
             matches(&r["allow"], format!("{at}.rules[{j}].allow"))?;
@@ -756,6 +763,26 @@ pub(crate) mod tests {
     );
     refused!(an_empty_method_is_refused, "{host: a.example.com, port: 443, protocol: rest, enforcement: enforce, rules: [{allow: {method: \"\", path: \"**\"}}]}", "method is empty");
     refused!(an_empty_path_is_refused, "{host: a.example.com, port: 443, protocol: rest, enforcement: enforce, rules: [{allow: {method: GET, path: \"\"}}]}", "path is empty");
+    refused!(
+        a_graphql_rule_with_no_operation_type_is_refused,
+        "{host: a.example.com, port: 443, protocol: graphql, enforcement: enforce, rules: [{allow: {operation_name: \"Viewer\"}}]}",
+        "must name what it matches: an operation type for graphql"
+    );
+    refused!(
+        a_graphql_rule_naming_what_graphql_does_not_read_is_refused,
+        "{host: a.example.com, port: 443, protocol: graphql, enforcement: enforce, rules: [{allow: {operation_type: query, path: \"**\"}}]}",
+        "names path, which graphql matching does not read"
+    );
+    refused!(
+        a_graphql_deny_rule_with_only_a_command_is_refused,
+        "{host: a.example.com, port: 443, protocol: graphql, enforcement: enforce, access: read-only, deny_rules: [{command: DROP}]}",
+        "an operation type for graphql"
+    );
+    refused!(
+        a_rest_rule_naming_what_rest_does_not_read_is_refused,
+        "{host: a.example.com, port: 443, protocol: rest, enforcement: enforce, rules: [{allow: {method: GET, path: \"**\", command: SELECT}}]}",
+        "names command, which rest matching does not read"
+    );
     refused!(
         a_rest_rule_with_no_path_is_refused,
         "{host: a.example.com, port: 443, protocol: rest, enforcement: enforce, rules: [{allow: {method: GET}}]}",
