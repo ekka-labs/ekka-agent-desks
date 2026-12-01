@@ -764,6 +764,9 @@ pub struct Agent {
     pub writes: Vec<PathBuf>,
     /// Units it needs running first.
     pub after: Vec<&'static str>,
+    /// Folders that must be there for it to start: while one is missing, systemd skips the start rather than
+    /// failing it again and again.
+    pub needs_dirs: Vec<PathBuf>,
 }
 
 /// What the services are given.
@@ -809,6 +812,7 @@ pub fn enclave_agent(l: &Layout, i: &ServiceInputs) -> Agent {
         groups: vec![GATEWAY_USER],
         writes: vec![l.enclave_home(), l.run_dir(), l.interceptor_dir(), l.permits_dir()],
         after: vec!["network-online.target"],
+        needs_dirs: vec![],
     }
 }
 
@@ -835,6 +839,7 @@ pub fn gateway_agent(l: &Layout) -> Agent {
         groups: vec!["docker"],
         writes: vec![g],
         after: vec!["docker.service", "ekka-enclave.service"],
+        needs_dirs: vec![],
     }
 }
 
@@ -850,6 +855,26 @@ pub fn backend_agent(l: &Layout) -> Agent {
         groups: vec![],
         writes: vec![l.backend_dir(), l.backend_socket_dir()],
         after: vec!["ekka-gateway.service"],
+        needs_dirs: vec![],
+    }
+}
+
+/// The reader edge (`helper_edge`): the installed `ekka artifacts serve`, with TLS on 127.0.0.1:8743 only, as the
+/// Enclave's user, reading the Enclave's home `home` and writing nothing; after the Enclave, and only once the Enclave
+/// has made the folder it serves from.
+pub fn helper_edge_agent(l: &Layout, home: &Path) -> Agent {
+    let ekka = l.current_bin("ekka");
+    Agent {
+        label: crate::helper_edge::LABEL,
+        program: crate::helper_edge::serve_args(&ekka, home, &crate::helper_edge::dir(&l.top)),
+        env: vec![("EKKA_HOME".into(), s(l.enclave_home()))],
+        working_dir: l.enclave_home(),
+        log: l.logs().join("helper-edge.log"),
+        user: SERVICE_USER,
+        groups: vec![],
+        writes: vec![],
+        after: vec!["ekka-enclave.service"],
+        needs_dirs: vec![crate::helper_edge::needs_dir(home)],
     }
 }
 
@@ -868,6 +893,9 @@ pub fn render_plist(a: &Agent) -> String {
     u.push_str(&format!("After={}\nWants=network-online.target\n", after.join(" ")));
     if a.groups.contains(&"docker") {
         u.push_str("Requires=docker.service\n");
+    }
+    for d in &a.needs_dirs {
+        u.push_str(&format!("ConditionPathIsDirectory={}\n", s(d)));
     }
     u.push_str("StartLimitIntervalSec=300\nStartLimitBurst=10\n\n[Service]\nType=simple\n");
     u.push_str(&format!("User={}\nGroup={}\n", a.user, a.user));
@@ -1201,6 +1229,35 @@ mod tests {
         assert!(!e.contains("Requires=docker.service") && !e.contains("docker"), "{e}");
         // An environment value is one quoted word: a `$` or `%` in it is never expanded by systemd.
         assert_eq!(quote("a$b%c\"d"), "\"a$$b%%c\\\"d\"");
+    }
+
+    /// The reader edge runs the installed ekka as the Enclave's user, confined like the other services, after the
+    /// Enclave, with no extra group and no folder it may write.
+    #[test]
+    fn the_reader_edge_runs_the_installed_ekka_on_loopback_as_the_enclaves_user_writing_nothing() {
+        let l = sample_layout();
+        let a = helper_edge_agent(&l, &l.enclave_home());
+        assert_eq!((a.label, a.user), ("ekka-helper-edge", SERVICE_USER));
+        assert!(a.groups.is_empty() && a.writes.is_empty(), "{a:?}");
+        let u = render_plist(&a);
+        assert!(u.contains("User=ekka\nGroup=ekka\n") && !u.contains("SupplementaryGroups"), "{u}");
+        assert!(u.contains("After=ekka-enclave.service\n"), "{u}");
+        assert!(u.contains("ConditionPathIsDirectory=/var/lib/ekka-desk-host/enclave/fetch\n"), "{u}");
+        assert!(
+            u.contains(
+                "ExecStart=\"/opt/ekka-desk-host/current/bin/ekka\" \"artifacts\" \"serve\" \"--listen\" \
+                 \"127.0.0.1:8743\" \"--public-url\" \"https://127.0.0.1:8743\" \"--tls-cert\" \
+                 \"/etc/ekka-desk-host/helper-edge/helper.pem\" \"--tls-key\" \
+                 \"/etc/ekka-desk-host/helper-edge/helper.key\" \"--home\" \"/var/lib/ekka-desk-host/enclave\"\n"
+            ),
+            "{u}"
+        );
+        assert!(u.contains("NoNewPrivileges=yes") && u.contains("ProtectSystem=strict"), "{u}");
+        assert!(u.contains("CapabilityBoundingSet=\n") && !u.contains("ReadWritePaths="), "{u}");
+        assert_eq!(l.plist(a.label), PathBuf::from("/etc/systemd/system/ekka-helper-edge.service"));
+        for other in [enclave_agent(&l, &inputs()), gateway_agent(&l), backend_agent(&l)] {
+            assert!(!render_plist(&other).contains("Condition"), "the other services start unconditionally");
+        }
     }
 
     #[test]

@@ -17,6 +17,8 @@ mod fsx;
 mod gateway_config;
 mod gateway_grpc;
 mod gateway_setup;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod helper_edge;
 mod http1;
 mod identity;
 mod install;
@@ -280,7 +282,7 @@ fn check_exit(ok: bool) -> ExitCode {
 
 fn print_checks(ok: bool, checks: &[status::Check]) {
     for c in checks {
-        if let Some(warning) = c.warning {
+        if let Some(warning) = &c.warning {
             println!("  warning: {warning}");
             continue;
         }

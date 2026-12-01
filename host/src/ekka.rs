@@ -125,29 +125,67 @@ fn probe_as_nobody(program: &Path, bytes: &[u8]) -> Result<String> {
 }
 
 /// Runs `cmd --version` for at most 10 seconds; `shown` names the program in a refusal.
-fn run_version(mut cmd: Command, program: &Path) -> Result<String> {
+fn run_version(cmd: Command, program: &Path) -> Result<String> {
+    let (_, out) = printed(cmd, &["--version"], program, 4096)?;
+    let first = out.lines().next().unwrap_or("");
+    match first.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["ekka", v] if is_version(v) => Ok(v.to_string()),
+        _ => Err(refused(format!("{} does not report an ekka version; it is not EKKA's ekka", program.display()))),
+    }
+}
+
+/// Runs `cmd` with `args` for at most 10 seconds, nothing on its input and its errors dropped: whether it exited 0,
+/// and the first `max` bytes it printed. `program` names it in a refusal.
+fn printed(mut cmd: Command, args: &[&str], program: &Path, max: u64) -> Result<(bool, String)> {
     let mut child = cmd
-        .arg("--version")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| refused(format!("{} could not be run: {e}", program.display())))?;
     let start = Instant::now();
-    while child.try_wait().map_err(|e| failed(e.to_string()))?.is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| failed(e.to_string()))? {
+            break status;
+        }
         if start.elapsed() > Duration::from_secs(10) {
             let _ = child.kill();
-            return Err(refused(format!("{} did not answer --version", program.display())));
+            let _ = child.wait();
+            return Err(refused(format!("{} did not answer {}", program.display(), args.join(" "))));
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
     let mut out = String::new();
-    child.stdout.take().map(|mut s| s.by_ref().take(4096).read_to_string(&mut out));
-    let first = out.lines().next().unwrap_or("");
-    match first.split_whitespace().collect::<Vec<_>>().as_slice() {
-        ["ekka", v] if is_version(v) => Ok(v.to_string()),
-        _ => Err(refused(format!("{} does not report an ekka version; it is not EKKA's ekka", program.display()))),
+    child.stdout.take().map(|mut s| s.by_ref().take(max).read_to_string(&mut out));
+    Ok((status.success(), out))
+}
+
+/// Whether `ekka artifacts serve --help` names a `--tls-cert` flag: the one way to tell an ekka that can serve the
+/// helper edge itself, whatever its version says.
+pub fn help_names_tls_cert(help: &str) -> bool {
+    help.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).any(|word| word == "--tls-cert")
+}
+
+/// Asks the installed `program` whether its helper takes `--tls-cert`: `ekka artifacts serve --help`, run as the
+/// account `as_user` names (uid, gid; the Enclave's own, which runs this program anyway) when this process is root,
+/// otherwise as this process, from an empty environment with `home` as its EKKA home. Never as root.
+pub fn serve_takes_tls(program: &Path, as_user: (u32, u32), home: &Path) -> Result<bool> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home).env("EKKA_HOME", home).current_dir("/");
+    if rustix::process::geteuid().as_raw() == 0 {
+        if as_user.0 == 0 || as_user.1 == 0 {
+            return Err(refused(format!("{} is never run as root to ask what it takes", program.display())));
+        }
+        // std drops root's supplementary groups before it changes the user.
+        cmd.uid(as_user.0).gid(as_user.1);
     }
+    let (ok, help) = printed(cmd, &["artifacts", "serve", "--help"], program, 256 * 1024)?;
+    if !ok {
+        return Err(refused(format!("{} artifacts serve --help did not succeed", program.display())));
+    }
+    Ok(help_names_tls_cert(&help))
 }
 
 /// The program named, or the first `ekka` on PATH.
