@@ -17,7 +17,6 @@
 use std::ffi::{CStr, CString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use crate::error::{failed, refused, usage, Result};
 use crate::util::is_plain_absolute_path;
@@ -50,7 +49,7 @@ pub const PROFILE: &str = "server";
 pub const RUNTIME: &str = "docker-engine";
 /// The service users.
 pub const SERVICE_USER: &str = "ekka";
-pub const GATEWAY_USER: &str = "ekka-gateway";
+pub use super::GATEWAY_USER;
 /// Where `ekka` is for everyone on this machine: a root-owned link to the current release's program.
 pub const EKKA_LINK: &str = "/usr/local/bin/ekka";
 /// Where the adapter reads the installation's baseline policy (`/etc/ekka-backend/baseline-policy.json`, compiled
@@ -280,11 +279,8 @@ pub fn group_by_name(name: &str) -> Result<Option<(u32, Vec<String>)>> {
 }
 
 fn run_root(program: &str, args: &[&str], what: &str) -> Result<()> {
-    let o = Command::new(program)
+    let o = super::system_command(program)
         .args(args)
-        .stdin(Stdio::null())
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .output()
         .map_err(|e| failed(format!("{what}: {program} could not run: {e}")))?;
     if !o.status.success() {
@@ -550,12 +546,6 @@ pub struct UsersPlan {
 /// given Docker or a socket. Every missing one has a safe group. Nothing changes.
 pub fn plan_service_users() -> Result<UsersPlan> {
     require_root()?;
-    if group_by_name("docker")?.is_none() {
-        return Err(refused(
-            "Docker Engine is not installed (no `docker` group). Install Docker Engine from Docker's own packages \
-             (https://docs.docker.com/engine/install/), then run install again; nothing was changed",
-        ));
-    }
     let rec = read_installed()?;
     let mut plan = UsersPlan::default();
     for name in [SERVICE_USER, GATEWAY_USER] {
@@ -919,10 +909,7 @@ const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
 /// `loaded` means systemd has the unit enabled (it starts at boot); `running` that it runs now.
 pub fn service_state(_uid: u32, label: &str) -> ServiceState {
-    let out = Command::new(SYSTEMCTL)
-        .args(["show", "--property=UnitFileState,ActiveState,MainPID", "--", &format!("{label}.service")])
-        .stdin(Stdio::null())
-        .output();
+    let out = super::show_service(SYSTEMCTL, label);
     match out {
         Ok(o) if o.status.success() => parse_show(&String::from_utf8_lossy(&o.stdout)),
         _ => ServiceState { loaded: false, running: false, pid: None },

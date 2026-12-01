@@ -238,6 +238,16 @@ pub fn bundle(system_roots: &[u8], ca_cert_pem: &[u8]) -> Result<Vec<u8>> {
 /// A TLS handshake with the gateway at `addr`, trusting only `ca_pem` and checking the certificate names
 /// `server_name`. Ok means a verified session was set up; nothing is sent over it.
 pub fn probe(addr: SocketAddr, server_name: &str, ca_pem: &[u8]) -> Result<()> {
+    handshake(addr, server_name, ca_pem, false)
+}
+
+/// Only a certificate name mismatch proves rejection. A timeout or a stopped
+/// gateway during the negative probe fails the readiness check.
+pub fn probe_wrong_name(addr: SocketAddr, ca_pem: &[u8]) -> Result<()> {
+    handshake(addr, "wrong-name.invalid", ca_pem, true)
+}
+
+fn handshake(addr: SocketAddr, server_name: &str, ca_pem: &[u8], expect_name_error: bool) -> Result<()> {
     let config = client_config(root_store(&pem_certs(ca_pem, "the installation CA")?));
     let name = ServerName::try_from(server_name.to_string()).map_err(|_| refused("not a server name"))?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
@@ -247,7 +257,24 @@ pub fn probe(addr: SocketAddr, server_name: &str, ca_pem: &[u8]) -> Result<()> {
     let conn = ClientConnection::new(Arc::clone(&config), name).map_err(|e| failed(format!("TLS: {e}")))?;
     let mut s = StreamOwned::new(conn, tcp);
     while s.conn.is_handshaking() {
-        s.conn.complete_io(&mut s.sock).map_err(|e| refused(format!("TLS to {addr} as {server_name}: {e}")))?;
+        if let Err(e) = s.conn.complete_io(&mut s.sock) {
+            let tls = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+            if expect_name_error
+                && matches!(
+                    tls,
+                    Some(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::NotValidForName
+                            | rustls::CertificateError::NotValidForNameContext { .. }
+                    ))
+                )
+            {
+                return Ok(());
+            }
+            return Err(refused(format!("TLS to {addr} as {server_name}: {e}")));
+        }
+    }
+    if expect_name_error {
+        return Err(refused("The gateway certificate was accepted for a wrong name. Replace the gateway certificate."));
     }
     let _ = s.flush();
     let _ = s.sock.read(&mut [0u8; 0]);
@@ -294,12 +321,14 @@ mod tests {
         let (leaf_pem, leaf_key_pem, meta) = ca.leaf(&ca_pem).unwrap();
         assert_eq!(meta.dns, [GATEWAY_DNS]);
         assert_eq!(meta.ips, ["127.0.0.1"]);
-        let addr = serve(leaf_pem, leaf_key_pem, 4);
+        let addr = serve(leaf_pem, leaf_key_pem, 6);
         probe(addr, GATEWAY_DNS, ca_pem.as_bytes()).expect("a desk supervisor's name verifies");
         probe(addr, "127.0.0.1", ca_pem.as_bytes()).expect("the host clients' numeric address verifies");
         let e = probe(addr, "gateway.example.com", ca_pem.as_bytes()).unwrap_err();
         assert!(e.reason.contains("TLS to"), "a wrong host name must fail: {e}");
         let (_, _, other_ca) = Ca::generate("99999999-2222-4333-8444-555555555555").unwrap();
+        probe_wrong_name(addr, ca_pem.as_bytes()).expect("certificate name mismatch");
+        assert!(probe_wrong_name(addr, other_ca.as_bytes()).is_err(), "wrong CA cannot prove name mismatch");
         assert!(probe(addr, GATEWAY_DNS, other_ca.as_bytes()).is_err(), "a wrong CA must fail");
     }
 

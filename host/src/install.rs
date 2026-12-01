@@ -48,6 +48,7 @@ pub struct Args {
     pub local_build: Option<PathBuf>,
     /// Linux only: stop after the machine part (no `ekka desk setup`).
     pub no_setup: bool,
+    pub no_docker_install: bool,
     /// Linux only: sign the administrator in with a link mailed to this address, instead of a link printed here.
     pub admin_email: Option<String>,
 }
@@ -63,16 +64,20 @@ fn say(s: impl AsRef<str>) {
     println!("   {}", s.as_ref());
 }
 
-fn wait_for(what: &str, limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < limit {
-        if ready() {
+fn wait_for(what: &str, limit: Duration, mut ready: impl FnMut(Duration) -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if ready(deadline.saturating_duration_since(Instant::now())) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())));
     }
     say(format!("{what}: not yet, after {} s", limit.as_secs()));
     false
+}
+
+pub(crate) fn wait_for_interceptor(path: &Path, limit: Duration) -> bool {
+    wait_for("the Enclave's interceptor", limit, |remaining| crate::status::socket_answers(path, remaining).is_ok())
 }
 
 /// The gateway's LaunchAgent, as `registration::finish` drives it.
@@ -314,6 +319,14 @@ fn root_step(plan: &RootPlan, _l: &Layout, _owners: Owners, _pins: &Pins, _roots
 }
 
 pub fn run(args: &Args) -> Result<Outcome> {
+    run_with_docker_authority(args, || crate::docker_install::require_admin(None, &args.org))
+}
+
+/// The machine pass after the installer has checked the administrator and
+/// selected the tenant. Only a missing Engine needs that authority to write.
+pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result<()>) -> Result<Outcome> {
+    #[cfg(target_os = "macos")]
+    let _ = authorize;
     let mut out = Outcome::default();
     // A local build is for dev only: refused for any other environment before anything else is read or changed.
     let local = match &args.local_build {
@@ -452,12 +465,18 @@ pub fn run(args: &Args) -> Result<Outcome> {
 
     println!("== Docker");
     let docker = Docker::new(&l.docker_socket());
-    docker.ping()?;
-    let info = docker.info()?;
-    let arch = crate::runtime::docker::ENGINE_ARCH;
-    if info.os_type != "linux" || info.arch != arch {
-        return Err(refused(format!("Docker is {}/{}; desks here need linux/{arch}", info.os_type, info.arch)));
-    }
+    #[cfg(target_os = "linux")]
+    let info = crate::docker_install::ensure(&docker, &l.docker_socket(), args.no_docker_install, authorize)?;
+    #[cfg(target_os = "macos")]
+    let info = {
+        docker.ping()?;
+        let info = docker.info()?;
+        let arch = crate::runtime::docker::ENGINE_ARCH;
+        if info.os_type != "linux" || info.arch != arch {
+            return Err(refused(format!("Docker is {}/{}; desks here need linux/{arch}", info.os_type, info.arch)));
+        }
+        info
+    };
     say(format!(
         "{} {}, {} CPUs, {} MiB",
         info.operating_system,
@@ -732,10 +751,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
             }
             EnclaveAction::Keep => {}
         }
-        let interceptor = l.interceptor_socket();
-        let answers = wait_for("the Enclave's interceptor", Duration::from_secs(60), || {
-            std::os::unix::net::UnixStream::connect(&interceptor).is_ok()
-        });
+        let answers = wait_for_interceptor(&l.interceptor_socket(), Duration::from_secs(60));
         // Recorded only once the Enclave answers: one that did not start is restarted by the next install.
         if let Some(now) = now.filter(|n| answers && started_with.as_deref() != Some(*n)) {
             if let Err(e) = write_executor_record(&record, now) {
@@ -757,7 +773,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
                 GatewayAction::Start => {
                     os::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), changed[LABEL_GATEWAY])?;
                     if pending.is_some()
-                        && wait_for("the gateway", Duration::from_secs(30), || {
+                        && wait_for("the gateway", Duration::from_secs(30), |_| {
                             os::service_state(user.uid, LABEL_GATEWAY).running
                         })
                     {
@@ -789,7 +805,7 @@ pub fn run(args: &Args) -> Result<Outcome> {
             }
             let ca = std::fs::read(l.tls_dir().join(os::CA_CERT)).unwrap_or_default();
             let addr = std::net::SocketAddr::from((tls::GATEWAY_IP, os::GATEWAY_PORT));
-            if wait_for("the gateway", Duration::from_secs(60), || tls::probe(addr, tls::GATEWAY_DNS, &ca).is_ok()) {
+            if wait_for("the gateway", Duration::from_secs(60), |_| tls::probe(addr, tls::GATEWAY_DNS, &ca).is_ok()) {
                 say("the gateway answers with verified TLS on 127.0.0.1");
                 if plan.adapter.is_some() {
                     let again = changed[LABEL_BACKEND] || adapter_config_changed;
