@@ -5,6 +5,7 @@ use crate::{
     install,
     platform::os,
     server_ready::{read_setup, Setup},
+    service_setup::{self, Claims, Redemption, Service, Workspace},
     session_cleanup,
 };
 use std::io::{IsTerminal, Write};
@@ -154,7 +155,7 @@ pub fn admin_command(program: &Path, home: &Path, env: &str, person: Option<(u32
     cmd
 }
 
-pub fn check_occupied(l: &crate::platform::os::Layout, tenant: &Tenant, fleet: &Value) -> Result<()> {
+fn check_occupied(l: &os::Layout, tenant: &Tenant, fleet: &Value, saved_node: Option<&str>) -> Result<Option<String>> {
     use crate::{adapter, identity, registration};
     let issuer = identity::issuer(&tenant.env, &tenant.org)?;
     let rows =
@@ -163,6 +164,7 @@ pub fn check_occupied(l: &crate::platform::os::Layout, tenant: &Tenant, fleet: &
     for (tier, origin) in identity::GOVERN_ORIGINS {
         if let Some(e) = adapter::read_enclave_values(&adapter::enclave_env_path(l, tier))? {
             if tier != tenant.env
+                || saved_node.is_some_and(|id| id != e.node_id)
                 || e.tenant_id != tenant.org
                 || e.govern_url.trim_end_matches('/') != origin
                 || !rows.iter().any(|r| r["enclave_id"] == e.node_id && r["claimed_by"].as_str().is_some())
@@ -174,10 +176,15 @@ pub fn check_occupied(l: &crate::platform::os::Layout, tenant: &Tenant, fleet: &
             node = Some(e.node_id);
         }
     }
-    if node.is_none() && rows.iter().any(|row| row["name"] == "server-desks" && row["claimed_by"].is_null()) {
-        return Err(refused(
-            "Govern already has an unclaimed server-desks Enclave. Its name alone cannot identify this server.",
-        ));
+    if node.is_none() {
+        let mut unclaimed = rows.iter().filter(|row| row["name"] == "server-desks" && row["claimed_by"].is_null());
+        if let Some(row) = unclaimed.next() {
+            // Only a persisted claim ties an unclaimed fleet row to this server.
+            let matches_retry = saved_node.is_some_and(|id| row["enclave_id"] == id);
+            if !matches_retry || unclaimed.next().is_some() {
+                return Err(refused("An unclaimed server Enclave does not match this installation's enrollment."));
+            }
+        }
     }
     let binding = crate::binding::Binding::read(&l.binding())?;
     let record = optional_json(&l.d().join(registration::RECORD))?
@@ -206,7 +213,7 @@ pub fn check_occupied(l: &crate::platform::os::Layout, tenant: &Tenant, fleet: &
             return Err(refused("The adapter configuration does not match the enrolled tenant and gateway."));
         }
     }
-    Ok(())
+    Ok(node)
 }
 
 fn optional_json(path: &Path) -> Result<Option<Value>> {
@@ -222,14 +229,14 @@ fn optional_json(path: &Path) -> Result<Option<Value>> {
 /// What one run of `ekka desk setup --this-server` came to.
 enum Answer {
     /// It answered (`--json`, exit 0).
-    Answered(Setup),
+    Answered(Value),
     /// It refused, in its own words (no JSON: a refusal is said on stderr). A refusal before Govern's registration
     /// is applied is the normal second step; the same refusal twice is the end.
     Refused(String),
 }
 
 /// What `ekka` said on stderr, without its environment banner and blank lines.
-fn said(stderr: &[u8]) -> String {
+pub(crate) fn said(stderr: &[u8]) -> String {
     // The banner can sit inside a line (a child's own output, passed on): only the banner goes, never the line.
     let banner = regex_lite_strip(&String::from_utf8_lossy(stderr));
     banner
@@ -262,57 +269,85 @@ fn regex_lite_strip(text: &str) -> String {
 }
 
 /// One run of `ekka desk setup --this-server`, as the signed-in administrator.
-fn setup_once(admin: &Admin, profile: &Path) -> Result<Answer> {
-    let profile = profile.display().to_string();
-    let o = admin.run(&["desk", "setup", "--this-server", "--identity-profile", &profile, "--json"], false)?;
-    for line in String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.starts_with("   ")) {
-        say(line.trim());
-    }
+fn setup_args<'a>(profile: &'a Path, key: &'a Path) -> Result<[&'a str; 8]> {
+    let plain = |p: &'a Path| p.to_str().ok_or_else(|| refused("The setup file name is not valid text."));
+    Ok([
+        "desk",
+        "setup",
+        "--this-server",
+        "--identity-profile",
+        plain(profile)?,
+        "--service-key",
+        plain(key)?,
+        "--json",
+    ])
+}
+
+fn setup_once(admin: &Admin, profile: &Path, key: &Path) -> Result<Answer> {
+    let o = admin.run(&setup_args(profile, key)?, false)?;
     if !o.status.success() {
         return Ok(Answer::Refused(said(&o.stderr)));
     }
-    let v: Value = serde_json::from_slice(&o.stdout).map_err(|_| {
-        failed(format!(
-            "ekka desk setup answered without JSON (exit 0). stdout: {:?}; stderr: {}",
-            String::from_utf8_lossy(&o.stdout).chars().take(300).collect::<String>(),
-            said(&o.stderr)
-        ))
-    })?;
-    for (k, val) in v.as_object().into_iter().flatten() {
-        if !val.is_object() {
-            say(format!("{k}: {}", val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string())));
-        }
-    }
-    Ok(Answer::Answered(read_setup(&v)))
+    let v = serde_json::from_slice(&o.stdout).map_err(|_| failed("EKKA returned an unreadable setup answer."))?;
+    Ok(Answer::Answered(v))
 }
 
-/// The existing setup loop, run under the selected admin identity.
-fn finish(admin: &Admin, org: &str, profile: &Path, again: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+/// A saved claim is tried before setup can issue another. A refusal permits one
+/// fresh claim. Uncertain errors keep the exact claim for a later install.
+fn finish(
+    claims: &Claims<'_>,
+    mut node: Option<String>,
+    mut setup: impl FnMut() -> Result<Answer>,
+    mut enroll: impl FnMut(&Value) -> Result<Redemption>,
+    mut apply: impl FnMut(Option<(&Value, &str)>) -> Result<()>,
+) -> Result<()> {
+    let mut refreshes = 0;
+    let mut redeem = |claim: &Value| -> Result<Option<String>> {
+        match enroll(claim)? {
+            Redemption::Enrolled => {
+                claims.clear()?;
+                Ok(claim["enclave_id"].as_str().map(str::to_owned))
+            }
+            Redemption::Refresh if refreshes == 0 => {
+                refreshes += 1;
+                Ok(None)
+            }
+            Redemption::Refresh => Err(refused("The Enclave could not enroll with a fresh claim.")),
+        }
+    };
+    if let Some(claim) = claims.pending()? {
+        node = redeem(&claim)?;
+    }
     let mut applied_for_refusal = false;
     for _ in 0..5 {
-        admin.verify(org)?;
-        match setup_once(admin, profile)? {
-            Answer::Answered(Setup::Complete) => {
-                say("set up: the gateway, the desks agent, its plans and grants, and the connection");
-                return Ok(());
-            }
-            Answer::Answered(Setup::InstallAgain) => {
-                say("applying Govern's answer on this machine");
-                again()?;
+        match setup()? {
+            Answer::Answered(v) => {
                 applied_for_refusal = false;
+                if !v["enroll"].is_null() {
+                    claims.save(&v["enroll"])?;
+                    node = redeem(&v["enroll"])?;
+                    continue;
+                }
+                let confirmed = node.as_deref().ok_or_else(|| refused("The service has not confirmed enrollment."))?;
+                if v["service_setup"]["node_id"] != confirmed {
+                    return Err(refused("The setup answer does not name the enrolled service."));
+                }
+                match read_setup(&v) {
+                    Setup::Complete => return Ok(()),
+                    Setup::InstallAgain => apply(Some((&v["service_setup"], confirmed)))?,
+                    Setup::Again => {}
+                }
             }
-            Answer::Answered(Setup::Again) => applied_for_refusal = false,
             Answer::Refused(why) if applied_for_refusal => {
-                return Err(refused(format!("ekka desk setup: {why}")));
+                return Err(refused(format!("EKKA could not finish setup. {why}")))
             }
             Answer::Refused(_) => {
-                say("setup waits on this machine: applying what it wrote, then asking again");
-                again()?;
+                apply(None)?;
                 applied_for_refusal = true;
             }
         }
     }
-    Err(failed("setup did not finish after five rounds; run install again, it resumes"))
+    Err(failed("Server setup did not finish after five attempts."))
 }
 
 /// `ekka login` on a server: a link mailed to the address given, or a link printed here to open on any machine
@@ -325,10 +360,6 @@ fn login_args(admin_email: Option<&str>) -> Vec<&str> {
 }
 
 const ROOT: Owner = Owner { uid: 0, gid: 0 };
-
-fn say(message: impl AsRef<str>) {
-    println!("   {}", message.as_ref());
-}
 
 struct Admin {
     program: PathBuf,
@@ -442,24 +473,70 @@ pub fn install(mut args: install::Args, caller: impl FnOnce() -> Result<Option<o
         args.org.clone_from(&tenant.org);
         admin.verify(&tenant.org)?;
         let held = MachineLock::take(&l, ROOT, &mut Ctx::apply())?;
-        check_occupied(&l, &tenant, &admin.json(&["enclave", "list", "--json"])?)?;
-        let profile = l.run_dir().join("identity-profile.json");
-        let input = if args.identity_profile.as_os_str().is_empty() { &profile } else { &args.identity_profile };
-        if input.try_exists().map_err(|e| failed(e.to_string()))?
-            && crate::identity::Profile::load(input)?.org != tenant.org
-        {
-            return Err(refused("The identity profile belongs to another organization."));
+        let machine_dir = l.ekka_dev();
+        let claims = Claims { dir: &held.dir, path: &machine_dir, tenant: &tenant, owner: ROOT };
+        let saved = claims.pending()?;
+        let key = service_setup::json_at(&held.dir, service_setup::KEY)?;
+        if saved.is_some() && (reserved.as_ref() != Some(&tenant) || key.is_none()) {
+            return Err(refused("The saved claim has no matching reservation and service key."));
         }
+        let saved_node = saved.as_ref().and_then(|v| v["enclave_id"].as_str());
+        let node = check_occupied(&l, &tenant, &admin.json(&["enclave", "list", "--json"])?, saved_node)?;
+        let default_profile = args.identity_profile.as_os_str().is_empty();
+        let profile = service_setup::install_profile(&l, &held.dir, &mut args.identity_profile, &tenant)?;
         tenant.reserve(&l, ROOT, &held)?;
+        let owner = admin.person.map_or(ROOT, |(uid, gid)| Owner { uid, gid });
+        let work = Workspace::open(&held.dir, &l, owner)?;
+        let input = if default_profile {
+            args.identity_profile = machine_dir.join(service_setup::PROFILE);
+            work.prepare_profile(&held.dir, &profile, ROOT, owner)?
+        } else {
+            args.identity_profile.clone()
+        };
         let machine = || install::run_with_docker_authority(&args, Some((&held, &cli)), || admin.verify(&args.org));
-        let mut out = machine()?;
-        if !args.no_setup {
-            crate::print_outcome(&out);
-            crate::server_ready::record(&l, ROOT, false)?;
-            finish(&admin, &tenant.org, input, &mut || machine().map(|o| crate::print_outcome(&o)))?;
-            out = machine()?;
+        // The first machine pass made the service account before any claim was saved.
+        // On recovery, finish redemption before starting a daemon that locks its home.
+        if args.no_setup {
+            return machine();
         }
-        Ok(out)
+        if saved.is_none() {
+            crate::print_outcome(&machine()?);
+        } else {
+            os::plan_service_users()?;
+        }
+        crate::server_ready::record(&l, ROOT, false)?;
+        let user = os::developer()?;
+        let service_owner = Owner { uid: user.uid, gid: user.gid };
+        let service_home = l.enclave_home();
+        let service = Service { program: &cli.path, home: &service_home, owner: service_owner, tenant: &tenant };
+        service.key(&held.dir, ROOT)?;
+        let key_path = machine_dir.join(service_setup::KEY);
+        let owners = crate::apply::Owners { root: ROOT, dev: service_owner, gateway: service_owner };
+        finish(
+            &claims,
+            node,
+            || {
+                admin.verify(&tenant.org)?;
+                let answer = setup_once(&admin, &input, &key_path)?;
+                if matches!(&answer, Answer::Answered(v) if !v["enroll"].is_null()) {
+                    return Ok(answer);
+                }
+                if default_profile {
+                    work.save_profile(&held.dir, &tenant, ROOT)?;
+                }
+                work.collect_receipt(&l, owners)?;
+                Ok(answer)
+            },
+            |claim| service.enroll(claim),
+            |answer| {
+                if let Some((settings, node)) = answer {
+                    service_setup::save_settings(&held.dir, &l, &args.identity_profile, node, settings, ROOT)?;
+                }
+                crate::print_outcome(&machine()?);
+                Ok(())
+            },
+        )?;
+        machine()
     })();
     if admin.person.is_none() {
         session_cleanup::recover(&l, ROOT)?;
@@ -493,6 +570,183 @@ mod tests {
     }
     const A: &str = "7c1e2a3b-4d5e-4f60-8a71-92b3c4d5e6f7";
     const B: &str = "0d0e0f10-1112-4314-8516-171819202122";
+
+    fn with_claims(test: impl FnOnce(&Claims<'_>, Value)) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let fd = std::fs::File::open(path).unwrap().into();
+        let tenant = Tenant { org: A.into(), env: "prod".into() };
+        let claim = serde_json::json!({"enclave_id":B,"tenant_id":A,"tier":"prod","claim_id":A,"expires_at":"2026-11-30T10:00:00Z"});
+        test(&Claims { dir: &fd, path, tenant: &tenant, owner: crate::apply::tests::me() }, claim);
+    }
+
+    fn complete() -> Answer {
+        Answer::Answered(serde_json::json!({"gateway_setup":"done","complete":true,"service_setup":{"node_id":B}}))
+    }
+
+    #[test]
+    fn setup_keeps_the_claim_on_interruption_and_resumes_before_asking_again() {
+        use std::cell::RefCell;
+        use std::os::unix::fs::MetadataExt;
+        with_claims(|claims, claim| {
+            let reply = serde_json::json!({"complete":false,"enroll":claim});
+            let failed_enroll = finish(
+                claims,
+                None,
+                || Ok(Answer::Answered(reply.clone())),
+                |received| {
+                    assert_eq!(received, &claim);
+                    assert_eq!(claims.pending().unwrap().as_ref(), Some(received));
+                    Err(failed("interrupted"))
+                },
+                |_| panic!("no settings yet"),
+            );
+            assert!(failed_enroll.is_err());
+            let kept = std::fs::metadata(claims.path.join("enrollment-claim.json")).unwrap();
+            assert_eq!(kept.mode() & 0o7777, 0o600);
+            assert_eq!(kept.uid(), claims.owner.uid);
+            let calls = RefCell::new(vec![]);
+            let mut passes = 0;
+            finish(
+                claims,
+                None,
+                || {
+                    assert!(claims.pending().unwrap().is_none());
+                    calls.borrow_mut().push("admin setup");
+                    passes += 1;
+                    if passes == 1 {
+                        Ok(Answer::Answered(serde_json::json!({"install":"apply","service_setup":{"node_id":B}})))
+                    } else {
+                        Ok(complete())
+                    }
+                },
+                |received| {
+                    assert_eq!(received, &claim);
+                    calls.borrow_mut().push("service enroll");
+                    Ok(Redemption::Enrolled)
+                },
+                |v| {
+                    let (settings, node) = v.unwrap();
+                    assert_eq!(settings["node_id"], node);
+                    assert_eq!(node, B);
+                    calls.borrow_mut().push("apply and restart");
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(*calls.borrow(), ["service enroll", "admin setup", "apply and restart", "admin setup"]);
+            assert!(!claims.path.join("enrollment-claim.json").exists());
+        });
+    }
+
+    #[test]
+    fn a_fresh_claim_for_the_same_node_completes_after_expiry() {
+        with_claims(|claims, mut expired| {
+            expired["expires_at"] = serde_json::json!("2000-01-01T00:00:00Z");
+            claims.save(&expired).unwrap();
+            let mut fresh = expired.clone();
+            fresh["claim_id"] = serde_json::json!(B);
+            fresh["expires_at"] = serde_json::json!("2099-01-01T00:00:00Z");
+            let mut replies = [Answer::Answered(serde_json::json!({"enroll":fresh})), complete()].into_iter();
+            let mut confirmed = false;
+            finish(
+                claims,
+                None,
+                || Ok(replies.next().unwrap()),
+                |v| {
+                    assert_eq!(claims.pending().unwrap().as_ref(), Some(v));
+                    if v == &expired {
+                        return Ok(Redemption::Refresh);
+                    }
+                    assert_eq!(v, &fresh);
+                    confirmed = true;
+                    Ok(Redemption::Enrolled)
+                },
+                |_| panic!("unexpected machine pass"),
+            )
+            .unwrap();
+            assert!(confirmed);
+            assert!(replies.next().is_none());
+            assert!(claims.pending().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn a_refused_claim_is_replaced_once_and_setup_has_a_five_pass_limit() {
+        with_claims(|claims, old| {
+            claims.save(&old).unwrap();
+            let mut fresh = old.clone();
+            fresh["claim_id"] = serde_json::json!(B);
+            let mut setup_count = 0;
+            let mut redeemed = vec![];
+            let err = finish(
+                claims,
+                None,
+                || {
+                    setup_count += 1;
+                    Ok(Answer::Answered(serde_json::json!({"enroll":fresh})))
+                },
+                |v| {
+                    redeemed.push(v.clone());
+                    Ok(Redemption::Refresh)
+                },
+                |_| panic!(),
+            )
+            .unwrap_err();
+            assert_eq!(setup_count, 1);
+            assert_eq!(redeemed, [old, fresh.clone()]);
+            assert_eq!(err.reason, "The Enclave could not enroll with a fresh claim.");
+            assert_eq!(claims.pending().unwrap(), Some(fresh));
+            let mut passes = 0;
+            let err = finish(
+                claims,
+                None,
+                || {
+                    passes += 1;
+                    Ok(Answer::Answered(serde_json::json!({"complete":false,"service_setup":{"node_id":B}})))
+                },
+                |_| Ok(Redemption::Enrolled),
+                |_| panic!(),
+            )
+            .unwrap_err();
+            assert_eq!(passes, 5);
+            assert_eq!(err.reason, "Server setup did not finish after five attempts.");
+        });
+    }
+
+    #[test]
+    fn setup_runs_as_the_admin_and_names_only_handoff_files() {
+        let machine = Path::new("/var/lib/ekka-desk-host/machine");
+        let profile = machine.join(service_setup::workspace(1101)).join("identity-profile.json");
+        let key = machine.join(service_setup::KEY);
+        let args = setup_args(&profile, &key).unwrap();
+        assert_eq!(
+            args,
+            [
+                "desk",
+                "setup",
+                "--this-server",
+                "--identity-profile",
+                "/var/lib/ekka-desk-host/machine/setup-1101/identity-profile.json",
+                "--service-key",
+                "/var/lib/ekka-desk-host/machine/service-key.json",
+                "--json"
+            ]
+        );
+        let mut cmd = admin_command(Path::new("/stage/ekka"), Path::new("/home/admin"), "prod", Some((1101, 1102)));
+        cmd.args(args);
+        let argv: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(cmd.get_program(), "/usr/bin/setpriv");
+        assert_eq!(
+            &argv[..9],
+            ["--reuid", "1101", "--regid", "1102", "--init-groups", "--", "/stage/ekka", "--env", "prod"]
+        );
+        assert_eq!(argv[9..], args);
+        assert!(argv.iter().all(|a| !a.contains("/ekka-desk-host/enclave")));
+        let vars: std::collections::BTreeMap<_, _> =
+            cmd.get_envs().map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap())).collect();
+        assert_eq!((vars["HOME"], vars["EKKA_HOME"]), ("/home/admin", "/home/admin/.ekka"));
+    }
 
     #[test]
     fn the_machine_pass_uses_the_same_staged_bytes_as_sign_in() {
@@ -615,7 +869,7 @@ mod tests {
         let r = crate::apply::tests::rig();
         let tenant = Tenant { env: "dev".into(), org: A.into() };
         let fleet = json!({"enclaves":[{"enclave_id":B,"claimed_by":"member"}]});
-        check_occupied(&r.layout, &tenant, &fleet).unwrap();
+        check_occupied(&r.layout, &tenant, &fleet, None).unwrap();
         let write = |env, org| {
             let file = enclave_env_path(&r.layout, env);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -630,15 +884,17 @@ mod tests {
             file
         };
         let unclaimed = json!({"enclaves":[{"name":"server-desks","enclave_id":B,"claimed_by":null}]});
-        assert!(check_occupied(&r.layout, &tenant, &unclaimed).is_err());
+        assert!(check_occupied(&r.layout, &tenant, &unclaimed, None).is_err());
+        check_occupied(&r.layout, &tenant, &unclaimed, Some(B)).unwrap();
+        assert!(check_occupied(&r.layout, &tenant, &unclaimed, Some(A)).is_err());
         write("dev", A);
-        check_occupied(&r.layout, &tenant, &fleet).unwrap();
-        assert!(check_occupied(&r.layout, &tenant, &json!({"enclaves":[]})).is_err());
+        check_occupied(&r.layout, &tenant, &fleet, None).unwrap();
+        assert!(check_occupied(&r.layout, &tenant, &json!({"enclaves":[]}), None).is_err());
         std::fs::write(r.layout.adapter_config(), br#"{"organization_id":"another"}"#).unwrap();
-        assert!(check_occupied(&r.layout, &tenant, &fleet).is_err());
+        assert!(check_occupied(&r.layout, &tenant, &fleet, None).is_err());
         std::fs::remove_file(r.layout.adapter_config()).unwrap();
         write("prod", B);
-        assert!(check_occupied(&r.layout, &tenant, &fleet).is_err());
+        assert!(check_occupied(&r.layout, &tenant, &fleet, None).is_err());
     }
 
     #[test]

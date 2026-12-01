@@ -39,6 +39,8 @@ mod server_install;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod server_ready;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
+mod service_setup;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod session_cleanup;
 mod sigstore;
 mod status;
@@ -168,6 +170,10 @@ fn parse_install_for(args: &[String], server: bool) -> Result<install::Args> {
         None => return Err(usage("install needs --identity-profile <file>")),
     };
     Ok(a)
+}
+
+fn public_status_args(args: &[String], server: bool) -> bool {
+    server && matches!(args, [a,b] if (a == "--json" && b == "--public") || (a == "--public" && b == "--json"))
 }
 
 fn json_flag(args: &[String], cmd: &str) -> Result<bool> {
@@ -334,6 +340,11 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
             for c in server::uninstall(purge)? {
                 println!("   {c}");
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        "status" if public_status_args(rest, cfg!(target_os = "linux")) => {
+            let value = service_setup::public_status(&developer_layout()?, fsx::Owner { uid: 0, gid: 0 })?;
+            println!("{value}");
             Ok(ExitCode::SUCCESS)
         }
         "status" => {

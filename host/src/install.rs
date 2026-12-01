@@ -665,6 +665,15 @@ pub fn run_with_docker_authority(
     println!("== the adapter's signing key");
     let registered_kid = registration.as_ref().filter(|_| registered).and_then(|r| r.adapter_kid.as_deref());
     let key = adapter_key::ensure(&l, owners, args.rotate_adapter_key, registered_kid)?;
+    if let Some((held, _)) = server {
+        crate::service_setup::publish_status(
+            &held.dir,
+            owners.root,
+            &binding,
+            &key.state,
+            crate::gateway_setup::check(&l, owners).ok(),
+        )?;
+    }
     out.changes.extend(key.changed.clone());
     out.pending.extend(key.problem.clone());
     if let Some(kid) = key.state.kid() {
@@ -756,10 +765,11 @@ pub fn run_with_docker_authority(
         let started_with = read_executor_record(&record);
         let now = executor.as_ref().map(|e| e.digest.as_str());
         let loaded = os::service_state(user.uid, LABEL_ENCLAVE).loaded;
-        match enclave_action(loaded, changed[LABEL_ENCLAVE], started_with.as_deref(), now) {
-            EnclaveAction::Start => {
-                os::bootstrap(user.uid, LABEL_ENCLAVE, &l.plist(LABEL_ENCLAVE), changed[LABEL_ENCLAVE])?
-            }
+        let settings =
+            server.map(|(held, _)| crate::service_setup::restart_needed(&held.dir, owners.root)).transpose()?.flatten();
+        let restart_unit = changed[LABEL_ENCLAVE] || settings.is_some();
+        match enclave_action(loaded, restart_unit, started_with.as_deref(), now) {
+            EnclaveAction::Start => os::bootstrap(user.uid, LABEL_ENCLAVE, &l.plist(LABEL_ENCLAVE), restart_unit)?,
             EnclaveAction::Restart => {
                 os::kickstart(user.uid, LABEL_ENCLAVE)?;
                 out.changes.push("restarted the Enclave: its executor settings in enclave.env changed".into());
@@ -767,6 +777,22 @@ pub fn run_with_docker_authority(
             EnclaveAction::Keep => {}
         }
         let answers = wait_for_interceptor(&l.interceptor_socket(), Duration::from_secs(60));
+        let applied = if let (Some((held, _)), Some(digest)) = (server, settings) {
+            // Startup writes the executor settings. Record the digest it actually loaded.
+            let applied = adapter::read_executor_settings(&adapter::enclave_env_path(&l, &want.env))?;
+            crate::service_setup::confirm_restart(
+                &held.dir,
+                owners.root,
+                &digest,
+                answers,
+                registered_gateway,
+                applied.as_ref().and_then(|e| e.gateway.as_deref()),
+            )?;
+            applied
+        } else {
+            None
+        };
+        let now = applied.as_ref().map(|e| e.digest.as_str()).or(now);
         // Recorded only once the Enclave answers: one that did not start is restarted by the next install.
         if let Some(now) = now.filter(|n| answers && started_with.as_deref() != Some(*n)) {
             if let Err(e) = write_executor_record(&record, now) {
