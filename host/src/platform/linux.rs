@@ -84,10 +84,10 @@ impl Layout {
     }
     /// The machine-wide folder: the installation binding, the install lock and the ceiling log, root's.
     pub fn ekka_dev(&self) -> PathBuf {
-        self.d().join("machine")
+        self.d().join(super::MACHINE_FOLDER)
     }
     pub fn d(&self) -> PathBuf {
-        self.top.join("var/lib/ekka-desk-host")
+        self.top.join(super::SERVER_STATE.trim_start_matches('/'))
     }
     /// The machine-wide installation binding (one installation per server).
     pub fn binding(&self) -> PathBuf {
@@ -203,6 +203,7 @@ pub struct User {
     pub uid: u32,
     pub gid: u32,
     pub name: String,
+    pub shell: PathBuf,
     pub home: PathBuf,
 }
 
@@ -210,6 +211,8 @@ fn from_passwd(pwd: &libc::passwd) -> Result<User> {
     // SAFETY: the caller got `pwd` from a successful getpw*_r, so these are NUL-terminated strings in its buffer.
     let (name, home) = unsafe { (CStr::from_ptr(pwd.pw_name), CStr::from_ptr(pwd.pw_dir)) };
     let user = User {
+        // SAFETY: the account record and its strings are live in the caller.
+        shell: PathBuf::from(unsafe { CStr::from_ptr(pwd.pw_shell) }.to_string_lossy().into_owned()),
         uid: pwd.pw_uid,
         gid: pwd.pw_gid,
         name: name.to_string_lossy().into_owned(),
@@ -289,7 +292,25 @@ fn run_root(program: &str, args: &[&str], what: &str) -> Result<()> {
     Ok(())
 }
 
-fn require_root() -> Result<()> {
+/// A root fallback CLI must not finish a login after the next install has removed its session.
+pub fn stop_with_installer(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id();
+    // SAFETY: only prctl and getppid are used between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            Ok(())
+        });
+    }
+}
+
+pub fn require_root() -> Result<()> {
     if rustix::process::geteuid().as_raw() != 0 {
         return Err(usage("run this with sudo: ekka-desk-host installs and manages system services"));
     }
@@ -734,7 +755,13 @@ pub fn existing_developer() -> Result<Option<User>> {
 /// The `ekka` service user a first install is about to make: its paths only, for the read-only checks before it
 /// exists. Its uid and gid are never used to own anything.
 pub fn future_developer() -> User {
-    User { uid: u32::MAX, gid: u32::MAX, name: SERVICE_USER.to_string(), home: service_home(SERVICE_USER) }
+    User {
+        shell: "/usr/sbin/nologin".into(),
+        uid: u32::MAX,
+        gid: u32::MAX,
+        name: SERVICE_USER.to_string(),
+        home: service_home(SERVICE_USER),
+    }
 }
 
 /// The `ekka` service user, for any caller (status, doctor): read only.
@@ -807,7 +834,7 @@ pub fn enclave_agent(l: &Layout, i: &ServiceInputs) -> Agent {
         log: l.logs().join("enclave.log"),
         user: SERVICE_USER,
         groups: vec![GATEWAY_USER],
-        writes: vec![l.enclave_home(), l.run_dir(), l.interceptor_dir(), l.permits_dir()],
+        writes: super::ENCLAVE_WRITES.iter().map(|w| l.d().join(w)).collect(),
         after: vec!["network-online.target"],
     }
 }
@@ -1158,6 +1185,12 @@ mod tests {
         assert_eq!(l.tls_dir().join(CA_CERT), PathBuf::from("/var/lib/ekka-desk-host/tls/ca.crt"));
         // The binding is never `D/binding.json`: the root step removes that name as the first release's leftover.
         assert_eq!(l.binding(), PathBuf::from("/var/lib/ekka-desk-host/machine/binding.json"));
+        // What `ekka` reads on a server: the tenant reservation before it enrolls, the Enclave's grant facts.
+        assert_eq!(
+            l.ekka_dev().join(crate::binding::Tenant::FILE),
+            PathBuf::from("/var/lib/ekka-desk-host/machine/tenant-reservation.json")
+        );
+        assert_eq!(l.d().join(crate::platform::PUBLIC_DIR), PathBuf::from("/var/lib/ekka-desk-host/public"));
         assert_eq!(l.plist(LABEL_GATEWAY), PathBuf::from("/etc/systemd/system/ekka-gateway.service"));
         assert_eq!(l.docker_socket(), PathBuf::from("/var/run/docker.sock"));
         assert_eq!(l.records(), PathBuf::from("/var/lib/ekka-agent-desks/backend"));
@@ -1197,7 +1230,12 @@ mod tests {
             assert!(path.starts_with('/') && !path.contains([' ', '"', '%', '$']), "{line}");
         }
         assert!(u.contains("Requires=docker.service"), "{u}");
-        let e = render_plist(&enclave_agent(&l, &inputs()));
+        let enclave = enclave_agent(&l, &inputs());
+        // Its own folders, and the public folder it publishes its grant facts in; nothing else.
+        let public = l.d().join(crate::platform::PUBLIC_DIR);
+        assert_eq!(enclave.writes, [l.enclave_home(), l.run_dir(), l.interceptor_dir(), l.permits_dir(), public]);
+        let e = render_plist(&enclave);
+        assert!(e.contains("ReadWritePaths=/var/lib/ekka-desk-host/public\n"), "{e}");
         assert!(!e.contains("Requires=docker.service") && !e.contains("docker"), "{e}");
         // An environment value is one quoted word: a `$` or `%` in it is never expanded by systemd.
         assert_eq!(quote("a$b%c\"d"), "\"a$$b%%c\\\"d\"");

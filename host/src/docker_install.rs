@@ -27,15 +27,18 @@ const CONFLICTS: &[&str] = &[
     "docker-buildx",
 ];
 
+pub fn owner_or_admin(row: &serde_json::Value) -> bool {
+    matches!(row["role"].as_str(), Some("owner" | "admin"))
+}
+
 pub fn require_admin(orgs: Option<&serde_json::Value>, org: &str) -> Result<()> {
-    let authorized = orgs.and_then(|v| v["organizations"].as_array()).is_some_and(|rows| {
-        rows.iter()
-            .any(|r| r["org_id"] == org && r["active"] == true && matches!(r["role"].as_str(), Some("owner" | "admin")))
-    });
+    let authorized = orgs
+        .and_then(|v| v["organizations"].as_array())
+        .is_some_and(|rows| rows.iter().any(|r| r["org_id"] == org && r["active"] == true && owner_or_admin(r)));
     if authorized {
         Ok(())
     } else {
-        Err(refused("Docker installation needs a signed-in owner or admin of the selected organization. Use a host release with sign-in before machine setup, or provision Docker Engine first."))
+        Err(refused("EKKA must confirm that the selected organization is active and you are its owner or an admin."))
     }
 }
 

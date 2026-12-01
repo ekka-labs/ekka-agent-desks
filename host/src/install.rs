@@ -51,6 +51,9 @@ pub struct Args {
     pub no_docker_install: bool,
     /// Linux only: sign the administrator in with a link mailed to this address, instead of a link printed here.
     pub admin_email: Option<String>,
+    /// Linux only: the administrator revoked at Govern every session of an unfinished root sign-in, so its local
+    /// record may go although this machine cannot confirm the revocation itself.
+    pub sessions_revoked: bool,
 }
 
 /// What an install did and what it still waits for.
@@ -241,53 +244,53 @@ fn identity_profile_path(args: &Args, user: &os::User) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// On a Linux server: publishes the backend file a person on this server passes to `ekka desk backend set`, from
-/// the one `ekka desk setup` wrote in the Enclave's home, as root's world-readable copy. Root publishes only a file
-/// that names this installation's own gateway: its address, CA, TLS name and workspace, and the issuer and audience
-/// of the registration install just verified. Anything else is refused, so the service user's file can never point
-/// people at another gateway. Nothing is published before setup has written it. Returns the sha256 of the bytes it
-/// published (for install's record) and, when the file changed, what it did.
-#[cfg(target_os = "linux")]
-fn publish_person_backend(
+/// The system desk backend file every person's `ekka` desk commands read on a server
+/// (`/etc/ekka-desk-host/backend.json`), rendered from this host's own gateway configuration, the values
+/// `gateway.toml` is rendered from: the address the gateway listens on here and the name its certificate holds, this
+/// installation's CA, the workspace, and the issuer and audience of the registration install verified. A person signs
+/// in with an EKKA desk pass for that one gateway, through EKKA's own sign-in client. Once the enrolled node is
+/// known, the Enclave's own subject (`enclave_subject`), which `ekka desk access` needs to mark and keep the Enclave.
+/// Exactly the fields `ekka`'s strict backend parser takes, nothing secret, and nothing read from any account's home.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn system_backend(l: &Layout, gateway: &identity::Gateway, enclave_subject: Option<&str>) -> Result<Vec<u8>> {
+    let mut body = serde_json::json!({
+        "gateway": os::GATEWAY_NAME,
+        "url": format!("https://{}:{}", tls::GATEWAY_IP, os::GATEWAY_PORT),
+        "ca_pem_path": l.tls_dir().join(os::CA_CERT).display().to_string(),
+        "tls_domain": crate::registration::GATEWAY_TLS_DOMAIN,
+        "workspace": crate::registration::GATEWAY_WORKSPACE,
+        "oidc": {"issuer": gateway.issuer, "client_id": "ekka-cli", "audience": gateway.audience},
+        "sign_in": "ekka_pass",
+    });
+    if let Some(subject) = enclave_subject {
+        body["enclave_subject"] = subject.into();
+    }
+    let mut bytes = serde_json::to_vec_pretty(&body).map_err(|e| failed(format!("the desk backend file: {e}")))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Publishes `system_backend` at `dest`: root's, 0644, replacing any file there in one rename, through folders only
+/// root can change (made 0755 when missing). It reads no account's home, the Enclave's included. Returns the sha256 of
+/// the bytes (for install's record) and, when the file changed, what it did.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn publish_system_backend(
     l: &Layout,
-    env: &str,
-    gateway: Option<&crate::identity::Gateway>,
-) -> Result<Option<(String, Option<String>)>> {
-    let home = if env == "prod" { l.enclave_home() } else { l.enclave_home().join(env) };
-    let src = home.join("openshell/backend.json");
-    if std::fs::symlink_metadata(&src).is_err() {
-        return Ok(None);
-    }
-    let Some(gateway) = gateway else {
-        return Err(refused("this installation is not registered yet, so nothing is published"));
+    dest: &Path,
+    root: Owner,
+    gateway: &identity::Gateway,
+    enclave_subject: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let bytes = system_backend(l, gateway, enclave_subject)?;
+    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name().and_then(|n| n.to_str())) else {
+        return Err(failed(format!("{} names no folder and file", dest.display())));
     };
-    let bytes = crate::fsx::read_regular(crate::fsx::open_owned_path(&src, l.uid)?, "backend.json", 64 * 1024)?;
-    let v: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| refused(format!("{} is not JSON", src.display())))?;
-    let ca = l.tls_dir().join("ca.crt").display().to_string();
-    let endpoint = crate::registration::gateway_endpoint();
-    let checks = [
-        (v["sign_in"] == "ekka_pass", "it is not a desk-pass backend"),
-        (v["url"] == endpoint.as_str(), "it names another gateway address"),
-        (v["ca_pem_path"] == ca.as_str(), "it names another CA"),
-        (v["tls_domain"] == crate::registration::GATEWAY_TLS_DOMAIN, "it names another TLS name"),
-        (v["workspace"] == crate::registration::GATEWAY_WORKSPACE, "it names another workspace"),
-        (v["oidc"]["issuer"] == gateway.issuer.as_str(), "it names another issuer"),
-        (v["oidc"]["audience"] == gateway.audience.as_str(), "it names another gateway's audience"),
-    ];
-    if let Some((_, why)) = checks.iter().find(|(ok, _)| !ok) {
-        return Err(refused(format!("{}: {why}; nothing was published. Run install again", src.display())));
-    }
-    let dest = l.person_backend();
-    let dir = dest.parent().ok_or_else(|| failed("the backend file has no folder"))?;
-    let dfd = crate::fsx::open_trusted_dir(dir, &l.top, 0, Some(0o755))?;
-    let root = Owner { uid: 0, gid: 0 };
-    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("backend.json");
+    let dfd = crate::fsx::open_trusted_dir(dir, &l.top, root.uid, Some(0o755))?;
     let changed = crate::fsx::write_at(&dfd, name, &bytes, 0o644, root)? == crate::fsx::Wrote::Changed;
-    Ok(Some((
+    Ok((
         crate::util::sha256_hex(&bytes),
         changed.then(|| format!("wrote {} for people on this server", dest.display())),
-    )))
+    ))
 }
 
 /// Whose files a local build may be on a Linux server: root's or the administrator's who ran sudo (`SUDO_UID`). On a
@@ -303,14 +306,28 @@ fn local_owner(user: &os::User) -> u32 {
 /// The root step. On a Mac: once, through sudo, for the files root owns. On a Linux server install already runs as
 /// root, so the same step runs here, with the same plan and the same checks.
 #[cfg(target_os = "linux")]
-fn root_step(plan: &RootPlan, l: &Layout, owners: Owners, pins: &Pins, roots: &[u8]) -> Result<Vec<String>> {
+fn root_step(
+    plan: &RootPlan,
+    l: &Layout,
+    owners: Owners,
+    pins: &Pins,
+    roots: &[u8],
+    lock: Option<&apply::MachineLock>,
+) -> Result<Vec<String>> {
     let mut ctx = Ctx::apply();
-    let result = apply::root_apply(plan, l, owners, pins, roots, &mut ctx);
+    let result = apply::root_apply_with_lock(plan, l, owners, pins, roots, &mut ctx, lock);
     result.map(|_| ctx.changes)
 }
 
 #[cfg(target_os = "macos")]
-fn root_step(plan: &RootPlan, _l: &Layout, _owners: Owners, _pins: &Pins, _roots: &[u8]) -> Result<Vec<String>> {
+fn root_step(
+    plan: &RootPlan,
+    _l: &Layout,
+    _owners: Owners,
+    _pins: &Pins,
+    _roots: &[u8],
+    _lock: Option<&apply::MachineLock>,
+) -> Result<Vec<String>> {
     let plan_json = serde_json::to_vec(plan).map_err(|e| failed(e.to_string()))?;
     let done = os::run_elevated(&plan_json)?;
     let done: serde_json::Value =
@@ -318,13 +335,30 @@ fn root_step(plan: &RootPlan, _l: &Layout, _owners: Owners, _pins: &Pins, _roots
     Ok(done["changes"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(str::to_string).collect())
 }
 
+pub fn pinned_ekka() -> Result<(String, Vec<u8>)> {
+    let pin = Pins::embedded()?
+        .ekka
+        .ok_or_else(|| refused("this ekka-desk-host release pins no ekka for this server; nothing was changed"))?;
+    crate::ekka::fetch_pinned(
+        &pin,
+        &crate::ekka::PublicRelease,
+        &crate::sigstore::Trust::embedded()?,
+        &crate::sigstore::PublicRekor,
+    )
+}
+
+#[cfg(target_os = "macos")]
 pub fn run(args: &Args) -> Result<Outcome> {
-    run_with_docker_authority(args, || crate::docker_install::require_admin(None, &args.org))
+    run_with_docker_authority(args, None, || crate::docker_install::require_admin(None, &args.org))
 }
 
 /// The machine pass after the installer has checked the administrator and
 /// selected the tenant. Only a missing Engine needs that authority to write.
-pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result<()>) -> Result<Outcome> {
+pub fn run_with_docker_authority(
+    args: &Args,
+    server: Option<(&apply::MachineLock, &crate::ekka::Verified)>,
+    authorize: impl FnOnce() -> Result<()>,
+) -> Result<Outcome> {
     #[cfg(target_os = "macos")]
     let _ = authorize;
     let mut out = Outcome::default();
@@ -413,8 +447,6 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
              the ekka of a Mac. Nothing was changed",
         ));
     }
-    // EKKA's pinned release, as install fetched and checked it: kept in memory and handed to root's step.
-    let mut ekka_bytes: Option<Vec<u8>> = None;
     let ekka = match local.as_ref().and_then(|lb| lb.ekka.as_ref()) {
         Some(p) => {
             if args.ekka.as_deref().is_some_and(|e| e != Path::new(&p.path)) {
@@ -424,25 +456,11 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             say(format!("the Enclave runs {}: ekka {}, {}", v.path.display(), v.version, local_build::LOUD));
             v
         }
-        // A Linux server: root never runs a program to learn its version. It installs the ekka release this host
-        // pins, fetched and checked before anything runs it, staged where root reads and hashes it again (`apply`).
+        // Use the same root-owned, verified program that signed the administrator in.
         None if cfg!(target_os = "linux") => {
-            let pin = Pins::embedded()?.ekka.ok_or_else(|| {
-                refused("this ekka-desk-host release pins no ekka for this server; nothing was changed")
-            })?;
-            let (version, bytes) = crate::ekka::fetch_pinned(
-                &pin,
-                &crate::ekka::PublicRelease,
-                &crate::sigstore::Trust::embedded()?,
-                &crate::sigstore::PublicRekor,
-            )?;
-            say(format!(
-                "ekka {version}: EKKA's signed release, its archive matching this host's pin and EKKA's signature, \
-                 checked before anything ran it"
-            ));
-            let sha256 = crate::util::sha256_hex(&bytes);
-            ekka_bytes = Some(bytes);
-            crate::ekka::Verified { path: l.current_bin("ekka"), version, sha256 }
+            let (_, staged) =
+                server.ok_or_else(|| refused("Server setup needs a verified sign-in and tenant reservation."))?;
+            staged.clone()
         }
         None => {
             let v = crate::ekka::verify(
@@ -595,8 +613,8 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     let ekka_program = cfg!(target_os = "linux").then(|| apply::EkkaProgram {
         path: ekka.clone(),
         sha256: ekka_sha256.clone(),
-        owner_uid: if ekka_bytes.is_some() { 0 } else { local_owner(&user) },
-        bytes: ekka_bytes.clone(),
+        owner_uid: if local.as_ref().is_some_and(|build| build.ekka.is_some()) { local_owner(&user) } else { 0 },
+        bytes: None,
     });
     let plan = RootPlan {
         schema: PLAN_SCHEMA.into(),
@@ -625,7 +643,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         for c in &check.changes {
             say(format!("to do as root: {c}"));
         }
-        out.changes.extend(root_step(&plan, &l, owners, &pins, &roots)?);
+        out.changes.extend(root_step(&plan, &l, owners, &pins, &roots, server.map(|(lock, _)| lock))?);
     }
     // A new release (a new gateway, adapter or ekka) is started on: every service restarts onto it below.
     let release_changed = std::fs::read_link(l.opt().join("current")).ok() != release_before;
@@ -650,6 +668,15 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     println!("== the adapter's signing key");
     let registered_kid = registration.as_ref().filter(|_| registered).and_then(|r| r.adapter_kid.as_deref());
     let key = adapter_key::ensure(&l, owners, args.rotate_adapter_key, registered_kid)?;
+    if let Some((held, _)) = server {
+        crate::service_setup::publish_status(
+            &held.dir,
+            owners.root,
+            &binding,
+            &key.state,
+            crate::gateway_setup::check(&l, owners).ok(),
+        )?;
+    }
     out.changes.extend(key.changed.clone());
     out.pending.extend(key.problem.clone());
     if let Some(kid) = key.state.kid() {
@@ -741,10 +768,11 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         let started_with = read_executor_record(&record);
         let now = executor.as_ref().map(|e| e.digest.as_str());
         let loaded = os::service_state(user.uid, LABEL_ENCLAVE).loaded;
-        match enclave_action(loaded, changed[LABEL_ENCLAVE], started_with.as_deref(), now) {
-            EnclaveAction::Start => {
-                os::bootstrap(user.uid, LABEL_ENCLAVE, &l.plist(LABEL_ENCLAVE), changed[LABEL_ENCLAVE])?
-            }
+        let settings =
+            server.map(|(held, _)| crate::service_setup::restart_needed(&held.dir, owners.root)).transpose()?.flatten();
+        let restart_unit = changed[LABEL_ENCLAVE] || settings.is_some();
+        match enclave_action(loaded, restart_unit, started_with.as_deref(), now) {
+            EnclaveAction::Start => os::bootstrap(user.uid, LABEL_ENCLAVE, &l.plist(LABEL_ENCLAVE), restart_unit)?,
             EnclaveAction::Restart => {
                 os::kickstart(user.uid, LABEL_ENCLAVE)?;
                 out.changes.push("restarted the Enclave: its executor settings in enclave.env changed".into());
@@ -752,6 +780,22 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             EnclaveAction::Keep => {}
         }
         let answers = wait_for_interceptor(&l.interceptor_socket(), Duration::from_secs(60));
+        let applied = if let (Some((held, _)), Some(digest)) = (server, settings) {
+            // Startup writes the executor settings. Record the digest it actually loaded.
+            let applied = adapter::read_executor_settings(&adapter::enclave_env_path(&l, &want.env))?;
+            crate::service_setup::confirm_restart(
+                &held.dir,
+                owners.root,
+                &digest,
+                answers,
+                registered_gateway,
+                applied.as_ref().and_then(|e| e.gateway.as_deref()),
+            )?;
+            applied
+        } else {
+            None
+        };
+        let now = applied.as_ref().map(|e| e.digest.as_str()).or(now);
         // Recorded only once the Enclave answers: one that did not start is restarted by the next install.
         if let Some(now) = now.filter(|n| answers && started_with.as_deref() != Some(*n)) {
             if let Err(e) = write_executor_record(&record, now) {
@@ -824,20 +868,26 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     }
 
     // What install wrote in the shared /etc folders, by the sha256 of the bytes it wrote: the adapter's copy of the
-    // baseline (the root step above wrote it, or found it already exactly so), and the backend file for people when
-    // it was published now. Purge removes such a file only while it still holds those bytes.
+    // baseline (the root step above wrote it, or found it already exactly so), and the system desk backend file once
+    // this installation's registration is in force (the same check root made before it rendered the gateway's
+    // configuration). Purge removes such a file only while it still holds those bytes.
     #[cfg(target_os = "linux")]
     {
         let baseline = l.top.join(os::ADAPTER_BASELINE_DIR).join(crate::records::BASELINE);
         let mut written = vec![(baseline, crate::util::sha256_hex(&crate::records::baseline_bytes()?))];
-        let gateway = registration.as_ref().and_then(|r| r.verify(&binding).ok());
-        match publish_person_backend(&l, &want.env, gateway.as_ref()) {
-            Ok(Some((sha, change))) => {
-                written.push((l.person_backend(), sha));
-                out.changes.extend(change);
+        if let Some(gateway) = registration.as_ref().and_then(|r| r.verify(&binding).ok()) {
+            // The registration's audience is its gateway id (`Registration::verify`).
+            let subject = crate::service_setup::enclave_subject(&l, owners.root, &binding, &gateway.audience);
+            let published = subject.and_then(|subject| {
+                publish_system_backend(&l, &l.person_backend(), owners.root, &gateway, subject.as_deref())
+            });
+            match published {
+                Ok((sha, change)) => {
+                    written.push((l.person_backend(), sha));
+                    out.changes.extend(change);
+                }
+                Err(e) => out.pending.push(format!("the desk backend file for people on this server: {}", e.reason)),
             }
-            Ok(None) => {}
-            Err(e) => out.pending.push(format!("the desk backend file for people on this server: {}", e.reason)),
         }
         os::record_installed_files(&written)?;
     }
@@ -952,6 +1002,230 @@ mod tests {
         // Every machine joins the same environments: the refusal names no kind of machine.
         let e = crate::identity::govern_origin("nowhere").unwrap_err();
         assert!(!e.reason.contains("Mac") && !e.reason.contains("server"), "{e}");
+    }
+
+    /// `ekka`'s strict desk backend parser, field for field: its `Backend`, `Oidc` and `DeskDefaults` (each refuses a
+    /// field it does not know), what each requires, and the rules `Backend::check` applies before a sign-in.
+    fn ekka_takes(v: &serde_json::Value) -> std::result::Result<(), String> {
+        use serde_json::Value;
+        fn fields(v: &Value, what: &str, known: &[&str], required: &[&str]) -> std::result::Result<(), String> {
+            let o = v.as_object().ok_or(format!("{what} is not an object"))?;
+            if let Some(k) = o.keys().find(|k| !known.contains(&k.as_str())) {
+                return Err(format!("unknown field {k} in {what}"));
+            }
+            match required.iter().find(|k| !o.contains_key(**k)) {
+                Some(k) => Err(format!("missing field {k} in {what}")),
+                None => Ok(()),
+            }
+        }
+        let text = |v: &Value, k: &str| v[k].as_str().map(str::to_string).ok_or(format!("{k} is not text"));
+        let name_ok = |s: &str| {
+            (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        };
+        let https = |s: &str| {
+            let authority = s.strip_prefix("https://").map(|r| r.split('/').next().unwrap_or(""));
+            authority.is_some_and(|a| !a.is_empty() && !a.contains('@') && !a.starts_with(':'))
+        };
+        fields(
+            v,
+            "the backend",
+            &["gateway", "url", "ca_pem_path", "tls_domain", "workspace", "oidc", "desk", "enclave_subject", "sign_in"],
+            &["gateway", "url", "workspace", "oidc"],
+        )?;
+        fields(&v["oidc"], "oidc", &["issuer", "client_id", "audience", "scopes"], &["issuer"])?;
+        if !v["desk"].is_null() {
+            fields(&v["desk"], "desk", &["image", "policy_file", "providers", "environment", "cpus", "memory"], &[])?;
+        }
+        for k in ["ca_pem_path", "tls_domain", "enclave_subject"] {
+            if !v[k].is_null() && !v[k].is_string() {
+                return Err(format!("{k} is not text"));
+            }
+        }
+        if v["enclave_subject"].as_str().is_some_and(|s| s.is_empty() || s.len() > 256 || s.contains(char::is_control))
+        {
+            return Err("enclave_subject: 1 to 256 characters, no control characters".into());
+        }
+        if !name_ok(&text(v, "gateway")?) || !name_ok(&text(v, "workspace")?) {
+            return Err("gateway or workspace is not a plain name".into());
+        }
+        if !https(&text(v, "url")?) || !https(&text(&v["oidc"], "issuer")?) {
+            return Err("url or oidc.issuer is not https:// with a host and no user".into());
+        }
+        let client = if v["oidc"]["client_id"].is_null() { "ekka-cli".into() } else { text(&v["oidc"], "client_id")? };
+        if !name_ok(&client) || v["ca_pem_path"].as_str().is_some_and(|p| !p.starts_with('/')) {
+            return Err("oidc.client_id or ca_pem_path is not as ekka takes it".into());
+        }
+        match &v["sign_in"] {
+            Value::Null => {}
+            s if s == "oidc" => {}
+            s if s == "ekka_pass" => {
+                let audience = v["oidc"]["audience"].as_str().unwrap_or("");
+                let gateway = audience.strip_prefix("urn:ekka:desk-gateway:").and_then(|r| r.split_once(':'));
+                let class_ok = |c: &str| (1..=32).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase());
+                if !gateway.is_some_and(|(c, id)| class_ok(c) && crate::util::is_uuid(id)) {
+                    return Err("oidc.audience names no desk backend id".into());
+                }
+                if !text(&v["oidc"], "issuer")?.contains("/oidc/orgs/") {
+                    return Err("oidc.issuer is not an organization's EKKA issuer".into());
+                }
+            }
+            other => return Err(format!("sign_in {other} is not a sign-in ekka knows")),
+        }
+        Ok(())
+    }
+
+    /// The system backend file is rendered from this host's own gateway configuration in exactly the shape `ekka`'s
+    /// strict parser takes, checked here against that parser's field set, which first takes and refuses `ekka`'s own
+    /// backend fixtures as `ekka` does. It names this gateway as `gateway.toml` does, and the registration's issuer
+    /// and audience, for a desk pass.
+    #[test]
+    fn the_system_backend_file_is_the_shape_ekka_takes_from_the_gateway_configuration() {
+        use crate::apply::tests::{owners, registered, rig};
+        use serde_json::{json, Value};
+        let accepted = [
+            r#"{"gateway":"kit","url":"https://g.example","workspace":"desks","oidc":{"issuer":"https://id.example"}}"#,
+            r#"{"gateway":"kit","url":"https://gateway.example:8443","workspace":"desks","oidc":{"issuer":"https://govern.dev.ekka.ai/oidc/orgs/0f6c1a52-3a3e-4f43-9a1e-5a9c8b7d6e01","client_id":"ekka-cli","audience":"urn:ekka:desk-gateway:development:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b"},"sign_in":"ekka_pass"}"#,
+        ];
+        for text in accepted {
+            ekka_takes(&serde_json::from_str(text).unwrap()).unwrap();
+        }
+        let refused = [
+            r#"{"gateway":"kit","url":"https://g.example","workspace":"desks","oidc":{"issuer":"https://id.example","client_secret":"x"}}"#,
+            r#"{"gateway":"kit","url":"http://gateway.example","workspace":"desks","oidc":{"issuer":"https://id.example"}}"#,
+            r#"{"gateway":"../etc","url":"https://g.example","workspace":"desks","oidc":{"issuer":"https://id.example"}}"#,
+        ];
+        for text in refused {
+            assert!(ekka_takes(&serde_json::from_str(text).unwrap()).is_err(), "{text}");
+        }
+
+        let mut r = rig();
+        let b = registered(&mut r, owners());
+        let l = &r.layout;
+        let gateway = Registration::from_answer(&crate::registration::tests::answer(&b)).unwrap().verify(&b).unwrap();
+        let bytes = system_backend(l, &gateway, None).unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        ekka_takes(&v).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "gateway": os::GATEWAY_NAME,
+                "url": format!("https://127.0.0.1:{}", os::GATEWAY_PORT),
+                "ca_pem_path": l.tls_dir().join(os::CA_CERT),
+                "tls_domain": crate::registration::GATEWAY_TLS_DOMAIN,
+                "workspace": "desks",
+                "oidc": {"issuer": identity::issuer(&b.env, &b.org).unwrap(), "client_id": "ekka-cli",
+                         "audience": crate::registration::tests::GATEWAY},
+                "sign_in": "ekka_pass",
+            })
+        );
+        // The address and CA are the gateway's own, as its configuration names them.
+        let toml: toml::Table = std::fs::read_to_string(l.gateway_toml()).unwrap().parse().unwrap();
+        let g = &toml["openshell"]["gateway"];
+        assert_eq!(format!("https://{}", g["bind_address"].as_str().unwrap()), v["url"]);
+        assert_eq!(g["guest_tls_ca"].as_str(), v["ca_pem_path"].as_str());
+        assert_eq!(g["oidc"]["issuer"].as_str(), v["oidc"]["issuer"].as_str());
+        assert_eq!(g["oidc"]["audience"].as_str(), v["oidc"]["audience"].as_str());
+        // A field ekka does not know, or a token sent in the clear, is what its parser refuses.
+        let mut extra = v.clone();
+        extra["oidc"]["client_secret"] = json!("x");
+        assert!(ekka_takes(&extra).is_err());
+        let mut clear = v;
+        clear["url"] = json!(format!("http://127.0.0.1:{}", os::GATEWAY_PORT));
+        assert!(ekka_takes(&clear).is_err());
+    }
+
+    /// Once root's record of the enrolled node is this installation's for this gateway, the system backend file
+    /// names the Enclave's subject, in the form `ekka` gives its executor, so `ekka desk access` from any admin can
+    /// mark and keep the Enclave. The file still parses with `ekka`'s strict field set. A record for another
+    /// gateway, or none yet, names no subject.
+    #[test]
+    fn the_system_backend_file_names_the_enrolled_enclave() {
+        use crate::apply::tests::{owners, registered, rig};
+        use serde_json::{json, Value};
+        let mut r = rig();
+        let own = owners();
+        let b = registered(&mut r, own);
+        let l = &r.layout;
+        let gateway = Registration::from_answer(&crate::registration::tests::answer(&b)).unwrap().verify(&b).unwrap();
+        let subject = || crate::service_setup::enclave_subject(l, own.root, &b, &gateway.audience).unwrap();
+        assert_eq!(subject(), None, "no node is known before enrollment");
+        let node = "00000000-0000-4000-8000-000000000001";
+        let settings = json!({"node_id":node,"tenant_id":b.org,"tier":b.env,"installation_id":b.installation_id,
+            "gateway_id":gateway.audience});
+        let machine = crate::fsx::open_trusted_dir(&l.ekka_dev(), &l.top, own.root.uid, None).unwrap();
+        let record = |v: &Value| {
+            crate::service_setup::write_json(&machine, crate::service_setup::SETTINGS, v, 0o644, own.root).unwrap()
+        };
+        let mut elsewhere = settings.clone();
+        elsewhere["gateway_id"] = json!(gateway.audience.replace("0b6f4a52", "1c7f5b63"));
+        assert_ne!(elsewhere, settings);
+        record(&elsewhere);
+        assert_eq!(subject(), None, "a record for another gateway names no subject");
+        record(&settings);
+        let named = subject().unwrap();
+        assert_eq!(named, format!("user:oidc:enclave/{node}"));
+
+        let v: Value = serde_json::from_slice(&system_backend(l, &gateway, Some(&named)).unwrap()).unwrap();
+        ekka_takes(&v).unwrap();
+        assert_eq!(v["enclave_subject"], named);
+        let mut without = v.clone();
+        without.as_object_mut().unwrap().remove("enclave_subject");
+        assert_eq!(without, serde_json::from_slice::<Value>(&system_backend(l, &gateway, None).unwrap()).unwrap());
+        let dest = l.top.join("etc/ekka-desk-host/backend.json");
+        publish_system_backend(l, &dest, own.root, &gateway, Some(&named)).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&dest).unwrap()).unwrap()["enclave_subject"], named);
+        let mut bad = v;
+        bad["enclave_subject"] = json!("");
+        assert!(ekka_takes(&bad).is_err(), "ekka refuses an empty subject");
+    }
+
+    /// Publishing reads no account's home: with the Enclave's home and the installing account's home both closed, it
+    /// publishes the host's own file, root's, 0644, and a second install changes nothing. With them open and a
+    /// backend file in the Enclave's home naming another gateway, it still publishes the host's own. A loosened file
+    /// is written back, and a link in its place is refused, never followed.
+    #[test]
+    fn the_system_backend_file_is_published_from_the_gateway_configuration_never_from_a_home() {
+        use crate::apply::tests::{me, owners, registered, rig};
+        use std::os::unix::fs::MetadataExt;
+        let mut r = rig();
+        let b = registered(&mut r, owners());
+        let l = &r.layout;
+        let gateway = Registration::from_answer(&crate::registration::tests::answer(&b)).unwrap().verify(&b).unwrap();
+        let decoy = l.enclave_home().join("openshell");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::fs::write(decoy.join("backend.json"), br#"{"url":"https://elsewhere.example:8443"}"#).unwrap();
+        let homes = [l.enclave_home(), l.home.clone()];
+        let set = |mode| {
+            for h in &homes {
+                std::fs::set_permissions(h, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let dest = l.top.join("etc/ekka-desk-host/backend.json");
+        set(0o000);
+        let first = publish_system_backend(l, &dest, me(), &gateway, None);
+        let second = publish_system_backend(l, &dest, me(), &gateway, None);
+        set(0o700);
+        let (sha, change) = first.unwrap();
+        let bytes = std::fs::read(&dest).unwrap();
+        assert_eq!(bytes, system_backend(l, &gateway, None).unwrap());
+        assert_eq!(sha, crate::util::sha256_hex(&bytes));
+        assert!(!String::from_utf8_lossy(&bytes).contains("elsewhere"));
+        assert!(change.is_some_and(|c| c.contains(&dest.display().to_string())));
+        assert_eq!(second.unwrap(), (sha.clone(), None), "a second install changes nothing");
+        let mode = || std::fs::symlink_metadata(&dest).unwrap().mode() & 0o7777;
+        let m = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(m.is_file() && m.uid() == me().uid && mode() == 0o644);
+        let folder = std::fs::symlink_metadata(dest.parent().unwrap()).unwrap();
+        assert!(folder.uid() == me().uid && folder.mode() & 0o7777 == 0o755);
+        std::fs::remove_file(&dest).unwrap();
+        publish_system_backend(l, &dest, me(), &gateway, None).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes, "the Enclave's file, readable now, is not what is published");
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(publish_system_backend(l, &dest, me(), &gateway, None).unwrap().1.is_some());
+        assert_eq!(mode(), 0o644, "a loosened file is written back root's alone");
+        std::fs::remove_file(&dest).unwrap();
+        std::os::unix::fs::symlink(decoy.join("backend.json"), &dest).unwrap();
+        assert!(publish_system_backend(l, &dest, me(), &gateway, None).is_err(), "a link is refused, never followed");
     }
 
     #[test]

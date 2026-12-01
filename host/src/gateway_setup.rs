@@ -70,16 +70,22 @@ fn is_authorization(s: &str) -> bool {
     })
 }
 
-/// `gateway-setup` takes only `--json`. An argument is never echoed back: it may be an authorization.
-pub fn parse_args(args: &[String]) -> Result<bool> {
+/// The server can name the registered Enclave. Arguments may contain an authorization and are never echoed.
+fn parse_args(args: &[String], server: bool) -> Result<(bool, Option<&str>)> {
     match args {
-        [] => Ok(false),
-        [j] if j == "--json" => Ok(true),
+        [] => Ok((false, None)),
+        [j] if j == "--json" => Ok((true, None)),
+        [j, flag, node] if server && j == "--json" && flag == "--enclave-id" && crate::util::is_uuid(node) => {
+            Ok((true, Some(node)))
+        }
         _ if args.iter().any(|a| a.contains(PREFIX)) => Err(refused(format!(
             "the setup authorization is read from stdin only, never from the command line, where every process on \
              this {} can read it; nothing was sent. Open a new one, it may have been seen",
             os::MACHINE
         ))),
+        _ if server => {
+            Err(usage("Use gateway-setup --json with an optional --enclave-id <id>. Send the authorization on stdin."))
+        }
         _ => Err(usage("gateway-setup takes only --json; the setup authorization comes on stdin")),
     }
 }
@@ -172,10 +178,14 @@ fn d_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
 
 impl Context {
     pub fn load(l: &Layout, owners: Owners) -> Result<Self> {
+        Self::load_for(l, owners, None)
+    }
+
+    fn load_for(l: &Layout, owners: Owners, public_node: Option<&str>) -> Result<Self> {
         let binding = Binding::read(&l.binding())?.ok_or_else(|| {
             refused(format!("this {}'s desk host is not installed: run ekka-desk-host install", os::MACHINE))
         })?;
-        if binding.uid != owners.dev.uid {
+        if public_node.is_none() && binding.uid != owners.dev.uid {
             return Err(refused(format!(
                 "this {}'s desk host is installed for uid {}, not you",
                 os::MACHINE,
@@ -197,20 +207,27 @@ impl Context {
             return Err(not_registered());
         }
         crate::identity::gateway_class(&record.gateway_id)?;
-        let enclave = adapter::read_enclave_values(&adapter::enclave_env_path(l, &binding.env))?.ok_or_else(|| {
-            refused(format!(
-                "the Enclave is not enrolled yet: enroll it ({}), then run install again",
-                os::SETUP_COMMAND
-            ))
-        })?;
-        if enclave.tenant_id != binding.org {
-            return Err(refused("the Enclave is enrolled in another organization than this host is bound to"));
-        }
-        let want = Desired::for_subjects(
-            &format!("enclave/{}", enclave.node_id),
-            &format!("adapter/{}", binding.installation_id),
-        )
-        .map_err(|s| failed(format!("{s:?}")))?;
+        let node = if let Some(node) = public_node {
+            let machine = fsx::open_trusted_dir(&l.ekka_dev(), &l.top, owners.root.uid, None)?;
+            let settings = crate::service_setup::json_at(&machine, crate::service_setup::SETTINGS)?
+                .ok_or_else(|| refused("The host has not applied the Enclave settings yet."))?;
+            crate::service_setup::settings_match(&settings, &binding, node, &record.gateway_id)?;
+            node.to_owned()
+        } else {
+            let enclave =
+                adapter::read_enclave_values(&adapter::enclave_env_path(l, &binding.env))?.ok_or_else(|| {
+                    refused(format!(
+                        "the Enclave is not enrolled yet: enroll it ({}), then run install again",
+                        os::SETUP_COMMAND
+                    ))
+                })?;
+            if enclave.tenant_id != binding.org {
+                return Err(refused("the Enclave is enrolled in another organization than this host is bound to"));
+            }
+            enclave.node_id
+        };
+        let want = Desired::for_subjects(&format!("enclave/{node}"), &format!("adapter/{}", binding.installation_id))
+            .map_err(|s| failed(format!("{s:?}")))?;
         Ok(Context { token_endpoint: format!("{issuer}/token"), gateway_id: record.gateway_id, binding, want })
     }
 }
@@ -526,9 +543,13 @@ fn gateway_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
 
 /// Saves the record in `D/gateway/setup.json`, the developer's, 0600, atomically.
 pub fn keep_record(l: &Layout, owners: Owners, r: &SetupRecord) -> Result<()> {
+    write_record(&gateway_dir(l, owners)?, owners.dev, r)
+}
+
+fn write_record(dir: &OwnedFd, owner: Owner, r: &SetupRecord) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(r).map_err(|e| failed(e.to_string()))?;
     bytes.push(b'\n');
-    fsx::write_at(&gateway_dir(l, owners)?, RECORD, &bytes, 0o600, owners.dev).map(|_| ())
+    fsx::write_at(dir, RECORD, &bytes, 0o600, owner).map(|_| ())
 }
 
 /// Whether the gateway was set up for this installation, its Enclave and this release's profiles, by what the last
@@ -555,9 +576,9 @@ pub fn check(l: &Layout, owners: Owners) -> std::result::Result<Vec<String>, Str
 
 /// The command: as the developer, never root.
 pub fn command(args: &[String]) -> Result<ExitCode> {
-    let json = parse_args(args)?;
+    let (json, node) = parse_args(args, cfg!(target_os = "linux"))?;
     let uid = rustix::process::getuid().as_raw();
-    if uid == 0 || rustix::process::geteuid().as_raw() == 0 {
+    if node.is_none() && (uid == 0 || rustix::process::geteuid().as_raw() == 0) {
         return Err(usage("run gateway-setup as yourself, not as root"));
     }
     let user = os::user_by_uid(uid)?;
@@ -567,7 +588,17 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway: dev };
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     // Everything about this installation is checked before the authorization is read.
-    let ctx = Context::load(&l, owners)?;
+    let ctx = Context::load_for(&l, owners, node)?;
+    let output_dir = if node.is_some() {
+        let machine = fsx::open_trusted_dir(&l.ekka_dev(), &l.top, owners.root.uid, None)?;
+        let name = crate::service_setup::workspace(uid);
+        Some(
+            fsx::private_dir(&machine, &name, &l.ekka_dev().join(&name), uid)?
+                .ok_or_else(|| refused("The installer has not prepared the admin setup folder."))?,
+        )
+    } else {
+        None
+    };
     let input = read_input(std::env::vars_os(), &mut std::io::stdin().lock(), terminal)?;
     let want = ctx.want.clone().with_people(input.people).map_err(|s| match s {
         Stop::Failed(why) | Stop::Pending(why) | Stop::Refused(why) => refused(why),
@@ -588,7 +619,10 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
         &mut crate::net::Https,
         gateway.as_mut(),
         &mut || crate::tls::probe(addr, crate::tls::GATEWAY_DNS, &ca).map_err(|e| e.reason),
-        &mut |r| keep_record(&l, owners, r),
+        &mut |r| match &output_dir {
+            Some(dir) => write_record(dir, dev, r),
+            None => keep_record(&l, owners, r),
+        },
         &SystemTime::now,
     );
     if json {
@@ -679,13 +713,13 @@ mod tests {
 
     #[test]
     fn the_authorization_comes_on_stdin_only_and_is_never_echoed() {
-        let e = parse_args(&[AUTH.to_string()]).unwrap_err();
+        let e = parse_args(&[AUTH.to_string()], true).unwrap_err();
         assert_eq!(e.kind, crate::error::Kind::Refused);
         assert!(e.reason.contains("stdin only") && !e.reason.contains(AUTH), "{e}");
-        let e = parse_args(&["--authorization".into(), AUTH.into()]).unwrap_err();
+        let e = parse_args(&["--authorization".into(), AUTH.into()], true).unwrap_err();
         assert!(!e.reason.contains(AUTH));
-        assert_eq!(parse_args(&["--yes".into()]).unwrap_err().kind, crate::error::Kind::Usage);
-        assert!(parse_args(&["--json".into()]).unwrap());
+        assert_eq!(parse_args(&["--yes".into()], true).unwrap_err().kind, crate::error::Kind::Usage);
+        assert_eq!(parse_args(&["--json".into()], false).unwrap(), (true, None));
         let env =
             vec![(OsString::from("PATH"), OsString::from("/usr/bin")), (OsString::from("EKDS"), OsString::from(AUTH))];
         let e = read_input(env.into_iter(), &mut format!("{AUTH}\n").as_bytes(), false).unwrap_err();
@@ -969,6 +1003,57 @@ mod tests {
         }
         let st = served.fake.0.lock().unwrap();
         assert_eq!((st.workspaces.len(), st.members.len(), st.profiles.len()), (1, 2, 4));
+    }
+
+    #[test]
+    fn public_setup_uses_the_bound_node_without_opening_the_service_home() {
+        use crate::service_setup as service;
+        let (r, legacy) = installed();
+        let l = &r.layout;
+        let own = owners();
+        let dir = fsx::open_trusted_dir(&l.ekka_dev(), &l.top, own.root.uid, None).unwrap();
+        let node = adapter::read_enclave_values(&adapter::enclave_env_path(l, "prod")).unwrap().unwrap().node_id;
+        let gateway = &legacy.gateway_id;
+        let b = &legacy.binding;
+        let settings = serde_json::json!({"installation_id":b.installation_id,"node_id":node,"tenant_id":b.org,"tier":b.env,"gateway_id":gateway});
+        service::write_json(&dir, service::SETTINGS, &settings, 0o644, own.root).unwrap();
+        let work = service::Workspace::open(&dir, l, own.dev).unwrap();
+        let answer = setup(
+            &legacy,
+            auth(),
+            &mut FakeGovern::passes(1),
+            &mut FakeGateway::default(),
+            &mut || Ok(()),
+            &mut |record| write_record(&work.dir, own.dev, record),
+            &SystemTime::now,
+        );
+        assert!(answer.ok);
+        work.collect_receipt(l, own).unwrap();
+        assert!(!work.path.join(RECORD).exists());
+        let people = check(l, own).unwrap();
+        let key = crate::adapter_key::ensure(l, own, false, None).unwrap().state;
+        service::publish_status(&dir, own.root, b, &key, Some(people)).unwrap();
+        std::fs::rename(l.enclave_home(), l.d().join("offline")).unwrap();
+        std::fs::write(l.enclave_home(), b"this is not a directory").unwrap();
+        let from_public = Context::load_for(l, own, Some(&node)).unwrap();
+        assert_eq!(from_public.want.digest(), legacy.want.digest());
+        assert!(Context::load(l, own).is_err());
+        assert!(Context::load_for(l, own, Some("00000000-0000-4000-8000-000000000099")).is_err());
+        let public = service::public_status(l, own.root).unwrap();
+        assert_eq!(public["binding"]["installation_id"], b.installation_id);
+        assert_eq!(public["gateway_endpoint"], crate::registration::gateway_endpoint());
+        assert_eq!(public["gateway_tls_domain"], crate::registration::GATEWAY_TLS_DOMAIN);
+        assert_eq!(public["bootstrap"]["ok"], true);
+        assert_eq!(public["adapter_public_jwk"], serde_json::to_value(key.jwk().unwrap()).unwrap());
+        assert_eq!(public["adapter_kid"], key.kid().unwrap());
+        assert!(!public.to_string().contains("PRIVATE KEY"));
+        let args = vec!["--json".into(), "--enclave-id".into(), node.clone()];
+        assert_eq!(parse_args(&args, true).unwrap(), (true, Some(node.as_str())));
+        assert!(parse_args(&args, false).is_err());
+        assert!(parse_args(&["--json".into(), "--enclave-id".into(), "invalid".into()], true).is_err());
+        let status_args = vec!["--json".into(), "--public".into()];
+        assert!(crate::public_status_args(&status_args, true));
+        assert!(!crate::public_status_args(&status_args, false));
     }
 
     #[test]

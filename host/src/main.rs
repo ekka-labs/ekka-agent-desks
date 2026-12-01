@@ -35,7 +35,13 @@ mod schema_check;
 #[cfg(target_os = "linux")]
 mod server;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
+mod server_install;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod server_ready;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod service_setup;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod session_cleanup;
 mod sigstore;
 mod status;
 mod tls;
@@ -53,16 +59,14 @@ const HELP: &str =
     "ekka-desk-host: installs and checks one EKKA desk server on Linux. With `ekka`, it is one of the two
 programs an EKKA server runs: no shell script, no Python, no Compose.
 
-  sudo ekka-desk-host install --env <env> --org <org id> [--admin-email <address>] [--local-build <dir>] [--no-setup] [--no-docker-install]
-      Installs two service users (ekka runs the Enclave and
-      the adapter; ekka-gateway runs NVIDIA's gateway and alone may use Docker), the programs by their pinned
-      sha256, the installation's CA, the records, and three confined systemd services. The gateway listens on
-      127.0.0.1 only. Then, as the ekka user, it signs you in once (a link on this terminal to open anywhere, or
-      with --admin-email a sign-in link mailed to that address), enrolls the Enclave, registers the gateway with
-      Govern, sets it up, and makes the desks agent, its plans, grants and connection; then signs you out of that
-      account. Desks come from desk files: make each one with `ekka desk create -f`. You must be an owner or
-      admin of the organization (`ekka org list --json` shows its org_id). Run it again any time: it changes
-      only what differs. --no-setup stops after the machine part. --no-docker-install requires an existing Engine.
+  sudo ekka-desk-host install [--env <env>] [--org <slug or id>] [--admin-email <address>] [--local-build <dir>] [--no-setup] [--no-docker-install] [--sessions-revoked]
+      Signs you in as the person who ran sudo. Install uses the organization where you are an owner or admin.
+      If you manage several, choose one or pass --org. A retry uses the reserved organization and environment.
+      A new server uses prod. Direct root sign-in uses a temporary private home.
+      Installs Docker Engine if needed, the service accounts, the pinned programs and the system services.
+      --no-setup stops after the machine part. --no-docker-install requires an existing Engine.
+      --sessions-revoked: an earlier root sign-in did not finish and its session may still be live. Revoke at Govern
+      every session of the account it used, then pass this so install removes that sign-in's local record.
       --local-build <dir> (--env dev only) installs the builds <dir>/local-build.json names, by their sha256.
 
   Who may read the desks is Govern's: an owner or admin runs `ekka desk access add <email>` (or `remove`), on
@@ -145,13 +149,13 @@ fn parse_install_for(args: &[String], server: bool) -> Result<install::Args> {
             "--admin-email" if server => {
                 a.admin_email = Some(value(args, &mut i, "--admin-email")?);
             }
+            "--sessions-revoked" if server => a.sessions_revoked = true,
             other => return Err(usage(format!("install does not take {other:?}"))),
         }
         i += 1;
     }
-    // A Linux server has one profile and runtime and a fixed identity profile: only --env and --org are needed.
     let required: &[(&str, &String)] = if server {
-        &[("--env", &a.env), ("--org", &a.org)]
+        &[]
     } else {
         &[("--profile", &a.profile), ("--runtime", &a.runtime), ("--env", &a.env), ("--org", &a.org)]
     };
@@ -160,12 +164,19 @@ fn parse_install_for(args: &[String], server: bool) -> Result<install::Args> {
             return Err(usage(format!("install needs {flag}")));
         }
     }
+    if a.local_build.is_some() && !a.env.is_empty() {
+        local_build::only_dev(&a.env)?;
+    }
     a.identity_profile = match identity {
         Some(p) => p,
         None if server => PathBuf::new(),
         None => return Err(usage("install needs --identity-profile <file>")),
     };
     Ok(a)
+}
+
+fn public_status_args(args: &[String], server: bool) -> bool {
+    server && matches!(args, [a,b] if (a == "--json" && b == "--public") || (a == "--public" && b == "--json"))
 }
 
 fn json_flag(args: &[String], cmd: &str) -> Result<bool> {
@@ -223,36 +234,6 @@ fn print_outcome(out: &install::Outcome) {
     for p in &out.pending {
         println!("   waiting: {p}");
     }
-}
-
-/// `install` on a Linux server: the machine part, then the EKKA part as the service user (`server::finish`), then the
-/// machine part once more so it reports the final state. Exit 0 when nothing waits.
-#[cfg(target_os = "linux")]
-fn install_server(a: &install::Args) -> Result<ExitCode> {
-    let mut out = install::run(a)?;
-    let l = developer_layout()?;
-    if !a.no_setup {
-        for change in &out.changes {
-            println!("   changed: {change}");
-        }
-        let profile = l.run_dir().join("identity-profile.json");
-        let root = fsx::Owner { uid: 0, gid: 0 };
-        server_ready::record(&l, root, false)?;
-        let mut again = || {
-            install::run_with_docker_authority(a, || server::verify_docker_authority(&l, &a.env, &a.org))
-                .map(|o| print_outcome(&o))
-        };
-        server::finish(&l, &a.env, &a.org, a.admin_email.as_deref(), &profile, &mut again)?;
-        server_ready::record(&l, root, true)?;
-        out = install::run(a)?;
-    }
-    let s = status::status(&l, &release::Pins::embedded()?, None);
-    for c in &out.changes {
-        println!("   changed: {c}");
-    }
-    install_ready(&s, &out.pending)?;
-    println!("ready");
-    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -344,7 +325,7 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
         "install" => {
             let a = parse_install(rest)?;
             #[cfg(target_os = "linux")]
-            return install_server(&a);
+            return server::install(a);
             #[cfg(target_os = "macos")]
             {
                 let out = install::run(&a)?;
@@ -362,6 +343,11 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
             for c in server::uninstall(purge)? {
                 println!("   {c}");
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        "status" if public_status_args(rest, cfg!(target_os = "linux")) => {
+            let value = service_setup::public_status(&developer_layout()?, fsx::Owner { uid: 0, gid: 0 })?;
+            println!("{value}");
             Ok(ExitCode::SUCCESS)
         }
         "status" => {
@@ -432,6 +418,20 @@ mod tests {
     }
 
     #[test]
+    fn bare_install_is_valid_on_a_server() {
+        assert!(parse_install_for(&[], true).is_ok());
+        assert!(parse_install_for(&[], false).is_err());
+    }
+
+    #[test]
+    fn only_server_install_takes_the_revoked_sessions_word() {
+        let args = s(&["--sessions-revoked"]);
+        assert!(parse_install_for(&args, true).unwrap().sessions_revoked);
+        assert!(!parse_install_for(&[], true).unwrap().sessions_revoked);
+        assert!(parse_install_for(&args, false).is_err());
+    }
+
+    #[test]
     fn only_server_install_takes_the_docker_opt_out() {
         let args = s(&["--env", "prod", "--org", "org", "--no-docker-install"]);
         assert!(parse_install_for(&args, true).unwrap().no_docker_install);
@@ -456,7 +456,7 @@ mod tests {
         .unwrap();
         assert_eq!(a.identity_profile, PathBuf::from("/tmp/p.json"));
         assert!(!a.rotate_adapter_key, "the adapter key is replaced only when asked by name");
-        assert!(parse_install(&s(&["--profile", "developer-native"])).is_err());
+        assert!(parse_install_for(&s(&["--profile", "developer-native"]), false).is_err());
         assert!(parse_install(&s(&["--yes"])).is_err());
         assert!(parse_install(&s(&["--desk-cpu-millicores", "lots"])).is_err());
     }

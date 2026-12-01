@@ -262,8 +262,7 @@ pub struct EkkaProgram {
     pub path: PathBuf,
     pub sha256: String,
     pub owner_uid: u32,
-    /// The pinned release's program, checked by install. Never serialized: a plan read back without it falls back
-    /// to `path`, which for a release names nothing, and is refused.
+    /// In-memory program bytes, when provided. Otherwise root opens the verified staged path and checks its digest.
     #[serde(skip)]
     pub bytes: Option<Vec<u8>>,
 }
@@ -516,6 +515,52 @@ fn local_adapter(pin: &Pinned, staged: &Path, dev_uid: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// How many more times a lock file is opened after the system says it is missing.
+const LOCK_OPEN_RETRIES: u32 = 5;
+
+pub fn exclusive_lock(dir: &OwnedFd, name: &str) -> Result<OwnedFd> {
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // macOS can tell one of two callers creating the same new file at once that it is missing (ENOENT), although
+    // the open creates it. The other caller's file is there a moment later, so the open is tried again, a few times.
+    let mut retries = 0;
+    let fd = loop {
+        match openat(dir, name, flags, Mode::from_raw_mode(0o600)) {
+            Err(Errno::NOENT) if retries < LOCK_OPEN_RETRIES => {
+                retries += 1;
+                std::thread::yield_now();
+            }
+            opened => break opened.map_err(|e| errno("opening the install lock", e))?,
+        }
+    };
+    rustix::fs::flock(&fd, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| errno("taking the install lock", e))?;
+    Ok(fd)
+}
+
+/// Held from the tenant comparison through machine setup on a server.
+pub struct MachineLock {
+    pub dir: OwnedFd,
+    _lock: OwnedFd,
+}
+
+impl MachineLock {
+    pub fn take(l: &Layout, owner: Owner, ctx: &mut Ctx) -> Result<Self> {
+        let dir = ctx.trusted_dir(&l.top, &l.ekka_dev(), owner.uid, 0o755)?.ok_or_else(|| failed("no lock folder"))?;
+        let fd = exclusive_lock(&dir, ".install.lock")?;
+        Ok(Self { dir, _lock: fd })
+    }
+}
+
+/// Makes (or, checking, lists) the folder in `D` a server's Enclave publishes its grant facts in, as
+/// `platform::public_folder` decides: made with its owner and mode, a looser mode set back, an access list cleared.
+/// A folder there someone else owns is refused, never taken over.
+fn public_folder_step(ctx: &mut Ctx, d_fd: Option<&OwnedFd>, d: &Path, server: bool, enclave: Owner) -> Result<()> {
+    if let Some(f) = crate::platform::public_folder(server, enclave) {
+        ctx.sub_dir(d_fd, d, f.name, f.mode, f.owner)?;
+    }
+    Ok(())
+}
+
 /// Does (or, checking, lists) every root-owned part of the installation. Returns the binding in force.
 /// The CA key, when one exists, may be used again only while it is root's alone: owner root, mode 0600, and no
 /// ACL letting anyone else read or change it. Checking, as the developer, this reads the key's metadata only.
@@ -549,6 +594,18 @@ pub fn root_apply(
     system_roots: &[u8],
     ctx: &mut Ctx,
 ) -> Result<Binding> {
+    root_apply_with_lock(plan, l, owners, pins, system_roots, ctx, None)
+}
+
+pub fn root_apply_with_lock(
+    plan: &RootPlan,
+    l: &Layout,
+    owners: Owners,
+    pins: &Pins,
+    system_roots: &[u8],
+    ctx: &mut Ctx,
+    held: Option<&MachineLock>,
+) -> Result<Binding> {
     // A local build is dev only, refused here before anything; then its parts stand in for the pins they replace.
     if let Some(lb) = &plan.local_build {
         lb.check(&plan.want.env)?;
@@ -570,22 +627,12 @@ pub fn root_apply(
     if let Some(b) = &existing {
         b.check_same(&plan.want)?;
     }
-    let mut lock_dir = None;
-    let _lock = if ctx.checking() {
-        None
+    let acquired;
+    let lock = if ctx.checking() || held.is_some() {
+        held
     } else {
-        let dev_dir = ctx.trusted_dir(top, &l.ekka_dev(), root.uid, 0o755)?.ok_or_else(|| failed("no lock folder"))?;
-        let fd = openat(
-            &dev_dir,
-            ".install.lock",
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(|e| errno("taking the install lock", e))?;
-        rustix::fs::flock(&fd, rustix::fs::FlockOperation::LockExclusive)
-            .map_err(|e| errno("taking the install lock", e))?;
-        lock_dir = Some(dev_dir);
-        Some(fd)
+        acquired = MachineLock::take(l, root, ctx)?;
+        Some(&acquired)
     };
     // Applying, will this step change what the gateway trusts? The same step as a check, under the lock, says.
     let trust_will_change = !ctx.checking() && {
@@ -619,11 +666,15 @@ pub fn root_apply(
         Some(b) => b,
         None => plan.want.new_binding()?,
     };
-    let ekka_dev = match lock_dir {
-        Some(fd) => Some(fd),
-        None => ctx.trusted_dir(top, &l.ekka_dev(), root.uid, 0o755)?,
+    let checked_dir;
+    let ekka_dev = match lock {
+        Some(lock) => Some(&lock.dir),
+        None => {
+            checked_dir = ctx.trusted_dir(top, &l.ekka_dev(), root.uid, 0o755)?;
+            checked_dir.as_ref()
+        }
     };
-    ctx.file(ekka_dev.as_ref(), &l.ekka_dev(), "binding.json", &binding.bytes(), 0o644, root)?;
+    ctx.file(ekka_dev, &l.ekka_dev(), "binding.json", &binding.bytes(), 0o644, root)?;
 
     // A ceiling only goes down unless raising it was asked for, by name: checked before anything is written.
     let records_dir = l.records();
@@ -678,6 +729,8 @@ pub fn root_apply(
         let shared = Owner { uid: dev.uid, gid: gwo.gid };
         ctx.sub_dir(dfd.as_ref(), &d, "interceptor", 0o750, shared)?;
     }
+    // Where a server's Enclave publishes its grant facts for an admin's `ekka` to read: the Enclave's, 0755.
+    public_folder_step(ctx, dfd.as_ref(), &d, cfg!(target_os = "linux"), dev)?;
 
     // Certificates: the CA key root's alone; the gateway's key the developer's, who runs the gateway. A CA key
     // that is not root's alone any more is never used again: it is refused, or replaced with --rotate-ca.
@@ -914,9 +967,9 @@ pub fn root_apply(
             "from": old, "to": plan.resources});
         let mut line = note.to_string().into_bytes();
         line.push(b'\n');
-        let mut log = read(ekka_dev.as_ref(), CEILING_RAISES, 1024 * 1024)?.unwrap_or_default();
+        let mut log = read(ekka_dev, CEILING_RAISES, 1024 * 1024)?.unwrap_or_default();
         log.extend_from_slice(&line);
-        ctx.file(ekka_dev.as_ref(), &l.ekka_dev(), CEILING_RAISES, &log, 0o644, root)?;
+        ctx.file(ekka_dev, &l.ekka_dev(), CEILING_RAISES, &log, 0o644, root)?;
     }
     let image =
         records::expected_image(pins.desk_image.as_ref(), plan.local_build.as_ref(), plan.desk_image_id.as_deref())?;
@@ -1046,6 +1099,30 @@ pub(crate) mod tests {
         out
     }
 
+    /// Callers that create the same new lock file at once each get it: none is told the file is missing.
+    #[test]
+    fn callers_creating_the_same_new_lock_at_once_all_get_it() {
+        use std::sync::Barrier;
+        for _ in 0..40 {
+            let temp = tempfile::tempdir().unwrap();
+            let dir: OwnedFd = std::fs::File::open(temp.path()).unwrap().into();
+            let start = Barrier::new(6);
+            std::thread::scope(|scope| {
+                let callers: Vec<_> = (0..6)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            exclusive_lock(&dir, ".install.lock").map(drop)
+                        })
+                    })
+                    .collect();
+                for c in callers {
+                    c.join().unwrap().unwrap();
+                }
+            });
+        }
+    }
+
     #[test]
     fn a_first_install_writes_everything_and_a_same_org_retry_changes_nothing() {
         let mut r = rig();
@@ -1081,6 +1158,44 @@ pub(crate) mod tests {
         assert_eq!(snapshot(r.dir.path()), before, "nothing changed");
     }
 
+    /// A server's Enclave publishes its grant facts in `D/public`, where `ekka` reads them: the Enclave's own folder,
+    /// 0755, which its unit may write. Install makes it so and keeps it so: a mode anyone else could write through is
+    /// set back, and a second pass changes nothing. A Mac's Enclave publishes none, and gets no folder.
+    #[test]
+    fn a_server_gives_the_enclave_a_public_folder_nobody_else_writes() {
+        use crate::platform::{public_folder, ENCLAVE_WRITES, PUBLIC_DIR, SERVER_STATE};
+        let enclave = Owner { uid: 997, gid: 997 };
+        assert_eq!(public_folder(false, enclave), None, "a Mac's Enclave publishes no grant facts");
+        let f = public_folder(true, enclave).unwrap();
+        assert_eq!((f.name, f.mode, f.owner), (PUBLIC_DIR, 0o755, enclave));
+        assert_eq!(f.mode & 0o022, 0, "nobody but the Enclave writes there");
+        assert_eq!(Path::new(SERVER_STATE).join(f.name), Path::new("/var/lib/ekka-desk-host/public"), "ekka's path");
+        assert!(ENCLAVE_WRITES.contains(&f.name), "the Enclave's unit may write its grant facts there");
+
+        let r = rig();
+        let (l, me) = (&r.layout, me());
+        let d = l.d();
+        let dfd = fsx::open_trusted_dir(&d, &l.top, me.uid, Some(0o755)).unwrap();
+        let public = d.join(PUBLIC_DIR);
+        let step = |ctx: &mut Ctx, server| public_folder_step(ctx, Some(&dfd), &d, server, me).unwrap();
+        step(&mut Ctx::apply(), false);
+        assert!(!public.exists(), "nothing for a Mac");
+        let mut made = Ctx::apply();
+        step(&mut made, true);
+        let m = std::fs::symlink_metadata(&public).unwrap();
+        assert!(m.is_dir() && m.uid() == me.uid && m.mode() & 0o7777 == 0o755, "{:o}", m.mode());
+        assert!(made.changes.iter().any(|c| c.contains(&public.display().to_string())), "{:?}", made.changes);
+        let mut again = Ctx::check();
+        step(&mut again, true);
+        assert!(again.changes.is_empty(), "{:?}", again.changes);
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let mut loose = Ctx::check();
+        step(&mut loose, true);
+        assert!(loose.changes.iter().any(|c| c.contains("set the mode")), "{:?}", loose.changes);
+        step(&mut Ctx::apply(), true);
+        assert_eq!(std::fs::symlink_metadata(&public).unwrap().mode() & 0o7777, 0o755);
+    }
+
     #[test]
     fn folders_keys_records_and_programs_get_their_owners_and_modes() {
         let mut r = rig();
@@ -1095,6 +1210,12 @@ pub(crate) mod tests {
         }
         for x in ["config", "data", "state", "cache"] {
             assert_eq!(mode(l.gateway_dir().join(x)), 0o700);
+        }
+        // Only a server's Enclave publishes grant facts: its public folder is 0755, and a Mac has none.
+        let public = l.d().join(crate::platform::PUBLIC_DIR);
+        assert_eq!(public.exists(), cfg!(target_os = "linux"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(mode(public), 0o755);
         }
         assert_eq!(mode(l.tls_dir().join(CA_KEY)), 0o600, "the CA key is its owner's alone");
         assert_eq!(mode(l.tls_dir().join(LEAF_KEY)), 0o600);
