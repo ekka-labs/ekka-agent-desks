@@ -147,6 +147,15 @@ desk change is a plan run on the server's Enclave, so EKKA checks it, records it
 Someone granted in EKKA but not yet applied on the server is told so: "not a member of this desk backend's workspace",
 with the grant and the server's install as the way in.
 
+**The reader edge.** When you read desk content that the Enclave holds, EKKA signs you a short-lived ticket and your
+`ekka` takes it to the Enclave's helper. On the server that helper is its own service, `ekka-helper-edge`, run as the
+`ekka` user, answering on `https://127.0.0.1:8743`. It listens only on `127.0.0.1`: nothing off the server can reach
+it, the firewall needs no rule for it, and it serves only against a ticket EKKA signed. Its certificate comes from a
+certificate authority of its own, kept apart from the gateway's, and that authority's key is thrown away as soon as the
+one certificate is made. The certificate lasts a year: install keeps it while more than 30 days are left and otherwise
+makes a new pair, so run install at least once a year. The reader edge needs an `ekka` release that can serve it;
+until this server's `ekka` can, `status` says `reader edge needs a newer ekka` and install goes on without it.
+
 ## 8. Remove it
 
 ```sh

@@ -44,7 +44,7 @@ pub struct Check {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<&'static str>,
+    pub warning: Option<String>,
 }
 
 fn pass(id: &'static str) -> Check {
@@ -415,7 +415,7 @@ pub fn check_meter(docker: &Docker, pins: &Pins) -> Check {
 
 fn docker_access(result: crate::error::Result<Option<&'static str>>) -> Check {
     match result {
-        Ok(warning) => Check { warning, ..pass("docker_socket") },
+        Ok(warning) => Check { warning: warning.map(str::to_string), ..pass("docker_socket") },
         Err(e) => fail("docker_socket", e.reason),
     }
 }
@@ -514,6 +514,19 @@ fn check_adapter_signin(l: &Layout, pins: &Pins, binding: &Binding, key: &KeySta
     )
 }
 
+/// The reader edge on its own line (`helper_edge::ready`): it fails only while this server's `ekka` can serve it and
+/// it does not answer; with an older `ekka` it passes with the line naming the `ekka` it waits for.
+fn reader_edge(l: &Layout, pins: &Pins, env: &str, owners: Owners) -> Check {
+    let home = adapter::enclave_env_path(l, env).parent().map(Path::to_path_buf).unwrap_or_else(|| l.enclave_home());
+    let takes_tls =
+        crate::ekka::serve_takes_tls(&l.current_bin("ekka"), (owners.dev.uid, owners.dev.gid), &l.enclave_home());
+    let version = pins.ekka.as_ref().map(|p| p.version.as_str());
+    match crate::helper_edge::ready(&l.top, &home, crate::helper_edge::addr(), takes_tls, version) {
+        Ok(warning) => Check { warning, ..pass("reader_edge") },
+        Err(why) => fail("reader_edge", why),
+    }
+}
+
 /// The status of this Mac's desk host for the developer `l.uid`.
 pub fn status(l: &Layout, pins: &Pins, env: Option<&str>) -> Status {
     let dev = crate::fsx::Owner { uid: l.uid, gid: os::user_by_uid(l.uid).map(|u| u.gid).unwrap_or(u32::MAX) };
@@ -593,6 +606,9 @@ fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server
         checks.extend(live_checks(l, true, true, Some((owners.gateway.gid, owners.dev.gid))));
         let pid = services.iter().find(|s| s.label == LABEL_GATEWAY && s.running).and_then(|s| s.pid);
         checks.push(from("gateway_loopback_only", server_listeners(pid)));
+        if binding.is_some() {
+            checks.push(reader_edge(l, pins, env, owners));
+        }
     }
     let key = adapter_key::inspect(l, owners);
     if let Some(b) = &binding {
@@ -871,6 +887,36 @@ mod tests {
         assert!(findings.iter().all(|c| d.checks.contains(c)));
         let json = serde_json::to_value(&d).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), d.checks.len());
+    }
+
+    /// The reader edge is its own line in a server's status: with an ekka that has no `--tls-cert` it passes with
+    /// the line naming the ekka it waits for, so install is not held up; with one that has it, it must answer.
+    #[test]
+    fn a_servers_status_names_the_reader_edge_on_its_own_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = apply_tests::rig();
+        root_apply(&r.plan, &r.layout, apply_tests::owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let ekka = r.layout.current_bin("ekka");
+        let fake = |help: &str| {
+            let _ = std::fs::remove_file(&ekka);
+            std::fs::write(&ekka, format!("#!/bin/sh\necho '{help}'\n")).unwrap();
+            std::fs::set_permissions(&ekka, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let edge = |s: &Status| s.checks.iter().find(|c| c.id == "reader_edge").cloned().unwrap();
+        fake("Usage: ekka artifacts serve --listen <HOST:PORT> --public-url <URL>");
+        let s = status_for(&r.layout, &r.pins, None, apply_tests::owners(), true);
+        let c = edge(&s);
+        assert!(c.ok && c.reason.is_none(), "{c:?}");
+        assert!(c.warning.as_deref().unwrap().starts_with("reader edge needs a newer ekka: "), "{c:?}");
+        let mut ready = s;
+        ready.checks.retain(|c| c.id == "reader_edge");
+        ready.bootstrap = pass("bootstrap");
+        crate::install_ready(&ready, &[]).expect("an older ekka never holds up install");
+        fake("Usage: ekka artifacts serve --tls-cert <PEM> --tls-key <PEM>");
+        let c = edge(&status_for(&r.layout, &r.pins, None, apply_tests::owners(), true));
+        assert!(!c.ok && c.warning.is_none(), "an ekka that can serve it must answer: {c:?}");
+        let mac = status_for(&r.layout, &r.pins, None, apply_tests::owners(), false);
+        assert!(!mac.checks.is_empty() && mac.checks.iter().all(|c| c.id != "reader_edge"), "a Mac has no reader edge");
     }
 
     #[test]

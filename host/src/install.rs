@@ -64,7 +64,7 @@ fn say(s: impl AsRef<str>) {
     println!("   {}", s.as_ref());
 }
 
-fn wait_for(what: &str, limit: Duration, mut ready: impl FnMut(Duration) -> bool) -> bool {
+pub(crate) fn wait_for(what: &str, limit: Duration, mut ready: impl FnMut(Duration) -> bool) -> bool {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if ready(deadline.saturating_duration_since(Instant::now())) {
@@ -460,6 +460,8 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         }
     };
     let ekka_sha256 = ekka.sha256.clone();
+    #[cfg(target_os = "linux")]
+    let ekka_version = ekka.version.clone();
     let ekka = ekka.path;
     say(format!("the gateway trusts sign-in from {} only", identity::issuer(&want.env, &want.org)?));
 
@@ -665,6 +667,15 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     // The adapter reads its configuration once, when it starts.
     let adapter_config_changed = out.changes.iter().any(|c| c.contains(&l.adapter_config().display().to_string()));
 
+    // The reader edge's files before the Enclave starts, so it finds them; its service after the Enclave answers.
+    #[cfg(target_os = "linux")]
+    let edge = {
+        println!("== the reader edge");
+        let (p, changes) = crate::helper_edge::prepare(&l, &user, &binding.installation_id, &ekka_version)?;
+        out.changes.extend(changes);
+        p
+    };
+
     println!("== the services");
     let public = std::fs::read_to_string(l.jwt_dir().join(os::JWT_PUBLIC))
         .map_err(|e| failed(format!("reading the gateway's public token key: {e}")))?;
@@ -752,6 +763,10 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             EnclaveAction::Keep => {}
         }
         let answers = wait_for_interceptor(&l.interceptor_socket(), Duration::from_secs(60));
+        #[cfg(target_os = "linux")]
+        if answers {
+            out.changes.extend(crate::helper_edge::start(&l, &user, &want.env, &edge, release_changed)?);
+        }
         // Recorded only once the Enclave answers: one that did not start is restarted by the next install.
         if let Some(now) = now.filter(|n| answers && started_with.as_deref() != Some(*n)) {
             if let Err(e) = write_executor_record(&record, now) {

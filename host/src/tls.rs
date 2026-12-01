@@ -41,23 +41,49 @@ fn rc(what: &str) -> impl Fn(rcgen::Error) -> crate::error::Error + '_ {
     move |e| failed(format!("{what}: {e}"))
 }
 
-fn ca_params(installation_id: &str, now: OffsetDateTime) -> Result<CertificateParams> {
+/// The one address both CAs may vouch for: 127.0.0.1/32.
+fn loopback_only() -> GeneralSubtree {
+    GeneralSubtree::IpAddress(CidrSubnet::V4(GATEWAY_IP.octets(), [255, 255, 255, 255]))
+}
+
+/// A CA's certificate: `name`, five years, signing only end certificates, vouching only for `permitted` and never for
+/// `excluded`.
+fn constrained_ca(
+    name: String,
+    permitted: Vec<GeneralSubtree>,
+    excluded: Vec<GeneralSubtree>,
+    now: OffsetDateTime,
+) -> Result<CertificateParams> {
     let mut p = CertificateParams::new(Vec::<String>::new()).map_err(rc("the CA"))?;
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, format!("EKKA desk host CA {installation_id}"));
+    dn.push(DnType::CommonName, name);
     p.distinguished_name = dn;
     p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    p.name_constraints = Some(NameConstraints {
-        permitted_subtrees: vec![
-            GeneralSubtree::DnsName(GATEWAY_DNS.to_string()),
-            GeneralSubtree::IpAddress(CidrSubnet::V4(GATEWAY_IP.octets(), [255, 255, 255, 255])),
-        ],
-        excluded_subtrees: vec![],
-    });
+    p.name_constraints = Some(NameConstraints { permitted_subtrees: permitted, excluded_subtrees: excluded });
     p.not_before = now - time::Duration::hours(1);
     p.not_after = now + time::Duration::days(CA_DAYS);
     Ok(p)
+}
+
+fn ca_params(installation_id: &str, now: OffsetDateTime) -> Result<CertificateParams> {
+    constrained_ca(
+        format!("EKKA desk host CA {installation_id}"),
+        vec![GeneralSubtree::DnsName(GATEWAY_DNS.to_string()), loopback_only()],
+        vec![],
+        now,
+    )
+}
+
+/// The helper edge's CA: the IP 127.0.0.1 and nothing else. An empty DNS name excluded is every DNS name excluded,
+/// so not even a host name the gateway answers on can be vouched for.
+fn edge_ca_params(installation_id: &str, now: OffsetDateTime) -> Result<CertificateParams> {
+    constrained_ca(
+        format!("EKKA desk host helper edge CA {installation_id}"),
+        vec![loopback_only()],
+        vec![GeneralSubtree::DnsName(String::new())],
+        now,
+    )
 }
 
 /// A CA able to sign: its key, and its certificate as a signer (only its name and key are used to sign).
@@ -67,12 +93,19 @@ pub struct Ca {
 }
 
 impl Ca {
+    /// A new CA from `params`, with a new key that is never written out here: (CA, certificate PEM).
+    fn new(params: CertificateParams) -> Result<(Self, String)> {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(rc("the CA key"))?;
+        let cert = params.self_signed(&key).map_err(rc("the CA"))?;
+        let cert_pem = cert.pem();
+        Ok((Ca { key, signer: cert }, cert_pem))
+    }
+
     /// A new CA for this installation: (CA, key PEM, certificate PEM).
     pub fn generate(installation_id: &str) -> Result<(Self, String, String)> {
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(rc("the CA key"))?;
-        let cert = ca_params(installation_id, OffsetDateTime::now_utc())?.self_signed(&key).map_err(rc("the CA"))?;
-        let (key_pem, cert_pem) = (key.serialize_pem(), cert.pem());
-        Ok((Ca { key, signer: cert }, key_pem, cert_pem))
+        let (ca, cert_pem) = Ca::new(ca_params(installation_id, OffsetDateTime::now_utc())?)?;
+        let key_pem = ca.key.serialize_pem();
+        Ok((ca, key_pem, cert_pem))
     }
 
     /// The installation's existing CA, from its key. Its certificate on disk is kept as it is: the signer made here
@@ -90,15 +123,23 @@ impl Ca {
 
     /// A new gateway certificate: (certificate PEM, key PEM, what it says).
     pub fn leaf(&self, ca_cert_pem: &str) -> Result<(String, String, LeafMeta)> {
-        let now = OffsetDateTime::now_utc();
-        let mut p = CertificateParams::new(Vec::<String>::new()).map_err(rc("the gateway certificate"))?;
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, GATEWAY_DNS);
-        p.distinguished_name = dn;
-        p.subject_alt_names = vec![
+        let sans = vec![
             SanType::DnsName(GATEWAY_DNS.try_into().map_err(rc("the gateway name"))?),
             SanType::IpAddress(IpAddr::V4(GATEWAY_IP)),
         ];
+        let (cert, key, not_after) = self.sign(GATEWAY_DNS, sans, "the gateway certificate")?;
+        Ok((cert, key, LeafMeta::current(not_after, ca_cert_pem)))
+    }
+
+    /// A new server certificate for `sans`, one year, with its own new key: (certificate PEM, key PEM, its end in
+    /// seconds since the epoch).
+    fn sign(&self, name: &str, sans: Vec<SanType>, what: &str) -> Result<(String, String, i64)> {
+        let now = OffsetDateTime::now_utc();
+        let mut p = CertificateParams::new(Vec::<String>::new()).map_err(rc(what))?;
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, name);
+        p.distinguished_name = dn;
+        p.subject_alt_names = sans;
         p.is_ca = IsCa::ExplicitNoCa;
         p.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyAgreement];
         p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -106,10 +147,29 @@ impl Ca {
         p.not_before = now - time::Duration::minutes(5);
         p.not_after = now + time::Duration::days(LEAF_DAYS);
         let not_after = p.not_after.unix_timestamp();
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(rc("the gateway key"))?;
-        let cert = p.signed_by(&key, &self.signer, &self.key).map_err(rc("the gateway certificate"))?;
-        Ok((cert.pem(), key.serialize_pem(), LeafMeta::current(not_after, ca_cert_pem)))
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(rc(what))?;
+        let cert = p.signed_by(&key, &self.signer, &self.key).map_err(rc(what))?;
+        Ok((cert.pem(), key.serialize_pem(), not_after))
     }
+}
+
+/// The Enclave's helper edge: its CA and its one certificate, for 127.0.0.1 only.
+pub struct EdgePair {
+    pub ca_pem: String,
+    pub cert_pem: String,
+    pub key_pem: zeroize::Zeroizing<String>,
+}
+
+/// A new CA for the helper edge, never the installation's (the Enclave and the adapter trust that one for
+/// 127.0.0.1, so a helper key it signed could stand in for the gateway), and the one certificate it signs: IP
+/// 127.0.0.1, server use only. The CA's key is dropped here, never serialized, so nothing can sign another
+/// certificate with it; a new certificate always comes with a new CA.
+pub fn edge_pair(installation_id: &str) -> Result<EdgePair> {
+    let (ca, ca_pem) = Ca::new(edge_ca_params(installation_id, OffsetDateTime::now_utc())?)?;
+    let (cert_pem, key_pem, _) =
+        ca.sign("EKKA helper edge", vec![SanType::IpAddress(IpAddr::V4(GATEWAY_IP))], "the helper certificate")?;
+    drop(ca);
+    Ok(EdgePair { ca_pem, cert_pem, key_pem: zeroize::Zeroizing::new(key_pem) })
 }
 
 /// What the gateway certificate says, kept beside it (world-readable) so a check needs no key and no parser.
@@ -190,22 +250,34 @@ pub fn cert_matches_key(cert_pem: &[u8], key_pem: &str) -> Result<bool> {
 
 /// Whether the gateway certificate (PEM) chains to the CA certificate (PEM) now, as a server certificate.
 pub fn leaf_chains_to(leaf_pem: &[u8], ca_pem: &[u8]) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    leaf_serves(leaf_pem, ca_pem, None, now)
+}
+
+/// Whether the certificate (PEM) chains to the CA certificate (PEM) as a server certificate at `at_unix` (seconds
+/// since the epoch), within every name constraint of the CA, and, with `ip`, is for that address.
+pub fn leaf_serves(leaf_pem: &[u8], ca_pem: &[u8], ip: Option<Ipv4Addr>, at_unix: u64) -> bool {
     use rustls::pki_types::{CertificateDer, UnixTime};
     let (Ok(leaf), Ok(ca)) = (CertificateDer::from_pem_slice(leaf_pem), CertificateDer::from_pem_slice(ca_pem)) else {
         return false;
     };
     let Ok(anchor) = webpki::anchor_from_trusted_cert(&ca) else { return false };
     let Ok(ee) = webpki::EndEntityCert::try_from(&leaf) else { return false };
-    ee.verify_for_usage(
-        webpki::ALL_VERIFICATION_ALGS,
-        &[anchor],
-        &[],
-        UnixTime::now(),
-        webpki::KeyUsage::server_auth(),
-        None,
-        None,
-    )
-    .is_ok()
+    let at = UnixTime::since_unix_epoch(Duration::from_secs(at_unix));
+    let chains = ee
+        .verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &[anchor],
+            &[],
+            at,
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .is_ok();
+    chains
+        && ip
+            .is_none_or(|ip| ee.verify_is_valid_for_subject_name(&ServerName::IpAddress(IpAddr::V4(ip).into())).is_ok())
 }
 
 /// The raw Ed25519 key in an SPKI PEM, in base64, as the Enclave's `EKKA_OPENSHELL_GATEWAY_KEY_B64` holds it.
@@ -282,12 +354,12 @@ fn handshake(addr: SocketAddr, server_name: &str, ca_pem: &[u8], expect_name_err
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     use std::net::TcpListener;
 
-    fn serve(cert_pem: String, key_pem: String, connections: usize) -> SocketAddr {
+    pub(crate) fn serve(cert_pem: String, key_pem: String, connections: usize) -> SocketAddr {
         let chain: Vec<CertificateDer<'static>> =
             CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<std::result::Result<_, _>>().unwrap();
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
@@ -373,5 +445,51 @@ mod tests {
         assert!(b.ends_with(ca_pem.as_bytes()));
         assert_eq!(pem_certs(&b, "b").unwrap().len(), pem_certs(&roots, "r").unwrap().len() + 1);
         assert!(bundle(b"", ca_pem.as_bytes()).is_err(), "no system roots is refused, never a CA-only bundle");
+    }
+
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    /// The helper edge's certificate is for 127.0.0.1, from its own CA: the gateway's CA does not validate it, and its
+    /// CA does not validate the gateway's, so neither key can stand in for the other's server.
+    #[test]
+    fn the_helper_edge_certificate_chains_to_its_own_ca_and_never_to_the_gateways() {
+        let id = "11111111-2222-4333-8444-555555555555";
+        let edge = edge_pair(id).unwrap();
+        let (gateway, _, gateway_ca) = Ca::generate(id).unwrap();
+        let (gateway_leaf, _, _) = gateway.leaf(&gateway_ca).unwrap();
+        let (ca, cert) = (edge.ca_pem.as_bytes(), edge.cert_pem.as_bytes());
+        assert!(leaf_serves(cert, ca, Some(GATEWAY_IP), unix_now()));
+        assert!(!leaf_chains_to(cert, gateway_ca.as_bytes()), "the gateway CA does not validate the helper");
+        assert!(!leaf_chains_to(gateway_leaf.as_bytes(), ca), "the helper CA does not validate the gateway");
+        assert_ne!(edge.ca_pem, gateway_ca);
+        // Its key is the certificate's; the CA's key went nowhere.
+        assert!(cert_matches_key(cert, &edge.key_pem).unwrap() && !cert_matches_key(ca, &edge.key_pem).unwrap());
+        assert!(!edge.ca_pem.contains("PRIVATE") && !edge.cert_pem.contains("PRIVATE"));
+        // Over TLS: a client trusting the helper CA reaches 127.0.0.1 and nothing else; one trusting the gateway CA
+        // does not.
+        let addr = serve(edge.cert_pem.clone(), edge.key_pem.to_string(), 3);
+        probe(addr, "127.0.0.1", ca).expect("the helper verifies at 127.0.0.1");
+        assert!(probe(addr, "127.0.0.1", gateway_ca.as_bytes()).is_err(), "the gateway CA must refuse the helper");
+        assert!(probe(addr, GATEWAY_DNS, ca).is_err(), "no host name, only the address");
+        // A year, and judged at the time asked.
+        assert!(!leaf_serves(cert, ca, Some(GATEWAY_IP), unix_now() + 366 * 86_400));
+        assert!(!leaf_serves(cert, ca, Some(Ipv4Addr::new(127, 0, 0, 2)), unix_now()));
+    }
+
+    /// The helper CA vouches for the IP 127.0.0.1 alone: had its key been kept, a certificate it signed for any other
+    /// address or for any host name would still fail.
+    #[test]
+    fn the_helper_edge_ca_is_name_constrained_to_127_0_0_1() {
+        let (ca, ca_pem) = Ca::new(edge_ca_params("id", OffsetDateTime::now_utc()).unwrap()).unwrap();
+        let signed = |san: SanType| ca.sign("x", vec![san], "a test certificate").unwrap().0;
+        let ok = |pem: &str| leaf_serves(pem.as_bytes(), ca_pem.as_bytes(), None, unix_now());
+        assert!(ok(&signed(SanType::IpAddress(IpAddr::V4(GATEWAY_IP)))));
+        assert!(!ok(&signed(SanType::IpAddress(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))))), "another address");
+        assert!(!ok(&signed(SanType::IpAddress("::1".parse().unwrap()))), "IPv6 loopback");
+        for name in ["localhost", "host.docker.internal", "govern.example.com"] {
+            assert!(!ok(&signed(SanType::DnsName(name.try_into().unwrap()))), "{name}");
+        }
     }
 }

@@ -250,6 +250,10 @@ fn login_args(admin_email: Option<&str>) -> Vec<&str> {
     }
 }
 
+/// Every service install writes, in the order uninstall stops them: the reader edge and the adapter before the
+/// gateway, and the Enclave they need last.
+const UNITS: [&str; 4] = [crate::helper_edge::LABEL, LABEL_BACKEND, LABEL_GATEWAY, LABEL_ENCLAVE];
+
 /// Stops and removes the services and the programs. With `purge`, also every desk, the data, the records, the
 /// logs and the service users. Returns what it did.
 pub fn uninstall(purge: bool) -> Result<Vec<String>> {
@@ -261,7 +265,7 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
     // stopped or removed: a record that cannot be trusted stops purge here, with everything still in place.
     let purging = if purge { Some(purge_plan(&l)?) } else { None };
     let mut done = Vec::new();
-    for label in [LABEL_BACKEND, LABEL_GATEWAY, LABEL_ENCLAVE] {
+    for label in UNITS {
         if os::service_state(0, label).loaded || os::service_state(0, label).running {
             os::bootout(0, label)?;
             done.push(format!("stopped {label}"));
@@ -269,6 +273,10 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
         if os::remove_unit(&l.plist(label))? {
             done.push(format!("removed {}", l.plist(label).display()));
         }
+    }
+    // The reader edge's folder with its certificate and key (its CA's key was never written).
+    if crate::helper_edge::remove(&l.top, 0)? {
+        done.push(format!("removed {}", crate::helper_edge::dir(&l.top).display()));
     }
     // Each link only when it points where install points it: an administrator's own `ekka` link is never touched.
     remove_our_link(&l.ekka_link(), &l.current_bin("ekka"), &mut done)?;
@@ -580,6 +588,13 @@ mod tests {
              Dispatching plan"
         );
         assert_eq!(login_args(Some("a@example.com")), ["login", "--email", "a@example.com"]);
+    }
+
+    #[test]
+    fn uninstall_stops_the_reader_edge_before_the_enclave_it_reads() {
+        let at = |label: &str| UNITS.iter().position(|u| *u == label).unwrap();
+        assert!(at("ekka-helper-edge") < at(LABEL_ENCLAVE));
+        assert_eq!(UNITS.len(), 4, "every unit install writes");
     }
 
     #[test]
