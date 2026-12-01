@@ -17,7 +17,9 @@
 //! is the one root recorded for this installation (`D/gateway-registration.json`).
 //!
 //! What the last setup read back is kept in `D/gateway/setup.json` (no secret in it), so `status` can say whether
-//! the gateway was set up for this installation, this Enclave and this release's profiles, and when.
+//! the gateway was set up for this installation, this Enclave, this release's profiles and the organization's own,
+//! and when. It names every organization profile it found at the gateway, so a later setup knows which of them to
+//! remove once their files are gone, and `status` can say where each stands.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -36,6 +38,7 @@ use crate::error::{failed, refused, usage, Result};
 use crate::fsx::{self, Owner, Walk};
 use crate::net::FormPost;
 use crate::platform::os::{self, Layout};
+use crate::profiles::{OrgRecord, OrgState};
 use crate::registration;
 
 pub const RECORD: &str = "setup.json";
@@ -206,12 +209,55 @@ impl Context {
         if enclave.tenant_id != binding.org {
             return Err(refused("the Enclave is enrolled in another organization than this host is bound to"));
         }
+        // The organization's own profiles, read and checked as install read them; one that is not right refuses
+        // setup before the authorization is read. Only those install listed in the ceiling record, with the same
+        // hosts, are imported; the others wait for install.
+        let org = crate::profiles::read_org(&l.top, &l.org_profiles(), owners.root.uid)?;
+        let ceiling = crate::records::read_ceiling(&l.top, &l.records(), owners.root.uid)?;
+        let (listed, waiting) = crate::records::listed(&org, ceiling.as_ref());
         let want = Desired::for_subjects(
             &format!("enclave/{}", enclave.node_id),
             &format!("adapter/{}", binding.installation_id),
+            &listed,
         )
-        .map_err(|s| failed(format!("{s:?}")))?;
+        .map_err(|s| failed(format!("{s:?}")))?
+        .waiting(waiting)
+        .after(&found_before(l, owners, &record.gateway_id, &binding.installation_id));
         Ok(Context { token_endpoint: format!("{issuer}/token"), gateway_id: record.gateway_id, binding, want })
+    }
+}
+
+/// The last setup's record, whatever it came to, if there is one that can be read.
+fn last_record(l: &Layout, owners: Owners) -> Option<SetupRecord> {
+    gateway_dir(l, owners)
+        .ok()
+        .and_then(|d| fsx::read_at(&d, RECORD, 256 * 1024).ok().flatten())
+        .and_then(|b| serde_json::from_slice::<SetupRecord>(&b).ok())
+        .filter(|r| r.schema == RECORD_SCHEMA)
+}
+
+/// The organization profiles the last setup of this gateway and installation found at the gateway, by its record.
+/// None when there is no such record, or it cannot be read: then nothing is removed.
+fn found_before(l: &Layout, owners: Owners, gateway_id: &str, installation_id: &str) -> Vec<OrgRecord> {
+    match last_record(l, owners) {
+        Some(r) if r.gateway_id == gateway_id && r.installation_id == installation_id => r.organization_profiles,
+        _ => Vec::new(),
+    }
+}
+
+/// The organization's profiles as `status` shows them, whatever the last setup came to: each file in the folder,
+/// loaded, differing at the gateway, or waiting for setup; and each one still at the gateway whose file is gone.
+pub fn organization(l: &Layout, owners: Owners) -> Vec<OrgRecord> {
+    let recorded = Binding::read(&l.binding())
+        .ok()
+        .flatten()
+        .and_then(|b| last_record(l, owners).filter(|r| r.installation_id == b.installation_id))
+        .map(|r| r.organization_profiles)
+        .unwrap_or_default();
+    match crate::profiles::read_org(&l.top, &l.org_profiles(), owners.root.uid) {
+        Ok(folder) => crate::profiles::shown(&folder, &recorded),
+        // The folder cannot be read (the records check says why): what the last setup found.
+        Err(_) => recorded,
     }
 }
 
@@ -363,6 +409,12 @@ impl GatewayAdmin for Unavailable {
     fn import_profiles(&mut self, _: &Pass, _: &[ProviderProfile]) -> std::result::Result<(), Stop> {
         Err(Stop::Pending(self.0.clone()))
     }
+    fn delete_profile(&mut self, _: &Pass, _: &str) -> std::result::Result<(), Stop> {
+        Err(Stop::Pending(self.0.clone()))
+    }
+    fn providers_using(&mut self, _: &Pass, _: &str, _: &str) -> std::result::Result<Vec<String>, Stop> {
+        Err(Stop::Pending(self.0.clone()))
+    }
 }
 
 /// What the last setup that reached the gateway read back. No secret.
@@ -379,6 +431,10 @@ pub struct SetupRecord {
     /// The people this setup made members (`person/{user}`, sorted): Govern's grants when it ran.
     #[serde(default)]
     pub people: Vec<String>,
+    /// Every organization profile at the gateway after this setup: by name, the SHA-256 of its file, and whether
+    /// the gateway holds it as that file.
+    #[serde(default)]
+    pub organization_profiles: Vec<OrgRecord>,
     pub changed: Vec<String>,
     pub problems: Vec<String>,
     pub finished_at_unix: u64,
@@ -467,9 +523,21 @@ pub fn setup(
     let result = bootstrap::reconcile(&mut exchange, gateway, &ctx.gateway_id, &ctx.want, now);
     out.authorization_used = exchange.sent;
     let reached = exchange.issued;
+    // Stopped part way, any of the organization's profiles may be at the gateway: the wanted ones and those on their
+    // way out. A later setup removes only what it finds there, never a wanted or shipped one.
+    let mut found = ctx.want.organization.clone();
+    let leaving: Vec<_> = ctx
+        .want
+        .retire
+        .iter()
+        .filter(|r| !found.iter().any(|l| l.name == r.name))
+        .map(|r| OrgRecord { state: OrgState::Leaving, ..r.clone() })
+        .collect();
+    found.extend(leaving);
     let (ready, changed, problems) = match result {
         Ok(r) => {
             out.state = if r.ready { State::Done } else { State::NotReady };
+            found = r.organization;
             (r.ready, r.changed, r.problems)
         }
         Err(stop) => {
@@ -502,6 +570,7 @@ pub fn setup(
             desired_sha256: ctx.want.digest(),
             ready,
             people: ctx.want.people.clone(),
+            organization_profiles: found,
             changed,
             problems,
             finished_at_unix: secs(now()),
@@ -531,9 +600,10 @@ pub fn keep_record(l: &Layout, owners: Owners, r: &SetupRecord) -> Result<()> {
     fsx::write_at(&gateway_dir(l, owners)?, RECORD, &bytes, 0o600, owners.dev).map(|_| ())
 }
 
-/// Whether the gateway was set up for this installation, its Enclave and this release's profiles, by what the last
-/// setup read back, and the people it made members; why not when it was not.
-pub fn check(l: &Layout, owners: Owners) -> std::result::Result<Vec<String>, String> {
+/// Whether the gateway was set up for this installation, its Enclave, this release's profiles and the
+/// organization's own, by what the last setup read back: its record (the people it made members, the organization
+/// profiles it loaded); why not when it was not.
+pub fn check(l: &Layout, owners: Owners) -> std::result::Result<SetupRecord, String> {
     let ctx = Context::load(l, owners).map_err(|e| format!("not done: {}", e.reason))?;
     let again = format!("run it again ({})", os::SETUP_COMMAND);
     let bytes = fsx::read_at(&gateway_dir(l, owners).map_err(|e| e.reason)?, RECORD, 256 * 1024)
@@ -550,7 +620,7 @@ pub fn check(l: &Layout, owners: Owners) -> std::result::Result<Vec<String>, Str
     if !r.ready {
         return Err(format!("the last setup did not finish: {}; {again}", r.problems.join("; ")));
     }
-    Ok(r.people)
+    Ok(r)
 }
 
 /// The command: as the developer, never root.
@@ -774,15 +844,15 @@ mod tests {
         let (r, ctx) = installed();
         let mut gw = FakeGateway::default();
         let first = run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw);
-        assert_eq!((first.state, first.changed.len()), (State::Done, 1 + 2 + 4), "{first:?}");
-        assert_eq!(check(&r.layout, owners()), Ok(vec![]));
+        assert_eq!((first.state, first.changed.len()), (State::Done, 1 + 2 + 5), "{first:?}");
+        assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![]));
         let second = run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw);
         assert_eq!(second.state, State::Done);
         assert!(second.changed.is_empty(), "a second run is a no-op: {:?}", second.changed);
         assert_eq!(gw.workspaces, ["desks"]);
         assert_eq!(gw.members, ctx.want.members);
         assert!(gw.bearers_seen.iter().all(|b| b == "the-setup-pass-NEVER-SHOWN"));
-        assert_eq!(check(&r.layout, owners()), Ok(vec![]));
+        assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![]));
     }
 
     #[test]
@@ -795,7 +865,7 @@ mod tests {
         };
         let first = run(&r, &both, &mut FakeGovern::passes(1), &mut gw);
         assert_eq!(first.state, State::Done, "{first:?}");
-        assert_eq!(check(&r.layout, owners()), Ok(vec![PERSON.to_string(), PERSON_2.to_string()]));
+        assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![PERSON.to_string(), PERSON_2.to_string()]));
         assert_eq!(gw.members, both.want.all_members());
 
         let one = Context { want: ctx.want.clone().with_people(vec![PERSON.into()]).unwrap(), ..ctx.clone() };
@@ -804,7 +874,7 @@ mod tests {
             (second.state, second.changed.clone()),
             (State::Done, vec![format!("removed {PERSON_2} from desks")])
         );
-        assert_eq!(check(&r.layout, owners()), Ok(vec![PERSON.to_string()]));
+        assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![PERSON.to_string()]));
         assert!(!gw.members.iter().any(|m| m.subject == PERSON_2), "the revoked person left the workspace");
     }
 
@@ -820,7 +890,7 @@ mod tests {
         let resumed = run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw);
         assert_eq!(resumed.state, State::Done, "{resumed:?}");
         assert_eq!(gw.members, ctx.want.members, "never a duplicate member");
-        assert_eq!(check(&r.layout, owners()), Ok(vec![]));
+        assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![]));
     }
 
     #[test]
@@ -965,10 +1035,10 @@ mod tests {
             );
             assert_eq!((res.state, res.exit_code(), res.authorization_used), (State::Done, 0, true), "{res:?}");
             assert_eq!(res.changed.is_empty(), round == 1, "{round}: {:?}", res.changed);
-            assert_eq!(check(&r.layout, owners()), Ok(vec![]));
+            assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![]));
         }
         let st = served.fake.0.lock().unwrap();
-        assert_eq!((st.workspaces.len(), st.members.len(), st.profiles.len()), (1, 2, 4));
+        assert_eq!((st.workspaces.len(), st.members.len(), st.profiles.len()), (1, 2, 5));
     }
 
     #[test]
@@ -987,7 +1057,7 @@ mod tests {
     fn status_says_a_setup_for_another_enclave_is_not_this_ones() {
         let (r, ctx) = installed();
         run(&r, &ctx, &mut FakeGovern::passes(1), &mut FakeGateway::default());
-        assert_eq!(check(&r.layout, owners()), Ok(vec![]));
+        assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![]));
         std::fs::write(
             adapter::enclave_env_path(&r.layout, "prod"),
             format!(
@@ -997,5 +1067,160 @@ mod tests {
         )
         .unwrap();
         assert!(check(&r.layout, owners()).unwrap_err().contains("another Enclave"));
+    }
+
+    /// Install again, as `sudo ekka-desk-host install` does before setup: root reads the folder and writes the ceiling.
+    fn install_again(r: &Rig) {
+        crate::apply::root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut crate::apply::Ctx::apply())
+            .unwrap();
+    }
+
+    fn rec(name: &str, text: &str, state: OrgState) -> OrgRecord {
+        OrgRecord { name: name.into(), sha256: crate::util::sha256_hex(text.as_bytes()), state }
+    }
+
+    /// The whole way, as install and then `ekka desk setup` run it: an organization's profile in the folder is
+    /// imported with the JSON a shipped one of the same text has, recorded by name and the SHA-256 of its file, listed
+    /// by `status`, and a second setup changes nothing. With its file gone, it stays while a provider is made from it,
+    /// then leaves.
+    #[test]
+    fn an_organization_profile_is_set_up_listed_by_status_and_leaves_only_when_unused() {
+        let (r, _) = installed();
+        let l = &r.layout;
+        let good = crate::profiles::tests::GOOD;
+        crate::profiles::tests::plant(&l.top, &l.org_profiles(), &[("acme-push.yaml", good)]);
+        install_again(&r);
+        let ctx = Context::load(l, owners()).unwrap();
+        assert_eq!(ctx.want.organization, [rec("acme-push", good, OrgState::Waiting)]);
+        let mut gw = FakeGateway::default();
+        let first = run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw);
+        assert_eq!(first.state, State::Done, "{first:?}");
+        assert!(first.changed.contains(&"imported the acme-push profile".to_string()), "{first:?}");
+        let imported = gw.profiles.iter().find(|p| p.name == "acme-push").unwrap();
+        assert_eq!(imported.definition, crate::profiles::from_yaml(good).unwrap());
+        let loaded = rec("acme-push", good, OrgState::Loaded);
+        assert_eq!(check(l, owners()).unwrap().organization_profiles, std::slice::from_ref(&loaded));
+        let status = crate::status::status_with(l, &r.pins, None, owners());
+        assert!(status.bootstrap.ok, "{:?}", status.bootstrap);
+        assert_eq!(status.organization_profiles, std::slice::from_ref(&loaded), "status lists it by name and digest");
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            json["organization_profiles"],
+            serde_json::json!([{"name": "acme-push", "sha256": loaded.sha256, "state": "loaded"}])
+        );
+        // A rerun: the same folder, nothing to change.
+        let again = run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw);
+        assert!(again.ok && again.changed.is_empty(), "{again:?}");
+
+        // The file is taken out while a provider is made from the profile: setup refuses, naming it.
+        std::fs::remove_file(l.org_profiles().join("acme-push.yaml")).unwrap();
+        install_again(&r);
+        gw.providers = vec![("acme-push".into(), "acme-push".into())];
+        let ctx = Context::load(l, owners()).unwrap();
+        assert_eq!(ctx.want.retire, std::slice::from_ref(&loaded));
+        let refused = run(&r, &ctx, &mut FakeGovern::passes(1), &mut gw);
+        assert_eq!(refused.state, State::NotReady, "{refused:?}");
+        assert!(refused.problems.iter().any(|p| p.contains("made from it: acme-push.")), "{refused:?}");
+        assert!(gw.profiles.iter().any(|p| p.name == "acme-push"), "kept at the gateway");
+        let s = crate::status::status_with(l, &r.pins, None, owners());
+        assert!(!s.bootstrap.ok);
+        assert_eq!(s.organization_profiles, [rec("acme-push", good, OrgState::Leaving)], "listed while not ready");
+        // The provider is gone: the next setup removes the profile, and status lists none.
+        gw.providers.clear();
+        let done = run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw);
+        assert!(done.ok, "{done:?}");
+        assert!(!gw.profiles.iter().any(|p| p.name == "acme-push"));
+        assert!(check(l, owners()).unwrap().organization_profiles.is_empty());
+        assert!(crate::status::status_with(l, &r.pins, None, owners()).organization_profiles.is_empty());
+        let after = run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw);
+        assert!(after.ok && after.changed.is_empty(), "{after:?}");
+    }
+
+    /// A profile changed in place is never left silently: setup is not ready and names it, status says it differs,
+    /// and when the new version comes under a new name the old one is removed.
+    #[test]
+    fn a_profile_changed_in_place_then_renamed_is_named_and_then_removed() {
+        let (r, _) = installed();
+        let l = &r.layout;
+        let good = crate::profiles::tests::GOOD;
+        let dir = l.org_profiles();
+        crate::profiles::tests::plant(&l.top, &dir, &[("acme-push.yaml", good)]);
+        install_again(&r);
+        let mut gw = FakeGateway::default();
+        assert!(run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw).ok);
+        // Edited in place: a wider rule, the same host.
+        let wider = good.replace("/**/git-receive-pack", "/**");
+        std::fs::write(dir.join("acme-push.yaml"), &wider).unwrap();
+        install_again(&r);
+        let edited = run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw);
+        assert_eq!(edited.state, State::NotReady, "{edited:?}");
+        assert!(edited
+            .problems
+            .iter()
+            .any(|p| p.contains("the acme-push profile at the gateway differs from its file")));
+        let s = crate::status::status_with(l, &r.pins, None, owners());
+        assert!(!s.bootstrap.ok && s.bootstrap.reason.as_deref().unwrap().contains("acme-push"), "{:?}", s.bootstrap);
+        assert_eq!(s.organization_profiles, [rec("acme-push", &wider, OrgState::Differs)]);
+        // Renamed, as the guide says: the old one leaves the gateway, the new one comes in.
+        std::fs::remove_file(dir.join("acme-push.yaml")).unwrap();
+        let renamed = wider.replace("id: acme-push", "id: acme2");
+        crate::profiles::tests::plant(&l.top, &dir, &[("acme2.yaml", &renamed)]);
+        install_again(&r);
+        let moved = run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw);
+        assert!(moved.ok, "{moved:?}");
+        assert!(moved.changed.iter().any(|c| c.starts_with("removed the acme-push profile")), "{moved:?}");
+        assert!(!gw.profiles.iter().any(|p| p.name == "acme-push"), "never left at the gateway");
+        assert_eq!(check(l, owners()).unwrap().organization_profiles, [rec("acme2", &renamed, OrgState::Loaded)]);
+    }
+
+    /// Setup imports only what install checked and listed in the ceiling record: a file added since, or a set install
+    /// refused, is not imported, and setup names it.
+    #[test]
+    fn setup_imports_only_what_install_listed_in_the_ceiling() {
+        let (r, _) = installed();
+        let l = &r.layout;
+        let good = crate::profiles::tests::GOOD;
+        crate::profiles::tests::plant(&l.top, &l.org_profiles(), &[("acme-push.yaml", good)]);
+        let mut gw = FakeGateway::default();
+        let res = run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw);
+        assert_eq!(res.state, State::NotReady, "{res:?}");
+        assert!(
+            res.problems.iter().any(|p| p.contains("acme-push") && p.contains("run sudo ekka-desk-host install")),
+            "{res:?}"
+        );
+        assert!(!gw.profiles.iter().any(|p| p.name == "acme-push"), "not imported before install listed it");
+        assert_eq!(
+            crate::status::status_with(l, &r.pins, None, owners()).organization_profiles,
+            [rec("acme-push", good, OrgState::Waiting)]
+        );
+        // More than 64 hosts: install refuses and keeps the ceiling, so setup imports none of them.
+        let endpoints: String =
+            (0..60).map(|i| format!("  - host: h{i}.example.com\n    port: 443\n    protocol: rest\n    enforcement: enforce\n    access: read-only\n")).collect();
+        let many = format!("id: many\ndisplay_name: Many\nbinaries: [/usr/bin/curl]\nendpoints:\n{endpoints}");
+        crate::profiles::tests::plant(&l.top, &l.org_profiles(), &[("many.yaml", &many)]);
+        let e = crate::apply::root_apply(&r.plan, l, owners(), &r.pins, &r.roots, &mut crate::apply::Ctx::apply())
+            .unwrap_err();
+        assert!(e.reason.contains("at most 64"), "{e}");
+        let res = run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw);
+        assert!(res.problems.iter().any(|p| p.contains("the many profile") && p.contains("install")), "{res:?}");
+        assert!(!gw.profiles.iter().any(|p| p.name == "many" || p.name == "acme-push"));
+        // Once install lists it (the big file gone), setup imports it.
+        std::fs::remove_file(l.org_profiles().join("many.yaml")).unwrap();
+        install_again(&r);
+        assert!(run(&r, &Context::load(l, owners()).unwrap(), &mut FakeGovern::passes(1), &mut gw).ok);
+        assert!(gw.profiles.iter().any(|p| p.name == "acme-push"));
+    }
+
+    /// A wrong file refuses setup before the authorization is read, so the gateway is never called.
+    #[test]
+    fn an_organization_profile_that_is_not_right_refuses_setup_before_the_authorization() {
+        let (r, _) = installed();
+        let l = &r.layout;
+        let bad = crate::profiles::tests::GOOD.replace("enforcement: enforce", "enforcement: audit");
+        crate::profiles::tests::plant(&l.top, &l.org_profiles(), &[("acme-push.yaml", &bad)]);
+        let e = Context::load(l, owners()).unwrap_err();
+        assert_eq!(e.kind, crate::error::Kind::Refused);
+        assert!(e.reason.contains("acme-push.yaml: endpoints[0] is not `enforcement: enforce`"), "{e}");
+        assert!(check(l, owners()).unwrap_err().contains("acme-push.yaml"));
     }
 }

@@ -555,6 +555,10 @@ pub fn root_apply(
     }
     let pins = &pins.with_local(plan.local_build.as_ref());
     plan.check(pins)?;
+    // The organization's own provider profiles, which root reads itself: one that is not right refuses the step
+    // here, before anything is changed, and the ceiling lists every one that is.
+    let org = crate::profiles::read_org(&l.top, &l.org_profiles(), owners.root.uid)?;
+    records::ceiling(&org, plan.resources)?;
     let (root, dev) = (owners.root, owners.dev);
     let local_adapter = match (&pins.adapter, &plan.adapter_staged) {
         (Some(pin), Some(staged)) if pins.adapter_local => {
@@ -920,7 +924,7 @@ pub fn root_apply(
     }
     let image =
         records::expected_image(pins.desk_image.as_ref(), plan.local_build.as_ref(), plan.desk_image_id.as_deref())?;
-    records::write(ctx, top, &records_dir, root, image.as_deref(), plan.resources)?;
+    records::write(ctx, top, &records_dir, root, image.as_deref(), plan.resources, &org)?;
     // A local build is said beside the records, root's, so nothing reads them as a release's; gone with it.
     let rfd = ctx.trusted_dir(top, &records_dir, root.uid, 0o755)?;
     match &plan.local_build {
@@ -1607,9 +1611,79 @@ pub(crate) mod tests {
         assert!(tls::cert_matches_key(&ca, &key).unwrap());
     }
 
+    /// The organization's own profiles: root reads them itself, the ceiling lists each beside the shipped ones, and
+    /// running the step again changes nothing.
+    #[test]
+    fn the_root_step_lists_the_organizations_profiles_in_the_ceiling_and_a_rerun_changes_nothing() {
+        let r = rig();
+        let l = &r.layout;
+        crate::profiles::tests::plant(&l.top, &l.org_profiles(), &[("acme-push.yaml", crate::profiles::tests::GOOD)]);
+        root_apply(&r.plan, l, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let c: records::Ceiling =
+            serde_json::from_slice(&std::fs::read(l.records().join(records::CEILING)).unwrap()).unwrap();
+        let names: Vec<_> = c.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["acme-push", "bitbucket", "claude-code", "codex", "github", "npm-registries"]);
+        let mut again = Ctx::apply();
+        root_apply(&r.plan, l, owners(), &r.pins, &r.roots, &mut again).unwrap();
+        assert!(again.changes.is_empty(), "{:?}", again.changes);
+    }
+
+    /// Changes a test makes in an organization's profile folder.
+    type Plant = Box<dyn Fn(&Path)>;
+
+    /// One organization profile that is not right refuses root's step by its name, and nothing anywhere is changed:
+    /// no binding, no folder, no record.
+    #[test]
+    fn an_organization_profile_that_is_not_right_refuses_the_root_step_before_any_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let good = crate::profiles::tests::GOOD;
+        // To a good file outside the folder: followed, it would be read as an organization profile.
+        let link = |d: &Path| {
+            let elsewhere = d.parent().unwrap().join("zz.yaml");
+            std::fs::write(&elsewhere, good.replace("acme-push", "zz")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, d.join("zz.yaml")).unwrap();
+        };
+        let cases: Vec<(&str, Plant, &str)> = vec![
+            ("a link", Box::new(link), "zz.yaml: zz.yaml is a link"),
+            (
+                "group-writable",
+                Box::new(|d: &Path| {
+                    std::fs::write(d.join("zz.yaml"), good.replace("acme-push", "zz")).unwrap();
+                    std::fs::set_permissions(d.join("zz.yaml"), std::fs::Permissions::from_mode(0o664)).unwrap();
+                }),
+                "zz.yaml: users other than root can change it",
+            ),
+            (
+                "invalid",
+                Box::new(|d: &Path| std::fs::write(d.join("zz.yaml"), "id: zz\ndisplay_name: [\n").unwrap()),
+                "zz.yaml: line 2",
+            ),
+            (
+                "a shipped name",
+                Box::new(|d: &Path| std::fs::write(d.join("codex.yaml"), good.replace("acme-push", "codex")).unwrap()),
+                "codex.yaml: codex is a profile this release ships, and it cannot be replaced",
+            ),
+        ];
+        for (what, plant, why) in cases {
+            let r = rig();
+            let l = &r.layout;
+            crate::profiles::tests::plant(&l.top, &l.org_profiles(), &[("acme-push.yaml", good)]);
+            plant(&l.org_profiles());
+            let before = snapshot(&l.top);
+            let mut ctx = Ctx::apply();
+            let e = root_apply(&r.plan, l, owners(), &r.pins, &r.roots, &mut ctx).unwrap_err();
+            assert_eq!(e.kind, crate::error::Kind::Refused, "{what}: {e}");
+            assert!(e.reason.contains(why) && e.reason.contains("Nothing was changed"), "{what}: {e}");
+            assert!(ctx.changes.is_empty(), "{what}: {:?}", ctx.changes);
+            assert_eq!(snapshot(&l.top), before, "{what}: nothing on disk changed");
+            assert!(!l.records().join(records::CEILING).exists(), "{what}: no ceiling");
+        }
+    }
+
     /// An earlier install's ceiling with a CPU and memory limit, as a profile that sets one writes it.
     fn plant_limited_ceiling(l: &Layout) -> Vec<u8> {
-        let bytes = records::ceiling_bytes(Some(Resources { max_cpu_millicores: 4000, max_memory_mib: 8192 })).unwrap();
+        let bytes =
+            records::ceiling_bytes(&[], Some(Resources { max_cpu_millicores: 4000, max_memory_mib: 8192 })).unwrap();
         std::fs::write(l.records().join(records::CEILING), &bytes).unwrap();
         bytes
     }

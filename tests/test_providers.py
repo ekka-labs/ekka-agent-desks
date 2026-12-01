@@ -1,4 +1,4 @@
-"""providers/ holds NVIDIA's profiles and EKKA's own (bitbucket), with the JSON `ekka desk profile add` takes. Changed only where
+"""providers/ holds NVIDIA's profiles and EKKA's own (bitbucket, npm-registries), with the JSON the gateway imports. Changed only where
 PIN.json says why: the gateway binds a key to every host in its profile, so a profile names only
 hosts its key's own vendor runs."""
 import hashlib
@@ -15,6 +15,8 @@ VENDOR_HOSTS = {
     "codex": {"api.openai.com"},
     "github": {"api.github.com", "github.com"},
     "bitbucket": {"api.bitbucket.org", "bitbucket.org"},
+    # No key: the public npm registry under its two names, read only.
+    "npm-registries": {"registry.npmjs.org", "registry.yarnpkg.com"},
 }
 
 

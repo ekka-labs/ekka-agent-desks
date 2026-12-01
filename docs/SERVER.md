@@ -157,6 +157,55 @@ sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host uninstall --purge    # als
 Without `--purge`, the Enclave, its keys, the gateway's state and every desk stay in `/var/lib/ekka-desk-host`, so a
 later install picks them up again.
 
+## Your organization's own connection profiles
+
+**Why:** a connection profile (a provider profile) says which programs on a desk may use a key, which hosts they may
+reach and what they may do there. The server ships five: `claude-code`, `codex`, `github` and `bitbucket` (both read
+only), and `npm-registries` (the public npm registry, read only, with no key). Your organization keeps its own, such as
+a rule that may push to your Git host.
+
+1. Put each profile in a file of its own, `/etc/ekka-desk-host/profiles/<name>.yaml`, written as the files in
+   [`providers/`](../providers/README.md) are. Its `id` is the file's name. The folder and each file must be root's,
+   writable by nobody else and readable by everyone. A link is refused.
+
+   ```sh
+   sudo install -d -m 0755 /etc/ekka-desk-host/profiles
+   sudo install -m 0644 acme-push.yaml /etc/ekka-desk-host/profiles/
+   ```
+
+2. Run `sudo ekka-desk-host install` again. It reads and checks every file before it changes anything. If one is not
+   right, it names the file and why, and changes nothing. Otherwise it lists each profile in the desks' limits beside
+   the shipped ones, and its setup step (`ekka desk setup`, which install runs) imports each into the gateway. Setup
+   imports only what install listed: a file added later waits, and setup says to run install.
+3. See where each stands: `sudo ekka-desk-host status` prints `organization profile: <name> (sha256 <digest>): <state>`,
+   with the SHA-256 of its file (compare `sha256sum`). The state is `loaded`, `waiting for setup`, `differs from its
+   file at the gateway`, or `its file is gone, still at the gateway`. With `--json` they are under
+   `organization_profiles`.
+
+**What a file must be.** At most 32 files, each at most 64 KiB, ending in `.yaml` (a `.yml` file is refused by name;
+a file whose name starts with a dot is skipped). A name is 1 to 63 lowercase letters, digits, dots, underscores and
+hyphens, starting with a letter or digit. All the profiles together, shipped and yours, name at most 64 hosts. A file
+is refused when:
+
+- it is another user's, others can change it, it is a link, or it is not valid;
+- it has a field this server does not read, or it names no `binaries`;
+- an endpoint is not `enforcement: enforce`, names no port, or sets `tls`;
+- an endpoint names `access`, `rules` or `deny_rules` without `protocol: rest` or `protocol: graphql`. An inspected
+  endpoint names `access` or `rules`, not both, and each rule names a method and a path for `rest`;
+- a list is empty, or a method or path is empty;
+- its name is a shipped profile's (such as `github.yaml`). Give yours another name.
+
+A file named for a profile the gateway holds of its own is not imported, and setup names it.
+
+**Changing a profile.** A changed file does not change the profile already in the gateway. Install's setup step says
+the two differ and does not finish, and `status` shows `differs from its file at the gateway`. Give the new version a
+new name and run install again: the new one is imported, and the old one is removed as below.
+
+**Removing a profile.** Take its file out and run install again. Install stops listing it in the desks' limits, and
+its setup step removes it from the gateway. While a provider is still made from it, setup keeps it, names those
+providers, and does not finish, so install stops there. Remove those providers, or put the file back, and run install
+again.
+
 ## Not in this release
 
 Plainly, these are not part of this release on a Linux server:

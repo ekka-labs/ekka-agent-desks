@@ -145,6 +145,10 @@ impl Layout {
     pub fn records(&self) -> PathBuf {
         self.top.join(crate::records::RECORDS_DIR.trim_start_matches('/'))
     }
+    /// The organization's own provider profiles (`profiles::ORG_DIR`), under this layout's root.
+    pub fn org_profiles(&self) -> PathBuf {
+        self.top.join(crate::profiles::ORG_DIR.trim_start_matches('/'))
+    }
     pub fn launch_agents(&self) -> PathBuf {
         self.home.join("Library/LaunchAgents")
     }

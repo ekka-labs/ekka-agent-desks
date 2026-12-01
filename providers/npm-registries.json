@@ -1,0 +1,58 @@
+{
+  "id": "npm-registries",
+  "displayName": "npm registries (no key)",
+  "description": "The public npm registry, read only, for node. No credential.",
+  "category": "PROVIDER_PROFILE_CATEGORY_OTHER",
+  "endpoints": [
+    {
+      "host": "registry.npmjs.org",
+      "port": 443,
+      "protocol": "rest",
+      "enforcement": "NETWORK_ENFORCEMENT_MODE_ENFORCE",
+      "rules": [
+        {
+          "allow": {
+            "method": "GET",
+            "path": "**"
+          }
+        },
+        {
+          "allow": {
+            "method": "HEAD",
+            "path": "**"
+          }
+        }
+      ],
+      "allowEncodedSlash": true
+    },
+    {
+      "host": "registry.yarnpkg.com",
+      "port": 443,
+      "protocol": "rest",
+      "enforcement": "NETWORK_ENFORCEMENT_MODE_ENFORCE",
+      "rules": [
+        {
+          "allow": {
+            "method": "GET",
+            "path": "**"
+          }
+        },
+        {
+          "allow": {
+            "method": "HEAD",
+            "path": "**"
+          }
+        }
+      ],
+      "allowEncodedSlash": true
+    }
+  ],
+  "binaries": [
+    {
+      "path": "/usr/local/bin/node"
+    },
+    {
+      "path": "/usr/bin/node"
+    }
+  ]
+}

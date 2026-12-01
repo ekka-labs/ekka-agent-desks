@@ -11,11 +11,14 @@
     "codex.json": "a0f93e846dbad2730b07dff24f6f3caffba809e94ad228e539fc1c45e3829b3f",
     "codex.yaml": "6ece464f1c65640b66d42a04de17d528301cf2f50793b950944613f3c39d23af",
     "github.json": "ba44c94ed55a4d7e3ed3bfb6ddd793fa6ffb2e466e1188b9c64e1eea9b144d84",
-    "github.yaml": "dc48407b3ab3b5004f3673aa3a76feae438c67fbe95354453f24f2c7bdf319a9"
+    "github.yaml": "dc48407b3ab3b5004f3673aa3a76feae438c67fbe95354453f24f2c7bdf319a9",
+    "npm-registries.json": "20b315f74b2577118e0d48f1e55d8035a808823c05bb1d91f5dac2094aae6d2a",
+    "npm-registries.yaml": "a1fb3b6af699b3c24690b245c9347f6c27cbf5203f602104997cf7670e78ce35"
   },
   "changes": {
     "claude-code": "statsig.anthropic.com and sentry.io dropped, as the profile's own comment offers: the gateway binds a key to every host in its profile",
     "bitbucket": "EKKA's own profile, not NVIDIA's (OpenShell ships none for Bitbucket Cloud): github.yaml's shape for bitbucket.org and api.bitbucket.org. Its .json is in the same form, from a converter that reproduces NVIDIA's three generated files byte for byte. curl may read api.bitbucket.org as well as git (a QA or CI check reads a pull request's checks through the API); the endpoint stays read-only, so every write is still refused",
-    "codex": "Static API key in Authorization at api.openai.com. In-desk OAuth refresh is unsupported."
+    "codex": "Static API key in Authorization at api.openai.com. In-desk OAuth refresh is unsupported.",
+    "npm-registries": "EKKA's own profile, not NVIDIA's (OpenShell ships none for npm): the public npm registry under its two names, registry.npmjs.org and registry.yarnpkg.com, GET and HEAD only, for node, with no key. allow_encoded_slash because npm and yarn ask for a scoped package with its slash encoded. Its .json is made by the reader ekka-desk-host reads an organization's profiles with, which reproduces every other profile's .json here byte for byte (a test)"
   }
 }

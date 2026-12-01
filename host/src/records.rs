@@ -14,6 +14,7 @@ use crate::apply::Ctx;
 use crate::error::{refused, Result};
 use crate::fsx::Owner;
 use crate::kit;
+use crate::profiles::OrgProfile;
 use crate::release::DeskImagePin;
 use crate::util::is_digest;
 
@@ -25,6 +26,8 @@ pub const RECORDS_DIR: &str = "/var/lib/ekka-agent-desks/backend";
 pub const BASELINE: &str = "baseline-policy.json";
 pub const IMAGE: &str = "desk-image.json";
 pub const CEILING: &str = "provider-ceiling.json";
+/// The most hosts the ceiling may name: the runner refuses more.
+pub const MAX_HOSTS: usize = 64;
 const MAX_POLICY: usize = 1024 * 1024;
 
 /// The largest CPU and memory a single desk may be given. The runner refuses a ceiling outside these ranges.
@@ -94,35 +97,6 @@ pub fn is_host(s: &str) -> bool {
                 && edge(b[b.len() - 1])
                 && b.iter().all(|c| edge(*c) || *c == b'-')
         })
-}
-
-/// A profile name the runner accepts.
-fn is_profile_name(s: &str) -> bool {
-    let b = s.as_bytes();
-    (1..=63).contains(&b.len())
-        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
-}
-
-/// The endpoint hosts one YAML profile names, sorted and unique: each line that is `host: <name>` (optionally a
-/// list item), the same lines the Linux installer reads. A named host the runner would refuse is refused here.
-pub fn profile_hosts(name: &str, yaml: &str) -> Result<Vec<String>> {
-    let mut hosts = std::collections::BTreeSet::new();
-    for line in yaml.lines() {
-        let t = line.trim_start();
-        let t = t.strip_prefix('-').map(str::trim_start).unwrap_or(t);
-        let Some(rest) = t.strip_prefix("host:") else { continue };
-        let value = rest.trim();
-        if value.is_empty() || value.contains(char::is_whitespace) || value.contains('#') {
-            continue;
-        }
-        let host = value.trim_matches(|c| c == '\'' || c == '"');
-        if !is_host(host) {
-            return Err(refused(format!("{name}.yaml names a host the limits cannot hold: {host:?}")));
-        }
-        hosts.insert(host.to_string());
-    }
-    Ok(hosts.into_iter().collect())
 }
 
 pub fn baseline_bytes() -> Result<Vec<u8>> {
@@ -232,12 +206,12 @@ impl Ceiling {
         let mut union = std::collections::BTreeSet::new();
         let sorted = |h: &[String]| h.iter().all(|x| is_host(x)) && h.windows(2).all(|w| w[0] < w[1]);
         for p in &self.profiles {
-            if !is_profile_name(&p.name) || !names.insert(&p.name) || !sorted(&p.hosts) {
+            if !crate::profiles::is_name(&p.name) || !names.insert(&p.name) || !sorted(&p.hosts) {
                 return Err(refused("the provider ceiling needs unique valid profile names and sorted unique hosts"));
             }
             union.extend(p.hosts.iter().cloned());
         }
-        if !(1..=64).contains(&self.hosts.len())
+        if !(1..=MAX_HOSTS).contains(&self.hosts.len())
             || !sorted(&self.hosts)
             || self.hosts != union.into_iter().collect::<Vec<_>>()
         {
@@ -250,23 +224,66 @@ impl Ceiling {
     }
 }
 
-/// The provider ceiling: every profile this install puts in the gateway, the hosts each names, all of them, and
-/// the largest CPU and memory one desk may be given. Without a resource ceiling a desks grant carries none, and
-/// desks run with no CPU or memory limit at all.
-pub fn ceiling(resources: Option<Resources>) -> Result<Ceiling> {
+/// The provider ceiling: every profile this install puts in the gateway (the shipped ones and the organization's
+/// own, `org`, listed the same way), the hosts each names, all of them, and the largest CPU and memory one desk may
+/// be given. Without a resource ceiling a desks grant carries none, and desks run with no CPU or memory limit at all.
+pub fn ceiling(org: &[OrgProfile], resources: Option<Resources>) -> Result<Ceiling> {
     let mut profiles = Vec::new();
-    for p in &kit::PROVIDERS {
-        profiles.push(CeilingProfile { name: p.name.to_string(), hosts: profile_hosts(p.name, p.yaml)? });
+    for p in crate::profiles::all(org).map_err(refused)? {
+        let hosts = crate::profiles::check(&p.name, &p.definition)
+            .map_err(|why| refused(format!("the {} profile: {why}", p.name)))?;
+        profiles.push(CeilingProfile { name: p.name, hosts });
     }
     profiles.sort_by(|a, b| a.name.cmp(&b.name));
     let hosts: std::collections::BTreeSet<String> = profiles.iter().flat_map(|p| p.hosts.iter().cloned()).collect();
+    if hosts.len() > MAX_HOSTS {
+        return Err(refused(format!(
+            "the provider profiles name {} hosts together, and the desks' limits hold at most {MAX_HOSTS}; take \
+             some out of the organization's profiles in {}. Nothing was changed",
+            hosts.len(),
+            crate::profiles::ORG_DIR
+        )));
+    }
     let c = Ceiling { profiles, hosts: hosts.into_iter().collect(), resources };
     c.check()?;
     Ok(c)
 }
 
-pub fn ceiling_bytes(resources: Option<Resources>) -> Result<Vec<u8>> {
-    pretty(&ceiling(resources)?)
+pub fn ceiling_bytes(org: &[OrgProfile], resources: Option<Resources>) -> Result<Vec<u8>> {
+    pretty(&ceiling(org, resources)?)
+}
+
+/// The ceiling record root wrote in `dir` (reached from `top` through folders `root` owns that nobody else may
+/// write), if there is one.
+pub fn read_ceiling(top: &Path, dir: &Path, root: u32) -> Result<Option<Ceiling>> {
+    let fd = match crate::fsx::walk_trusted(dir, top, root, None)? {
+        crate::fsx::Walk::Found(fd, _) => fd,
+        crate::fsx::Walk::Missing(_) => return Ok(None),
+    };
+    match crate::fsx::read_at(&fd, CEILING, 64 * 1024)? {
+        Some(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| refused(format!("{CEILING} is not a ceiling record: run sudo ekka-desk-host install"))),
+        None => Ok(None),
+    }
+}
+
+/// The organization's profiles the ceiling record lists, each by its name and exactly its hosts (what install checked
+/// and approved), and the names of those it does not: a file added or changed since install, or a set install
+/// refused. Only the first are imported.
+pub fn listed(org: &[OrgProfile], ceiling: Option<&Ceiling>) -> (Vec<OrgProfile>, Vec<String>) {
+    let (mut yes, mut no) = (Vec::new(), Vec::new());
+    for o in org {
+        let hosts = crate::profiles::check(&o.name, &o.definition).ok();
+        let approved =
+            ceiling.is_some_and(|c| c.profiles.iter().any(|p| p.name == o.name && Some(&p.hosts) == hosts.as_ref()));
+        if approved {
+            yes.push(o.clone());
+        } else {
+            no.push(o.name.clone());
+        }
+    }
+    (yes, no)
 }
 
 fn pretty<T: Serialize>(v: &T) -> Result<Vec<u8>> {
@@ -276,7 +293,8 @@ fn pretty<T: Serialize>(v: &T) -> Result<Vec<u8>> {
 }
 
 /// Writes (or, checking, compares) the records under `dir`, reached from `top`, all owned by `root`. Without a
-/// desk image record (`expected_image`), none is written: desks wait, closed, until there is one.
+/// desk image record (`expected_image`), none is written: desks wait, closed, until there is one. `org` is the
+/// organization's own profiles, which the ceiling lists beside the shipped ones.
 pub fn write(
     ctx: &mut Ctx,
     top: &Path,
@@ -284,8 +302,9 @@ pub fn write(
     root: Owner,
     desk_image: Option<&[u8]>,
     resources: Option<Resources>,
+    org: &[OrgProfile],
 ) -> Result<()> {
-    let mut files = vec![(BASELINE, baseline_bytes()?), (CEILING, ceiling_bytes(resources)?)];
+    let mut files = vec![(BASELINE, baseline_bytes()?), (CEILING, ceiling_bytes(org, resources)?)];
     if let Some(record) = desk_image {
         files.push((IMAGE, record.to_vec()));
     }
@@ -320,29 +339,60 @@ mod tests {
 
     #[test]
     fn the_ceiling_names_every_imported_profile_with_positive_cpu_and_memory() {
-        let c = ceiling(Some(RES)).unwrap();
+        let c = ceiling(&[], Some(RES)).unwrap();
         let names: Vec<_> = c.profiles.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["bitbucket", "claude-code", "codex", "github"]);
+        assert_eq!(names, ["bitbucket", "claude-code", "codex", "github", "npm-registries"]);
         assert!(c.hosts.contains(&"github.com".to_string()));
+        let npm = c.profiles.iter().find(|p| p.name == "npm-registries").unwrap();
+        assert_eq!(npm.hosts, ["registry.npmjs.org", "registry.yarnpkg.com"]);
         let r = c.resources.unwrap();
         assert!(r.max_cpu_millicores > 0 && r.max_memory_mib > 0);
-        // The same hosts the gateway's JSON forms name: the ceiling and the gateway can never disagree.
+        // The same hosts the gateway's JSON forms name, and the YAML beside each: the ceiling and the gateway can
+        // never disagree.
         for p in &kit::PROVIDERS {
             let json: serde_json::Value = serde_json::from_str(p.json).unwrap();
             let mut from_json: Vec<String> =
                 json["endpoints"].as_array().unwrap().iter().map(|e| e["host"].as_str().unwrap().to_string()).collect();
             from_json.sort();
             from_json.dedup();
-            assert_eq!(from_json, profile_hosts(p.name, p.yaml).unwrap(), "{}", p.name);
+            let listed = &c.profiles.iter().find(|c| c.name == p.name).unwrap().hosts;
+            assert_eq!(&from_json, listed, "{}", p.name);
+            let mut from_yaml: Vec<String> = p
+                .yaml
+                .lines()
+                .filter_map(|l| l.trim_start().trim_start_matches("- ").strip_prefix("host: ").map(str::to_string))
+                .collect();
+            from_yaml.sort();
+            from_yaml.dedup();
+            assert_eq!(&from_yaml, listed, "{}", p.name);
         }
-        let text = String::from_utf8(ceiling_bytes(Some(RES)).unwrap()).unwrap();
+        let text = String::from_utf8(ceiling_bytes(&[], Some(RES)).unwrap()).unwrap();
         assert!(text.contains("\"max_cpu_millicores\": 4000") && text.ends_with("}\n"), "{text}");
+    }
+
+    /// An organization's profile is listed exactly as a shipped one is, so the desks grant can name it.
+    #[test]
+    fn the_ceiling_lists_an_organizations_profile_as_it_lists_a_shipped_one() {
+        let (_t, top, dir) = crate::profiles::tests::folder(&[("acme-push.yaml", crate::profiles::tests::GOOD)]);
+        let org = crate::profiles::read_org(&top, &dir, crate::profiles::tests::me()).unwrap();
+        let c = ceiling(&org, None).unwrap();
+        let names: Vec<_> = c.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["acme-push", "bitbucket", "claude-code", "codex", "github", "npm-registries"]);
+        assert_eq!(
+            c.profiles[0],
+            CeilingProfile { name: "acme-push".into(), hosts: vec!["git.acme.example.com".into()] }
+        );
+        assert!(c.hosts.contains(&"git.acme.example.com".to_string()), "the union holds its host");
+        c.check().unwrap();
+        // The runner reads it as it reads the shipped ones.
+        let runner: RunnerCeiling = serde_json::from_slice(&ceiling_bytes(&org, None).unwrap()).unwrap();
+        assert!(runner.profiles.iter().any(|p| p.name == "acme-push"));
     }
 
     #[test]
     fn a_ceiling_outside_the_runners_ranges_is_refused() {
-        assert!(ceiling(Some(Resources { max_cpu_millicores: 0, max_memory_mib: 8192 })).is_err());
-        assert!(ceiling(Some(Resources { max_cpu_millicores: 4000, max_memory_mib: 0 })).is_err());
+        assert!(ceiling(&[], Some(Resources { max_cpu_millicores: 0, max_memory_mib: 8192 })).is_err());
+        assert!(ceiling(&[], Some(Resources { max_cpu_millicores: 4000, max_memory_mib: 0 })).is_err());
         assert!(Resources::half_of(1, 256 * 1024 * 1024).is_err(), "a VM too small for one desk is refused");
         let half = Resources::half_of(8, 16 * 1024 * 1024 * 1024).unwrap();
         assert_eq!(half, Resources { max_cpu_millicores: 4000, max_memory_mib: 8192 });
@@ -367,21 +417,36 @@ mod tests {
 
     #[test]
     fn a_developer_mac_ceiling_has_no_resources_and_the_runner_reads_it() {
-        let bytes = ceiling_bytes(None).unwrap();
+        let bytes = ceiling_bytes(&[], None).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(v.get("resources").is_none(), "left out, never null: {v}");
         let runner: RunnerCeiling = serde_json::from_slice(&bytes).unwrap();
         assert!(runner.resources.is_none() && !runner.hosts.is_empty());
         // A profile that sets one still writes it, in the shape the runner reads.
-        let with: RunnerCeiling = serde_json::from_slice(&ceiling_bytes(Some(RES)).unwrap()).unwrap();
+        let with: RunnerCeiling = serde_json::from_slice(&ceiling_bytes(&[], Some(RES)).unwrap()).unwrap();
         assert_eq!(with.resources, Some(RES));
     }
 
     #[test]
+    fn more_hosts_than_the_runner_takes_are_refused_before_any_change() {
+        let endpoints: String = (0..60)
+            .map(|i| format!("  - {{ host: h{i}.example.com, port: 443, {} }}\n", crate::profiles::tests::REST))
+            .collect();
+        let (_t, top, dir) = crate::profiles::tests::folder(&[(
+            "many.yaml",
+            &format!("id: many\ndisplay_name: Many\nbinaries: [/usr/bin/curl]\nendpoints:\n{endpoints}"),
+        )]);
+        let org = crate::profiles::read_org(&top, &dir, crate::profiles::tests::me()).unwrap();
+        let e = ceiling(&org, None).unwrap_err();
+        assert!(e.reason.contains("68 hosts together") && e.reason.contains("at most 64"), "{e}");
+    }
+
+    #[test]
     fn a_profile_host_the_runner_would_refuse_is_refused() {
-        assert!(profile_hosts("x", "endpoints:\n  - host: Example.COM\n").is_err());
-        assert!(profile_hosts("x", "endpoints:\n  - host: localhost\n").is_err());
-        assert_eq!(profile_hosts("x", "  - host: 'a.example.com'\n  host: b.example.com\n").unwrap().len(), 2);
+        for host in ["Example.COM", "localhost", "*.example.com"] {
+            assert!(!is_host(host), "{host}");
+        }
+        assert!(is_host("a.example.com"));
     }
 
     #[test]
@@ -413,7 +478,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("private/var/lib/ekka-agent-desks/backend");
         let mut ctx = Ctx::apply();
-        write(&mut ctx, t.path(), &dir, me(), Some(&image_bytes(&pin(), ID).unwrap()), Some(RES)).unwrap();
+        write(&mut ctx, t.path(), &dir, me(), Some(&image_bytes(&pin(), ID).unwrap()), Some(RES), &[]).unwrap();
         // Five folders and three records, then the adapter's two folders and its copy of the baseline.
         assert_eq!(ctx.changes.len(), 11, "{:?}", ctx.changes);
         let adapter = t.path().join(crate::platform::os::ADAPTER_BASELINE_DIR).join(BASELINE);
@@ -429,7 +494,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(BASELINE)).unwrap(), kit::BASELINE_POLICY);
 
         let mut again = Ctx::apply();
-        write(&mut again, t.path(), &dir, me(), Some(&image_bytes(&pin(), ID).unwrap()), Some(RES)).unwrap();
+        write(&mut again, t.path(), &dir, me(), Some(&image_bytes(&pin(), ID).unwrap()), Some(RES), &[]).unwrap();
         assert!(again.changes.is_empty(), "{:?}", again.changes);
         let mut check = Ctx::check();
         write(
@@ -439,12 +504,13 @@ mod tests {
             me(),
             Some(&image_bytes(&pin(), ID).unwrap()),
             Some(Resources { max_cpu_millicores: 2000, ..RES }),
+            &[],
         )
         .unwrap();
         assert_eq!(check.changes.len(), 1, "a changed ceiling is one change: {:?}", check.changes);
         assert_eq!(
             std::fs::read(dir.join(CEILING)).unwrap(),
-            ceiling_bytes(Some(RES)).unwrap(),
+            ceiling_bytes(&[], Some(RES)).unwrap(),
             "checking wrote nothing"
         );
     }
@@ -458,7 +524,8 @@ mod tests {
         std::fs::write(t.path().join("wide-open.json"), b"{}").unwrap();
         std::os::unix::fs::symlink(t.path().join("wide-open.json"), dir.join(CEILING)).unwrap();
         let mut ctx = Ctx::apply();
-        let e = write(&mut ctx, t.path(), &dir, me(), Some(&image_bytes(&pin(), ID).unwrap()), Some(RES)).unwrap_err();
+        let e =
+            write(&mut ctx, t.path(), &dir, me(), Some(&image_bytes(&pin(), ID).unwrap()), Some(RES), &[]).unwrap_err();
         assert!(e.reason.contains("provider-ceiling.json is a link"), "{e}");
         assert_eq!(std::fs::read(t.path().join("wide-open.json")).unwrap(), b"{}");
     }
@@ -497,6 +564,7 @@ mod tests {
             me(),
             Some(&image_bytes(&pin(), ID).unwrap()),
             Some(RES),
+            &[],
         )
         .unwrap_err();
         assert!(e.reason.contains("is a link or not a folder"), "{e}");

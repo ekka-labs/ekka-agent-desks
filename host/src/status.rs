@@ -123,6 +123,9 @@ pub struct Status {
     /// The people that setup made members of the gateway's workspace (`person/{user}`, sorted), as Govern granted
     /// them when it ran; empty until it finished. `ekka desk setup` runs setup again when Govern's grants differ.
     pub gateway_people: Vec<String>,
+    /// The organization's own provider profiles (from `profiles::ORG_DIR`), whatever the last setup came to: by name,
+    /// the SHA-256 of each file, and where each stands at the gateway (loaded, differs, waiting, leaving).
+    pub organization_profiles: Vec<crate::profiles::OrgRecord>,
     /// Said plainly: a developer's Mac gives a desk no CPU or memory limit of its own in this release.
     pub desk_limits: String,
     pub checks: Vec<Check>,
@@ -218,7 +221,7 @@ fn local_marker(l: &Layout, root_uid: u32) -> std::result::Result<Option<LocalBu
 }
 
 /// The records as the runner reads them: a walk from `/` that refuses links, root-owned, nobody else may write.
-fn check_records(l: &Layout, pins: &Pins, local: Option<&LocalBuild>) -> Check {
+fn check_records(l: &Layout, pins: &Pins, local: Option<&LocalBuild>, root: u32) -> Check {
     from(
         "records",
         (|| {
@@ -233,8 +236,13 @@ fn check_records(l: &Layout, pins: &Pins, local: Option<&LocalBuild>) -> Check {
             let ceiling = fsx::read_at(&dir, records::CEILING, 64 * 1024).map_err(|e| e.reason)?.unwrap_or_default();
             let c: Ceiling = serde_json::from_slice(&ceiling).map_err(|e| format!("provider-ceiling.json: {e}"))?;
             c.check().map_err(|e| e.reason)?;
-            if c != records::ceiling(c.resources).map_err(|e| e.reason)? {
-                return Err("provider-ceiling.json does not name exactly this release's profiles".into());
+            let org = crate::profiles::read_org(&l.top, &l.org_profiles(), root).map_err(|e| e.reason)?;
+            if c != records::ceiling(&org, c.resources).map_err(|e| e.reason)? {
+                return Err(format!(
+                    "provider-ceiling.json does not name exactly this release's profiles and the organization's own \
+                     in {}: run install again",
+                    crate::profiles::ORG_DIR
+                ));
             }
             // The desk image only by a published, pinned digest, under either id Docker reports for it (or a dev
             // local build's id); without one, desks wait.
@@ -547,7 +555,7 @@ fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server
     if binding.is_some() {
         checks.extend([
             check_release(l, pins),
-            check_records(l, pins, local.as_ref()),
+            check_records(l, pins, local.as_ref(), owners.root.uid),
             check_folders(l, owners),
             check_tls(l, owners),
             check_gateway_config(l, binding.as_ref()),
@@ -601,7 +609,8 @@ fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server
     }
     let setup = crate::gateway_setup::check(l, owners);
     let bootstrap = from("bootstrap", setup.as_ref().map(|_| ()).map_err(Clone::clone));
-    let gateway_people = setup.unwrap_or_default();
+    let gateway_people = setup.map(|r| r.people).unwrap_or_default();
+    let organization_profiles = crate::gateway_setup::organization(l, owners);
     let ok = checks.iter().all(|c| c.ok) && bootstrap.ok;
     Status {
         schema: STATUS_SCHEMA,
@@ -621,6 +630,7 @@ fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server
         services,
         bootstrap,
         gateway_people,
+        organization_profiles,
         desk_limits: desk_limits_line(l, vm),
         checks,
     }
