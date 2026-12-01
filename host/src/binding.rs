@@ -168,7 +168,9 @@ pub struct Tenant {
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 impl Tenant {
-    const FILE: &'static str = "tenant-reservation.json";
+    /// In the machine folder, root's and 0644: `ekka enclave key` and `ekka enclave enroll` read it there, in this
+    /// shape (`org`, `env`), before they act, and refuse a claim for any other tenant or tier.
+    pub const FILE: &'static str = "tenant-reservation.json";
 
     pub fn read(l: &crate::platform::os::Layout, owner: crate::fsx::Owner) -> Result<Option<Self>> {
         use crate::fsx::{self, Walk};
@@ -242,6 +244,47 @@ mod tests {
         assert_eq!(Binding::parse(&b.bytes()).unwrap(), b);
         assert!(Binding::parse(b"{}").is_err());
         assert!(Binding::parse(b"not json").is_err());
+    }
+
+    /// The reservation is the file `ekka enclave key` and `ekka enclave enroll` read on a server, in the shape they
+    /// read (`ekka`'s own fixture): `D/machine/tenant-reservation.json`, `{"org": <tenant id>, "env": <tier>}`, a
+    /// regular file root owns, reached through folders root owns, none of them writable by anyone else. One someone
+    /// loosened is written back so by the next reservation, so `ekka` never meets a file it refuses.
+    #[test]
+    fn the_reservation_is_the_file_and_shape_ekka_reads_before_it_enrolls() {
+        use crate::apply::{Ctx, MachineLock};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::path::PathBuf;
+        let on_a_server =
+            Path::new(crate::platform::SERVER_STATE).join(crate::platform::MACHINE_FOLDER).join(Tenant::FILE);
+        assert_eq!(on_a_server, Path::new("/var/lib/ekka-desk-host/machine/tenant-reservation.json"));
+        const ORG: &str = "0f6c1a52-3a3e-4f43-9a1e-5a9c8b7d6e01";
+        let fixture = format!(r#"{{"org":"{ORG}","env":"prod"}}"#);
+        let theirs: Tenant = serde_json::from_str(&fixture).unwrap();
+        let r = crate::apply::tests::rig();
+        let root = crate::apply::tests::me();
+        let lock = MachineLock::take(&r.layout, root, &mut Ctx::apply()).unwrap();
+        theirs.reserve(&r.layout, root, &lock).unwrap();
+        let file = r.layout.ekka_dev().join(Tenant::FILE);
+        let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(written, serde_json::json!({"org": ORG, "env": "prod"}), "exactly the fields ekka reads");
+        // As `ekka` opens it, from the top down: never a link, its owner root's, writable by nobody else.
+        let trusted = |p: &Path, folder: bool| {
+            let m = std::fs::symlink_metadata(p).unwrap();
+            let kind = if folder { m.is_dir() } else { m.is_file() };
+            assert!(kind && m.uid() == root.uid && m.mode() & 0o022 == 0, "{} is {:o}", p.display(), m.mode());
+        };
+        let mut at = PathBuf::from(&r.layout.top);
+        trusted(&at, true);
+        for part in file.strip_prefix(&r.layout.top).unwrap().components() {
+            at.push(part);
+            trusted(&at, at != file);
+        }
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+        assert_eq!(mode(&file), 0o644);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        theirs.reserve(&r.layout, root, &lock).unwrap();
+        assert_eq!(mode(&file), 0o644, "a loosened reservation is written back root's alone");
     }
 
     #[test]

@@ -542,6 +542,16 @@ impl MachineLock {
     }
 }
 
+/// Makes (or, checking, lists) the folder in `D` a server's Enclave publishes its grant facts in, as
+/// `platform::public_folder` decides: made with its owner and mode, a looser mode set back, an access list cleared.
+/// A folder there someone else owns is refused, never taken over.
+fn public_folder_step(ctx: &mut Ctx, d_fd: Option<&OwnedFd>, d: &Path, server: bool, enclave: Owner) -> Result<()> {
+    if let Some(f) = crate::platform::public_folder(server, enclave) {
+        ctx.sub_dir(d_fd, d, f.name, f.mode, f.owner)?;
+    }
+    Ok(())
+}
+
 /// Does (or, checking, lists) every root-owned part of the installation. Returns the binding in force.
 /// The CA key, when one exists, may be used again only while it is root's alone: owner root, mode 0600, and no
 /// ACL letting anyone else read or change it. Checking, as the developer, this reads the key's metadata only.
@@ -710,6 +720,8 @@ pub fn root_apply_with_lock(
         let shared = Owner { uid: dev.uid, gid: gwo.gid };
         ctx.sub_dir(dfd.as_ref(), &d, "interceptor", 0o750, shared)?;
     }
+    // Where a server's Enclave publishes its grant facts for an admin's `ekka` to read: the Enclave's, 0755.
+    public_folder_step(ctx, dfd.as_ref(), &d, cfg!(target_os = "linux"), dev)?;
 
     // Certificates: the CA key root's alone; the gateway's key the developer's, who runs the gateway. A CA key
     // that is not root's alone any more is never used again: it is refused, or replaced with --rotate-ca.
@@ -1113,6 +1125,44 @@ pub(crate) mod tests {
         assert_eq!(snapshot(r.dir.path()), before, "nothing changed");
     }
 
+    /// A server's Enclave publishes its grant facts in `D/public`, where `ekka` reads them: the Enclave's own folder,
+    /// 0755, which its unit may write. Install makes it so and keeps it so: a mode anyone else could write through is
+    /// set back, and a second pass changes nothing. A Mac's Enclave publishes none, and gets no folder.
+    #[test]
+    fn a_server_gives_the_enclave_a_public_folder_nobody_else_writes() {
+        use crate::platform::{public_folder, ENCLAVE_WRITES, PUBLIC_DIR, SERVER_STATE};
+        let enclave = Owner { uid: 997, gid: 997 };
+        assert_eq!(public_folder(false, enclave), None, "a Mac's Enclave publishes no grant facts");
+        let f = public_folder(true, enclave).unwrap();
+        assert_eq!((f.name, f.mode, f.owner), (PUBLIC_DIR, 0o755, enclave));
+        assert_eq!(f.mode & 0o022, 0, "nobody but the Enclave writes there");
+        assert_eq!(Path::new(SERVER_STATE).join(f.name), Path::new("/var/lib/ekka-desk-host/public"), "ekka's path");
+        assert!(ENCLAVE_WRITES.contains(&f.name), "the Enclave's unit may write its grant facts there");
+
+        let r = rig();
+        let (l, me) = (&r.layout, me());
+        let d = l.d();
+        let dfd = fsx::open_trusted_dir(&d, &l.top, me.uid, Some(0o755)).unwrap();
+        let public = d.join(PUBLIC_DIR);
+        let step = |ctx: &mut Ctx, server| public_folder_step(ctx, Some(&dfd), &d, server, me).unwrap();
+        step(&mut Ctx::apply(), false);
+        assert!(!public.exists(), "nothing for a Mac");
+        let mut made = Ctx::apply();
+        step(&mut made, true);
+        let m = std::fs::symlink_metadata(&public).unwrap();
+        assert!(m.is_dir() && m.uid() == me.uid && m.mode() & 0o7777 == 0o755, "{:o}", m.mode());
+        assert!(made.changes.iter().any(|c| c.contains(&public.display().to_string())), "{:?}", made.changes);
+        let mut again = Ctx::check();
+        step(&mut again, true);
+        assert!(again.changes.is_empty(), "{:?}", again.changes);
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let mut loose = Ctx::check();
+        step(&mut loose, true);
+        assert!(loose.changes.iter().any(|c| c.contains("set the mode")), "{:?}", loose.changes);
+        step(&mut Ctx::apply(), true);
+        assert_eq!(std::fs::symlink_metadata(&public).unwrap().mode() & 0o7777, 0o755);
+    }
+
     #[test]
     fn folders_keys_records_and_programs_get_their_owners_and_modes() {
         let mut r = rig();
@@ -1127,6 +1177,12 @@ pub(crate) mod tests {
         }
         for x in ["config", "data", "state", "cache"] {
             assert_eq!(mode(l.gateway_dir().join(x)), 0o700);
+        }
+        // Only a server's Enclave publishes grant facts: its public folder is 0755, and a Mac has none.
+        let public = l.d().join(crate::platform::PUBLIC_DIR);
+        assert_eq!(public.exists(), cfg!(target_os = "linux"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(mode(public), 0o755);
         }
         assert_eq!(mode(l.tls_dir().join(CA_KEY)), 0o600, "the CA key is its owner's alone");
         assert_eq!(mode(l.tls_dir().join(LEAF_KEY)), 0o600);
