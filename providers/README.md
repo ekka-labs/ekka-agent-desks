@@ -4,7 +4,7 @@
 
 A provider profile tells the OpenShell gateway three things about a key: which programs on a desk may use it, which hosts it may be sent to, and how it is sent. `ekka-desk-host` loads every profile here into the gateway when it sets the gateway up. Setting a profile's key on a server is not in this release ([Operations](../docs/OPERATIONS.md#connect-a-providers-key)). A live desk never gains a program it was not created with.
 
-These are NVIDIA's own profiles from [OpenShell v0.1.9](https://github.com/NVIDIA/OpenShell/tree/v0.1.9/providers), with the changes below, and EKKA's own `bitbucket` (NVIDIA ships none). `PIN.json` records NVIDIA's commit, each file's SHA-256 and every change. Every profile here is loaded on every server.
+These are NVIDIA's own profiles from [OpenShell v0.1.9](https://github.com/NVIDIA/OpenShell/tree/v0.1.9/providers), with the changes below, and EKKA's own `bitbucket` and `npm-registries` (NVIDIA ships neither). `PIN.json` records NVIDIA's commit, each file's SHA-256 and every change. Every profile here is loaded on every server.
 
 | Profile | For | The key | It may reach |
 |---|---|---|---|
@@ -12,6 +12,7 @@ These are NVIDIA's own profiles from [OpenShell v0.1.9](https://github.com/NVIDI
 | `codex` | the Codex agent | one OpenAI API key in the Authorization header | `api.openai.com` |
 | `github` | `git` and `gh` | a GitHub token | `github.com` (for `git`), `api.github.com` (read only) |
 | `bitbucket` | `git` | a Bitbucket scoped API token (repository read) | `bitbucket.org` (clone and fetch, for `git`), `api.bitbucket.org` (read only) |
+| `npm-registries` | `node` (npm and yarn) | none | `registry.npmjs.org` and `registry.yarnpkg.com` (GET and HEAD only) |
 
 ## What we changed, and why
 
@@ -26,7 +27,7 @@ These are NVIDIA's own profiles from [OpenShell v0.1.9](https://github.com/NVIDI
 | `<profile>.yaml` | NVIDIA's `openshell` command line, and people |
 | `<profile>.json` | The same profile in the gateway's own JSON form, for reference (a person's `ekka desk profile add` took it before runner 0.1.111) |
 
-Each `.json` is generated from the `.yaml` beside it with OpenShell's own parser, so the two always agree. Never edit a `.json` by hand.
+Each `.json` is generated from the `.yaml` beside it, so the two always agree: NVIDIA's with OpenShell's own parser, and a test reads every `.yaml` with the reader `ekka-desk-host` reads an organization's own profiles with and checks it makes the `.json` byte for byte. Never edit a `.json` by hand.
 
 ## Use your own agent
 
@@ -39,4 +40,4 @@ ekka desk create <desk> --provider <profile>        # a governed desk change
 
 The Codex profile takes one OpenAI API key. OAuth refresh inside a desk is unsupported because the response would return new tokens to the sandbox and a rotated refresh token would invalidate the gateway's stored copy. Use gateway-side refresh only with a provider that supports keeping token issuance and rotation outside desks.
 
-`ekka-desk-host` loads only the profiles in this folder, the ones it was built with. Adding a kind of connection, a server's own profile, and setting a key are not in this release ([Not in this release](../docs/SERVER.md#not-in-this-release)). A person's `ekka desk profile add` is refused.
+`ekka-desk-host` loads the profiles in this folder, the ones it was built with, and on a server the organization's own from `/etc/ekka-desk-host/profiles` ([A server for your team](../docs/SERVER.md#your-organizations-own-connection-profiles)). Setting a key is not in this release ([Not in this release](../docs/SERVER.md#not-in-this-release)). A person's `ekka desk profile add` is refused.

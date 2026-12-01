@@ -1,11 +1,13 @@
 //! The gateway's admin API, as the one-time setup calls it: NVIDIA OpenShell v0.1.9's gRPC (`openshell`), over TLS
 //! that trusts this installation's CA only and expects the gateway's name, with the setup pass as the bearer.
 //!
-//! Six calls, the ones the Linux kit's administrator makes with OpenShell's own command line: `GetWorkspace` and
+//! The calls the Linux kit's administrator makes with OpenShell's own command line: `GetWorkspace` and
 //! `CreateWorkspace` (the `desks` workspace), `ListWorkspaceMembers` and `AddWorkspaceMember` (the Enclave and the
 //! adapter as `user` members), and `ListProviderProfiles` and `ImportProviderProfiles` at platform scope (the
-//! provider profiles, from their protobuf JSON). "Already exists" is success: a second run, or one racing another,
-//! ends in the same state, and `bootstrap::reconcile` reads everything back.
+//! provider profiles, from their protobuf JSON). For an organization profile whose file is gone, `ListProviders`
+//! in the `desks` workspace (is a provider still made from it?) and `DeleteProviderProfile`. "Already exists" and
+//! "already gone" are success: a second run, or one racing another, ends in the same state, and
+//! `bootstrap::reconcile` reads everything back.
 //!
 //! A profile is compared as protobuf JSON made the same way from both sides (the vendored descriptor, default
 //! fields left out), with what the gateway sets itself taken away first: `resource_version`, `source`, `scope` and
@@ -223,7 +225,7 @@ impl GatewayAdmin for GatewayGrpc {
                 let m = DynamicMessage::decode(self.profile.clone(), p.encode_to_vec().as_slice())
                     .map_err(|e| Stop::Failed(format!("the gateway's {} profile: {e}", p.id)))?;
                 let definition = canonical(m).map_err(Stop::Failed)?;
-                out.push(ProviderProfile { name: p.id.clone(), definition });
+                out.push(ProviderProfile { name: p.id.clone(), definition, source: Some(p.source.clone()) });
             }
             if page.next_page_token.is_empty() {
                 return Ok(out);
@@ -260,6 +262,68 @@ impl GatewayAdmin for GatewayGrpc {
         Ok(())
     }
 
+    fn delete_profile(&mut self, pass: &Pass, name: &str) -> std::result::Result<(), Stop> {
+        let req = with_pass(
+            api::DeleteProviderProfileRequest {
+                workspace_scope: None,
+                id: name.into(),
+                allow_missing: true,
+                ..Default::default()
+            },
+            pass,
+        )?;
+        match self.rt.block_on(self.client.delete_provider_profile(req)) {
+            Ok(r) => match api::DeletionOutcome::try_from(r.into_inner().outcome) {
+                Ok(api::DeletionOutcome::Completed | api::DeletionOutcome::AlreadyAbsent) => Ok(()),
+                _ => Err(Stop::Failed(format!(
+                    "removing the {name} profile: the gateway answered DeleteProviderProfile without saying it was \
+                     removed"
+                ))),
+            },
+            Err(s) if s.code() == tonic::Code::NotFound => Ok(()),
+            Err(s) => Err(refused_by("DeleteProviderProfile", &format!("removing the {name} profile"), &s)),
+        }
+    }
+
+    fn providers_using(
+        &mut self,
+        pass: &Pass,
+        workspace: &str,
+        profile: &str,
+    ) -> std::result::Result<Vec<String>, Stop> {
+        let mut out = Vec::new();
+        let mut token = String::new();
+        for _ in 0..MAX_PAGES {
+            let req = with_pass(
+                api::ListProvidersRequest {
+                    workspace_scope: named(workspace),
+                    page_size: PAGE,
+                    page_token: token,
+                    ..Default::default()
+                },
+                pass,
+            )?;
+            let page = self
+                .rt
+                .block_on(self.client.list_providers(req))
+                .map_err(|s| refused_by("ListProviders", "listing the providers", &s))?
+                .into_inner();
+            // Only each provider's name and profile are read; the rest of the answer is dropped here, unread.
+            out.extend(
+                page.providers
+                    .iter()
+                    .filter(|p| p.r#type == profile)
+                    .map(|p| p.metadata.as_ref().map(|m| m.name.clone()).unwrap_or_default()),
+            );
+            if page.next_page_token.is_empty() {
+                out.sort();
+                return Ok(out);
+            }
+            token = page.next_page_token;
+        }
+        Err(Stop::Failed("the gateway's provider list did not end".into()))
+    }
+
     fn same_definition(&self, have: &Value, want: &Value) -> bool {
         // `have` is canonical already (`profiles`); `want` is the release's JSON, made canonical the same way.
         profile_message(&self.profile, want).and_then(canonical).is_ok_and(|w| &w == have)
@@ -288,6 +352,8 @@ pub(crate) mod tests {
         /// Answer GetWorkspace with this error message (gateway text that must never be repeated).
         pub fail_get: Option<String>,
         pub next_version: u64,
+        /// The providers in the `desks` workspace.
+        pub providers: Vec<datamodel::Provider>,
     }
 
     #[derive(Clone, Default)]
@@ -426,6 +492,40 @@ pub(crate) mod tests {
             }
             Ok(tonic::Response::new(api::ImportProviderProfilesResponse { imported: true, ..Default::default() }))
         }
+        async fn list_providers(
+            &self,
+            r: tonic::Request<api::ListProvidersRequest>,
+        ) -> std::result::Result<tonic::Response<api::ListProvidersResponse>, tonic::Status> {
+            self.auth("ListProviders", &r)?;
+            if scope_of(&r.get_ref().workspace_scope).as_deref() != Some("desks") {
+                return Err(tonic::Status::invalid_argument("a named workspace is required"));
+            }
+            // One provider per page, so paging is exercised.
+            let s = self.0.lock().unwrap();
+            let at: usize = r.get_ref().page_token.parse().unwrap_or(0);
+            let providers = s.providers.iter().skip(at).take(1).cloned().collect();
+            let next = if at + 1 < s.providers.len() { (at + 1).to_string() } else { String::new() };
+            Ok(tonic::Response::new(api::ListProvidersResponse { providers, next_page_token: next }))
+        }
+        async fn delete_provider_profile(
+            &self,
+            r: tonic::Request<api::DeleteProviderProfileRequest>,
+        ) -> std::result::Result<tonic::Response<api::DeleteProviderProfileResponse>, tonic::Status> {
+            self.auth("DeleteProviderProfile", &r)?;
+            let req = r.into_inner();
+            if req.workspace_scope.is_some() || !req.allow_missing {
+                return Err(tonic::Status::invalid_argument("platform profiles, allowing a missing one, only"));
+            }
+            let mut s = self.0.lock().unwrap();
+            let before = s.profiles.len();
+            s.profiles.retain(|p| p.id != req.id);
+            let outcome = if s.profiles.len() < before {
+                api::DeletionOutcome::Completed
+            } else {
+                api::DeletionOutcome::AlreadyAbsent
+            };
+            Ok(tonic::Response::new(api::DeleteProviderProfileResponse { outcome: outcome as i32 }))
+        }
     }
 
     /// The fake gateway on 127.0.0.1, over TLS with a certificate from a new installation CA, as the real one runs.
@@ -478,6 +578,7 @@ pub(crate) mod tests {
         Desired::for_subjects(
             "enclave/2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19",
             "adapter/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+            &[],
         )
         .unwrap()
     }
@@ -508,7 +609,7 @@ pub(crate) mod tests {
         let mut gw = client(&s);
         let r1 = reconcile(&mut OnePass, &mut gw, AUD, &want(), &SystemTime::now).unwrap();
         assert!(r1.ready, "{:?}", r1.problems);
-        assert_eq!(r1.changed.len(), 1 + 2 + 4, "{:?}", r1.changed);
+        assert_eq!(r1.changed.len(), 1 + 2 + 5, "{:?}", r1.changed);
         {
             let st = s.fake.0.lock().unwrap();
             assert_eq!(st.workspaces, ["desks"]);
@@ -521,7 +622,7 @@ pub(crate) mod tests {
                     ("adapter/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d", api::WorkspaceRole::User as i32),
                 ]
             );
-            assert_eq!(st.profiles.len(), 4);
+            assert_eq!(st.profiles.len(), 5);
             assert!(st.bearers.iter().all(|b| b == &format!("Bearer {BEARER}")), "every call carries the pass");
             for call in [
                 "GetWorkspace",
@@ -538,7 +639,46 @@ pub(crate) mod tests {
         let r2 = reconcile(&mut OnePass, &mut client(&s), AUD, &want(), &SystemTime::now).unwrap();
         assert!(r2.ready && r2.changed.is_empty(), "{r2:?}");
         let st = s.fake.0.lock().unwrap();
-        assert_eq!((st.workspaces.len(), st.members.len(), st.profiles.len()), (1, 2, 4), "nothing twice");
+        assert_eq!((st.workspaces.len(), st.members.len(), st.profiles.len()), (1, 2, 5), "nothing twice");
+    }
+
+    /// Over gRPC: an organization's profile is imported as the shipped ones are; with its file gone it stays while a
+    /// provider in the workspace is made from it, and leaves once none is.
+    #[test]
+    fn over_grpc_an_organization_profile_is_imported_and_leaves_only_when_no_provider_uses_it() {
+        let (_t, top, dir) = crate::profiles::tests::folder(&[("acme-push.yaml", crate::profiles::tests::GOOD)]);
+        let org = crate::profiles::read_org(&top, &dir, crate::profiles::tests::me()).unwrap();
+        let with = Desired::for_subjects(
+            "enclave/2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19",
+            "adapter/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+            &org,
+        )
+        .unwrap();
+        let s = serve();
+        let r = reconcile(&mut OnePass, &mut client(&s), AUD, &with, &SystemTime::now).unwrap();
+        assert!(r.ready && r.organization == [org[0].record(crate::profiles::OrgState::Loaded)], "{r:?}");
+        // The gateway's listing keeps who made each profile: an import is `user`.
+        let held = client(&s).profiles(&Pass::new(BEARER.into(), SystemTime::now() + Duration::from_secs(60))).unwrap();
+        assert!(held.iter().all(|p| p.source.as_deref() == Some("user")), "{held:?}");
+        let again = reconcile(&mut OnePass, &mut client(&s), AUD, &with, &SystemTime::now).unwrap();
+        assert!(again.ready && again.changed.is_empty(), "the gateway's own fields make no difference: {again:?}");
+        let provider = |name: &str, t: &str| datamodel::Provider {
+            metadata: Some(datamodel::ObjectMeta { name: name.into(), ..Default::default() }),
+            r#type: t.into(),
+            ..Default::default()
+        };
+        s.fake.0.lock().unwrap().providers =
+            vec![provider("github", "github"), provider("acme-push", "acme-push"), provider("other", "codex")];
+        let gone = want().after(&r.organization);
+        let r = reconcile(&mut OnePass, &mut client(&s), AUD, &gone, &SystemTime::now).unwrap();
+        assert!(!r.ready && r.problems[0].contains("from it: acme-push."), "{r:?}");
+        assert!(s.fake.0.lock().unwrap().profiles.iter().any(|p| p.id == "acme-push"));
+        s.fake.0.lock().unwrap().providers.retain(|p| p.r#type != "acme-push");
+        let r = reconcile(&mut OnePass, &mut client(&s), AUD, &gone, &SystemTime::now).unwrap();
+        assert!(r.ready, "{:?}", r.problems);
+        let st = s.fake.0.lock().unwrap();
+        assert!(!st.profiles.iter().any(|p| p.id == "acme-push") && st.profiles.len() == 5);
+        assert!(st.calls.iter().any(|c| c == "DeleteProviderProfile") && st.calls.iter().any(|c| c == "ListProviders"));
     }
 
     #[test]

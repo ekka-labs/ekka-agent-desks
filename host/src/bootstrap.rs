@@ -1,5 +1,16 @@
-//! The gateway's setup: the `desks` workspace, its members, and the provider profiles the ceiling record names,
-//! each read back before the host is called ready.
+//! The gateway's setup: the `desks` workspace, its members, and the provider profiles the ceiling record names (the
+//! shipped ones and the organization's own), each read back before the host is called ready.
+//!
+//! An organization profile is imported only once install has checked it and listed it in the ceiling record
+//! (`waiting` names the ones it has not). Every organization profile setup finds at the gateway is recorded, as it is
+//! or not, and one the last setup recorded is carried forward while its file waits for install: so a profile changed
+//! in place, and then renamed or taken out, is still removed. A profile whose file is gone is removed, but only when no
+//! provider is made from it: the desks grant names providers, and every provider it can name is at the gateway. While
+//! one is, the profile stays, and setup says it is not ready, naming those providers.
+//!
+//! Who made a profile is the gateway's `source`: `user` is an import, so this host's; `builtin` and `interceptor/...`
+//! are the gateway's own, never imported over and never removed. Any other value, an empty one included, cannot be
+//! told apart: such a profile is recorded, never imported over and never removed, and setup is not ready, naming it.
 //!
 //! The workspace's members are EXACTLY the Enclave, the adapter and the people Govern grants the gateway
 //! (`person/{user}`), all ordinary members. A person missing is added; a member with another
@@ -20,8 +31,8 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::kit;
 use crate::platform::os::WORKSPACE;
+use crate::profiles::{OrgProfile, OrgRecord, OrgState};
 
 /// A one-time setup pass. Its token is never shown: `Debug` prints only its lifetime.
 pub struct Pass {
@@ -88,7 +99,39 @@ pub struct Member {
 pub struct ProviderProfile {
     pub name: String,
     pub definition: Value,
+    /// Who made it, as the gateway lists it: `user` for an import, `builtin` for the gateway's own. `None` for a
+    /// profile this host wants.
+    pub source: Option<String>,
 }
+
+/// Who made a profile the gateway holds, by its `source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Made {
+    /// `user`: imported, as this host imports.
+    Imported,
+    /// `builtin` or `interceptor/...`: the gateway's own.
+    Gateway,
+    /// Anything else, an empty value included (or none said): it cannot be told.
+    Unknown,
+}
+
+impl ProviderProfile {
+    pub fn made(&self) -> Made {
+        match self.source.as_deref() {
+            Some(IMPORTED) => Made::Imported,
+            Some(s) if s == "builtin" || s.starts_with("interceptor/") => Made::Gateway,
+            _ => Made::Unknown,
+        }
+    }
+
+    /// Imported (by this host or another importer), so not one of the gateway's own.
+    pub fn imported(&self) -> bool {
+        self.made() == Made::Imported
+    }
+}
+
+/// The source the gateway gives a profile that was imported.
+pub const IMPORTED: &str = "user";
 
 /// The gateway calls setup makes, each with the pass.
 pub trait GatewayAdmin {
@@ -105,6 +148,10 @@ pub trait GatewayAdmin {
     fn remove_member(&mut self, pass: &Pass, workspace: &str, subject: &str) -> Result<(), Stop>;
     fn profiles(&mut self, pass: &Pass) -> Result<Vec<ProviderProfile>, Stop>;
     fn import_profiles(&mut self, pass: &Pass, profiles: &[ProviderProfile]) -> Result<(), Stop>;
+    /// Removes a platform profile; one already gone is not an error.
+    fn delete_profile(&mut self, pass: &Pass, name: &str) -> Result<(), Stop>;
+    /// The names of the providers in `workspace` made from the profile `profile`.
+    fn providers_using(&mut self, pass: &Pass, workspace: &str, profile: &str) -> Result<Vec<String>, Stop>;
     /// Whether a profile the gateway holds (`have`, as `profiles` gave it) is this release's (`want`).
     fn same_definition(&self, have: &Value, want: &Value) -> bool {
         have == want
@@ -119,7 +166,19 @@ pub struct Desired {
     pub members: Vec<Member>,
     /// The people Govern grants the gateway, as `person/{user}`, sorted, each once.
     pub people: Vec<String>,
+    /// The shipped profiles, then the organization's own.
     pub profiles: Vec<ProviderProfile>,
+    /// The organization's own profiles among them, by name and the SHA-256 of each file.
+    pub organization: Vec<OrgRecord>,
+    /// Organization profiles in the folder that install has not listed in the ceiling record (a file added since, or
+    /// a set install refused): never imported; setup is not ready while there is one.
+    pub waiting: Vec<String>,
+    /// Organization profiles an earlier setup found at the gateway whose files are gone: each leaves the gateway
+    /// unless a provider is made from it.
+    pub retire: Vec<OrgRecord>,
+    /// Organization profiles an earlier setup found at the gateway whose files are waiting for install: still
+    /// recorded while the gateway holds them, so they can be removed later.
+    pub carried: Vec<OrgRecord>,
 }
 
 /// The most people one setup takes: far above a desk server's team, and a bound on what stdin may hold.
@@ -165,14 +224,10 @@ impl Desired {
             .collect()
     }
 
-    /// The `desks` workspace, the two subjects as ordinary members, and every profile the ceiling names.
-    pub fn for_subjects(enclave: &str, adapter: &str) -> Result<Self, Stop> {
-        let mut profiles = Vec::new();
-        for p in &kit::PROVIDERS {
-            let definition: Value = serde_json::from_str(p.json)
-                .map_err(|e| Stop::Failed(format!("the {} profile is not JSON: {e}", p.name)))?;
-            profiles.push(ProviderProfile { name: p.name.to_string(), definition });
-        }
+    /// The `desks` workspace, the two subjects as ordinary members, and every profile the ceiling names: the shipped
+    /// ones and the organization's own (`org`, read and checked by `profiles::read_org`).
+    pub fn for_subjects(enclave: &str, adapter: &str, org: &[OrgProfile]) -> Result<Self, Stop> {
+        let profiles = crate::profiles::all(org).map_err(Stop::Failed)?;
         Ok(Desired {
             workspace: WORKSPACE.into(),
             members: vec![
@@ -181,7 +236,28 @@ impl Desired {
             ],
             people: Vec::new(),
             profiles,
+            organization: org.iter().map(|o| o.record(OrgState::Waiting)).collect(),
+            waiting: Vec::new(),
+            retire: Vec::new(),
+            carried: Vec::new(),
         })
+    }
+
+    /// The same state, with these organization profiles in the folder but not yet in the ceiling record.
+    pub fn waiting(mut self, names: Vec<String>) -> Self {
+        self.waiting = names;
+        self
+    }
+
+    /// The same state, given what the last setup found of the organization's at the gateway: each one whose file is
+    /// gone is to leave it, and each one whose file waits for install is carried forward. A shipped profile, or one
+    /// whose file is still in the folder, never leaves.
+    pub fn after(mut self, found: &[OrgRecord]) -> Self {
+        let org =
+            |l: &&OrgRecord| !crate::profiles::is_builtin(&l.name) && !self.profiles.iter().any(|p| p.name == l.name);
+        self.retire = found.iter().filter(org).filter(|l| !self.waiting.contains(&l.name)).cloned().collect();
+        self.carried = found.iter().filter(org).filter(|l| self.waiting.contains(&l.name)).cloned().collect();
+        self
     }
 }
 
@@ -207,6 +283,9 @@ pub struct Report {
     pub changed: Vec<String>,
     pub ready: bool,
     pub problems: Vec<String>,
+    /// Every organization profile found at the gateway on reading back: as its file (`Loaded`), not as its file
+    /// (`Differs`), or kept with its file gone because a provider is still made from it (`Leaving`).
+    pub organization: Vec<OrgRecord>,
 }
 
 fn live<'a>(pass: &'a Pass, now: &dyn Fn() -> SystemTime) -> Result<&'a Pass, Stop> {
@@ -259,19 +338,59 @@ pub fn reconcile(
     let have = gateway.profiles(live(&pass, now)?)?;
     let missing: Vec<ProviderProfile> =
         want.profiles.iter().filter(|p| !have.iter().any(|h| h.name == p.name)).cloned().collect();
+    let dir = crate::profiles::ORG_DIR;
+    let org = |name: &str| want.organization.iter().any(|o| o.name == name);
+    // An organization name the gateway holds and did not get from an import: never imported over it.
+    let not_ours = |h: &ProviderProfile| org(&h.name) && h.made() != Made::Imported;
     for p in &want.profiles {
         if let Some(h) = have.iter().find(|h| h.name == p.name) {
-            if !gateway.same_definition(&h.definition, &p.definition) {
+            if not_ours(h) && h.made() == Made::Gateway {
                 r.problems.push(format!(
-                    "the {} profile at the gateway differs from this release's; it was left as it is",
-                    p.name
+                    "the {} profile in {dir} has the name of a profile the gateway holds of its own (source {}); it \
+                     was not imported. Give the file another name",
+                    p.name,
+                    h.source.as_deref().unwrap_or_default()
                 ));
+            } else if not_ours(h) {
+                // Said once, with every other organization profile of an unknown source, after reading back.
+            } else if !gateway.same_definition(&h.definition, &p.definition) {
+                let source = if org(&p.name) { format!("its file in {dir}") } else { "this release's".to_string() };
+                r.problems
+                    .push(format!("the {} profile at the gateway differs from {source}; it was left as it is", p.name));
             }
         }
+    }
+    for name in &want.waiting {
+        r.problems.push(format!(
+            "the {name} profile in {dir} is not in the desks' limits yet, so it was not imported: run sudo \
+             ekka-desk-host install, which checks it and lists it"
+        ));
     }
     if !missing.is_empty() {
         gateway.import_profiles(live(&pass, now)?, &missing)?;
         r.changed.extend(missing.iter().map(|p| format!("imported the {} profile", p.name)));
+    }
+    // The organization's profiles whose files are gone: each leaves, unless a provider is still made from it. Only an
+    // imported profile is ever removed, never one of the gateway's own.
+    let mut removed = Vec::new();
+    for old in &want.retire {
+        if want.profiles.iter().any(|p| p.name == old.name) || !have.iter().any(|h| h.name == old.name && h.imported())
+        {
+            continue;
+        }
+        let users = gateway.providers_using(live(&pass, now)?, &want.workspace, &old.name)?;
+        if users.is_empty() {
+            gateway.delete_profile(live(&pass, now)?, &old.name)?;
+            r.changed.push(format!("removed the {} profile: its file is no longer in {dir}", old.name));
+            removed.push(old.name.clone());
+        } else {
+            r.problems.push(format!(
+                "the {} profile's file is no longer in {dir}, and the gateway keeps it while these providers are made \
+                 from it: {}. Remove them, or put the file back, then run install again",
+                old.name,
+                users.join(", ")
+            ));
+        }
     }
 
     // Read everything back: ready only when the gateway holds exactly what was wanted.
@@ -290,11 +409,55 @@ pub fn reconcile(
         }
     }
     let profiles = gateway.profiles(live(&pass, now)?)?;
+    let exact = |p: &ProviderProfile| {
+        profiles
+            .iter()
+            .any(|h| h.name == p.name && !not_ours(h) && gateway.same_definition(&h.definition, &p.definition))
+    };
     for p in &want.profiles {
-        if !profiles.iter().any(|h| h.name == p.name && gateway.same_definition(&h.definition, &p.definition)) {
+        if !exact(p) && !have.iter().any(|h| h.name == p.name && not_ours(h)) {
             r.problems.push(format!("the {} profile does not read back exactly", p.name));
         }
     }
+    for name in &removed {
+        if profiles.iter().any(|h| &h.name == name) {
+            r.problems.push(format!("the {name} profile is still at the gateway on reading back"));
+        }
+    }
+    // Every organization profile at the gateway is recorded, as its file or not, so a later setup can still remove it:
+    // the wanted ones, those whose files wait for install, and those whose files are gone. Only the gateway's own is
+    // let go, and only once its file is gone.
+    let mut found = Vec::new();
+    let held = |name: &str| profiles.iter().find(|h| h.name == name);
+    for o in &want.organization {
+        if let Some(h) = held(&o.name) {
+            let p = want.profiles.iter().find(|p| p.name == o.name);
+            let state = if h.imported() && p.is_some_and(&exact) { OrgState::Loaded } else { OrgState::Differs };
+            found.push((OrgRecord { state, ..o.clone() }, h));
+        }
+    }
+    for o in &want.carried {
+        if let Some(h) = held(&o.name) {
+            found.push((OrgRecord { state: OrgState::Differs, ..o.clone() }, h));
+        }
+    }
+    for old in &want.retire {
+        if let Some(h) = held(&old.name).filter(|h| h.made() != Made::Gateway) {
+            found.push((OrgRecord { state: OrgState::Leaving, ..old.clone() }, h));
+        }
+    }
+    for (o, h) in &found {
+        if h.made() == Made::Unknown {
+            r.problems.push(format!(
+                "the gateway says the {} profile was made by {:?}, which is neither an import (user) nor its own \
+                 (builtin, interceptor/...); this host cannot tell whose it is, so it was not imported over or \
+                 removed. Check the gateway",
+                o.name,
+                h.source.as_deref().unwrap_or_default()
+            ));
+        }
+    }
+    r.organization = found.into_iter().map(|(o, _)| o).collect();
     r.problems.dedup();
     r.ready = r.problems.is_empty();
     Ok(r)
@@ -317,6 +480,8 @@ pub(crate) mod tests {
         /// Subjects a removal answers for but leaves in place: a gateway that says yes and does not do it.
         pub keep_on_remove: Vec<String>,
         pub bearers_seen: Vec<String>,
+        /// The providers in the workspace: (name, the profile it is made from).
+        pub providers: Vec<(String, String)>,
     }
 
     impl FakeGateway {
@@ -362,8 +527,19 @@ pub(crate) mod tests {
         }
         fn import_profiles(&mut self, p: &Pass, profiles: &[ProviderProfile]) -> Result<(), Stop> {
             self.saw(p);
-            self.profiles.extend(profiles.iter().cloned());
+            // What the gateway sets on an import.
+            self.profiles
+                .extend(profiles.iter().map(|p| ProviderProfile { source: Some(IMPORTED.into()), ..p.clone() }));
             Ok(())
+        }
+        fn delete_profile(&mut self, p: &Pass, name: &str) -> Result<(), Stop> {
+            self.saw(p);
+            self.profiles.retain(|x| x.name != name);
+            Ok(())
+        }
+        fn providers_using(&mut self, p: &Pass, _ws: &str, profile: &str) -> Result<Vec<String>, Stop> {
+            self.saw(p);
+            Ok(self.providers.iter().filter(|(_, t)| t == profile).map(|(n, _)| n.clone()).collect())
         }
     }
 
@@ -385,6 +561,7 @@ pub(crate) mod tests {
         Desired::for_subjects(
             "enclave/2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19",
             "adapter/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+            &[],
         )
         .unwrap()
     }
@@ -400,12 +577,15 @@ pub(crate) mod tests {
         let mut gw = FakeGateway::default();
         let r1 = reconcile(&mut govern(), &mut gw, AUD, &want(), &SystemTime::now).unwrap();
         assert!(r1.ready, "{:?}", r1.problems);
-        assert_eq!(r1.changed.len(), 1 + 2 + 4);
+        assert_eq!(r1.changed.len(), 1 + 2 + 5);
         let r2 = reconcile(&mut govern(), &mut gw, AUD, &want(), &SystemTime::now).unwrap();
         assert!(r2.ready && r2.changed.is_empty(), "{r2:?}");
         assert_eq!(gw.workspaces, ["desks"]);
         assert_eq!(gw.members, want().members);
-        assert_eq!(gw.profiles, want().profiles);
+        let held: Vec<_> = gw.profiles.iter().map(|p| (p.name.clone(), p.definition.clone())).collect();
+        let wanted: Vec<_> = want().profiles.iter().map(|p| (p.name.clone(), p.definition.clone())).collect();
+        assert_eq!(held, wanted);
+        assert!(gw.profiles.iter().all(ProviderProfile::imported));
     }
 
     #[test]
@@ -558,6 +738,7 @@ pub(crate) mod tests {
         let other = Desired::for_subjects(
             "enclave/0d0e0f10-1112-4314-8516-171819202122",
             "adapter/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+            &[],
         )
         .unwrap();
         assert_ne!(a.digest(), other.digest(), "another Enclave");
@@ -566,6 +747,146 @@ pub(crate) mod tests {
         assert_ne!(a.digest(), edited.digest(), "another profile");
         let with = want().with_people(vec![ANA.into()]).unwrap();
         assert_eq!(a.digest(), with.digest(), "Govern decides the people; the digest is this machine's part");
+    }
+
+    /// An organization's profile, as `profiles::read_org` reads it from the folder.
+    fn acme() -> Vec<OrgProfile> {
+        let (_t, top, dir) = crate::profiles::tests::folder(&[("acme-push.yaml", crate::profiles::tests::GOOD)]);
+        crate::profiles::read_org(&top, &dir, crate::profiles::tests::me()).unwrap()
+    }
+
+    fn with(org: &[OrgProfile]) -> Desired {
+        Desired::for_subjects(
+            "enclave/2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19",
+            "adapter/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+            org,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_organization_profile_is_imported_beside_the_shipped_ones_and_a_rerun_changes_nothing() {
+        let org = acme();
+        let w = with(&org);
+        assert_eq!(w.profiles.len(), 6, "the five shipped, then the organization's");
+        let mut gw = FakeGateway::default();
+        let r = reconcile(&mut govern(), &mut gw, AUD, &w, &SystemTime::now).unwrap();
+        assert!(r.ready, "{:?}", r.problems);
+        assert!(r.changed.contains(&"imported the acme-push profile".to_string()), "{r:?}");
+        assert!(r.changed.contains(&"imported the npm-registries profile".to_string()), "{r:?}");
+        assert_eq!(r.organization, [org[0].record(OrgState::Loaded)]);
+        let imported = gw.profiles.iter().find(|p| p.name == "acme-push").unwrap();
+        assert_eq!(imported.definition, crate::profiles::from_yaml(crate::profiles::tests::GOOD).unwrap());
+        let again = reconcile(&mut govern(), &mut gw, AUD, &w, &SystemTime::now).unwrap();
+        assert!(again.ready && again.changed.is_empty(), "{again:?}");
+        assert_eq!(gw.profiles.len(), 6, "nothing twice");
+        assert_ne!(w.digest(), want().digest(), "an organization profile is part of what setup was for");
+    }
+
+    #[test]
+    fn a_removed_profile_leaves_the_gateway_only_once_no_provider_is_made_from_it() {
+        let org = acme();
+        let mut gw = FakeGateway {
+            providers: vec![("acme-push".into(), "acme-push".into()), ("acme-push-2".into(), "acme-push".into())],
+            ..Default::default()
+        };
+        reconcile(&mut govern(), &mut gw, AUD, &with(&org), &SystemTime::now).unwrap();
+        // The file is taken out of the folder; the last setup had loaded it.
+        let gone = want().after(&[org[0].record(OrgState::Loaded)]);
+        assert_eq!(gone.retire, [org[0].record(OrgState::Loaded)]);
+        let r = reconcile(&mut govern(), &mut gw, AUD, &gone, &SystemTime::now).unwrap();
+        assert!(!r.ready, "refused while providers are made from it");
+        assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+        assert!(
+            r.problems[0].contains("acme-push, acme-push-2") && r.problems[0].contains("put the file back"),
+            "{r:?}"
+        );
+        assert!(gw.profiles.iter().any(|p| p.name == "acme-push"), "kept");
+        assert_eq!(r.organization, [org[0].record(OrgState::Leaving)], "still at the gateway, and recorded");
+        // The providers are gone: the next setup removes it, and a setup after that changes nothing.
+        gw.providers.clear();
+        let r = reconcile(&mut govern(), &mut gw, AUD, &gone, &SystemTime::now).unwrap();
+        assert!(r.ready, "{:?}", r.problems);
+        assert_eq!(r.changed.len(), 1);
+        assert!(r.changed[0].starts_with("removed the acme-push profile"), "{r:?}");
+        assert!(!gw.profiles.iter().any(|p| p.name == "acme-push"));
+        assert!(r.organization.is_empty());
+        let r = reconcile(&mut govern(), &mut gw, AUD, &want().after(&r.organization), &SystemTime::now).unwrap();
+        assert!(r.ready && r.changed.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn a_shipped_profile_or_one_still_wanted_never_retires() {
+        let org = acme();
+        let found = [
+            org[0].record(OrgState::Loaded),
+            OrgRecord { name: "github".into(), sha256: "0".repeat(64), state: OrgState::Loaded },
+        ];
+        assert!(with(&org).after(&found).retire.is_empty());
+        assert!(want().waiting(vec!["acme-push".into()]).after(&found).retire.is_empty(), "its file is still there");
+        assert_eq!(want().after(&found).retire, [org[0].record(OrgState::Loaded)]);
+    }
+
+    /// An organization file named for a profile the gateway holds of its own (`builtin`, `interceptor/...`) is never
+    /// imported over it, and the gateway's own is never removed, even once the file is gone.
+    #[test]
+    fn the_gateways_own_profile_is_never_imported_over_nor_removed() {
+        let (_t, top, dir) = crate::profiles::tests::folder(&[(
+            "copilot.yaml",
+            &crate::profiles::tests::GOOD.replace("acme-push", "copilot"),
+        )]);
+        let org = crate::profiles::read_org(&top, &dir, crate::profiles::tests::me()).unwrap();
+        for source in ["builtin", "interceptor/policy"] {
+            let own = ProviderProfile {
+                name: "copilot".into(),
+                definition: serde_json::json!({"id": "copilot", "displayName": "Copilot"}),
+                source: Some(source.into()),
+            };
+            let mut gw = FakeGateway { profiles: vec![own.clone()], ..Default::default() };
+            let r = reconcile(&mut govern(), &mut gw, AUD, &with(&org), &SystemTime::now).unwrap();
+            assert!(!r.ready);
+            assert!(
+                r.problems
+                    .iter()
+                    .any(|p| p.contains("copilot") && p.contains(&format!("holds of its own (source {source})"))),
+                "{:?}",
+                r.problems
+            );
+            assert_eq!(gw.profiles.iter().filter(|p| p.name == "copilot").collect::<Vec<_>>(), [&own], "never over it");
+            assert_eq!(r.organization, [org[0].record(OrgState::Differs)], "recorded, so status names it");
+            // Its file is gone: the gateway's own stays, and is no longer recorded.
+            let r = reconcile(&mut govern(), &mut gw, AUD, &want().after(&r.organization), &SystemTime::now).unwrap();
+            assert!(r.ready, "{:?}", r.problems);
+            assert!(gw.profiles.contains(&own), "never removed");
+            assert!(r.organization.is_empty());
+        }
+    }
+
+    /// A source that is neither an import nor the gateway's own, an empty one included, cannot be told apart: the
+    /// profile is recorded, never imported over and never removed, and setup is not ready, naming it and the value.
+    #[test]
+    fn a_profile_whose_source_cannot_be_told_is_recorded_named_and_never_removed() {
+        let org = acme();
+        for source in ["", "acme-push.json"] {
+            let held = ProviderProfile {
+                name: "acme-push".into(),
+                definition: org[0].definition.clone(),
+                source: Some(source.into()),
+            };
+            // Its file is in the folder: not imported over, recorded, named.
+            let mut gw = FakeGateway { profiles: vec![held.clone()], ..Default::default() };
+            let r = reconcile(&mut govern(), &mut gw, AUD, &with(&org), &SystemTime::now).unwrap();
+            assert!(!r.ready, "{source:?}");
+            let named = format!("the gateway says the acme-push profile was made by {source:?}");
+            assert!(r.problems.iter().any(|p| p.starts_with(&named)), "{source:?}: {:?}", r.problems);
+            assert_eq!(gw.profiles.iter().filter(|p| p.name == "acme-push").collect::<Vec<_>>(), [&held]);
+            assert_eq!(r.organization.len(), 1, "recorded: {:?}", r.organization);
+            // Its file is gone: never removed, still recorded, still named.
+            let r = reconcile(&mut govern(), &mut gw, AUD, &want().after(&r.organization), &SystemTime::now).unwrap();
+            assert!(!r.ready && r.problems.iter().any(|p| p.starts_with(&named)), "{source:?}: {:?}", r.problems);
+            assert!(gw.profiles.contains(&held), "{source:?}: never removed");
+            assert_eq!(r.organization, [org[0].record(OrgState::Leaving)], "{source:?}: still recorded");
+        }
     }
 
     #[test]

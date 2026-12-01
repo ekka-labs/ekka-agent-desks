@@ -24,33 +24,46 @@ pub const PROVIDER_PIN: &str = include_str!("../../providers/PIN.json");
 pub struct ProviderFiles {
     /// The profile's name at the gateway: its file's name.
     pub name: &'static str,
-    /// The YAML form, which the ceiling record reads hosts from.
+    /// The YAML form, which people and OpenShell's command line read. A test reads it to the JSON beside it, byte
+    /// for byte, with the reader an organization's own profiles are read with (`profiles`).
+    #[cfg(test)]
     pub yaml: &'static str,
     /// The JSON form the gateway imports (protobuf JSON).
     pub json: &'static str,
 }
 
-/// Every provider profile this install puts in the gateway. The ceiling record names exactly these.
-pub const PROVIDERS: [ProviderFiles; 4] = [
+/// Every provider profile this release ships, put in the gateway on every install. The ceiling record names these
+/// and the organization's own (`profiles`).
+pub const PROVIDERS: [ProviderFiles; 5] = [
     ProviderFiles {
         name: "bitbucket",
+        #[cfg(test)]
         yaml: include_str!("../../providers/bitbucket.yaml"),
         json: include_str!("../../providers/bitbucket.json"),
     },
     ProviderFiles {
         name: "claude-code",
+        #[cfg(test)]
         yaml: include_str!("../../providers/claude-code.yaml"),
         json: include_str!("../../providers/claude-code.json"),
     },
     ProviderFiles {
         name: "codex",
+        #[cfg(test)]
         yaml: include_str!("../../providers/codex.yaml"),
         json: include_str!("../../providers/codex.json"),
     },
     ProviderFiles {
         name: "github",
+        #[cfg(test)]
         yaml: include_str!("../../providers/github.yaml"),
         json: include_str!("../../providers/github.json"),
+    },
+    ProviderFiles {
+        name: "npm-registries",
+        #[cfg(test)]
+        yaml: include_str!("../../providers/npm-registries.yaml"),
+        json: include_str!("../../providers/npm-registries.json"),
     },
 ];
 

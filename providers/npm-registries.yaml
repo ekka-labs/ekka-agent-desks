@@ -1,0 +1,36 @@
+# The public npm registry, read only, with no key. EKKA's own profile: NVIDIA's OpenShell ships none for npm.
+#
+# Client binaries:   node. npm and yarn are node programs, so their connections come from node: the desk image's
+#                    /usr/local/bin/node, or /usr/bin/node in an image that installs Node from Debian.
+# Credential:        none. Public packages need no key; a private registry is an organization's own profile.
+# Endpoint access:   GET and HEAD only, so nothing is ever sent: `npm publish` and `npm audit` are refused.
+#   registry.npmjs.org    npm's registry: every package's metadata and its tarball.
+#   registry.yarnpkg.com  the same registry under yarn's name. Yarn, which the desk image carries, uses it by
+#                         default, and a yarn.lock names its tarballs there.
+# allow_encoded_slash:     npm and yarn ask for a scoped package (@types/node) as /@types%2fnode, and OpenShell
+#                          refuses an encoded slash in a path unless the endpoint allows it.
+# Not here: nodejs.org, where node-gyp fetches Node's headers to build a native addon. The desk image has no
+# compiler, so it builds none; an organization whose own image does adds that host in a profile of its own.
+
+id: npm-registries
+display_name: npm registries (no key)
+description: The public npm registry, read only, for node. No credential.
+category: other
+endpoints:
+  - host: registry.npmjs.org
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    allow_encoded_slash: true
+    rules:
+      - allow: { method: GET, path: "**" }
+      - allow: { method: HEAD, path: "**" }
+  - host: registry.yarnpkg.com
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    allow_encoded_slash: true
+    rules:
+      - allow: { method: GET, path: "**" }
+      - allow: { method: HEAD, path: "**" }
+binaries: [/usr/local/bin/node, /usr/bin/node]

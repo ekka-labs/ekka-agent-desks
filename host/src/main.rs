@@ -26,6 +26,7 @@ mod meter;
 mod net;
 mod openshell;
 mod platform;
+mod profiles;
 mod records;
 mod registration;
 mod release;
@@ -40,6 +41,7 @@ mod sigstore;
 mod status;
 mod tls;
 mod util;
+mod yaml;
 
 #[cfg(target_os = "macos")]
 use std::io::Read;
@@ -377,6 +379,9 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
                 let mut all = s.checks.clone();
                 all.push(s.bootstrap.clone());
                 print_checks(s.ok, &all);
+                for p in &s.organization_profiles {
+                    println!("organization profile: {} (sha256 {}): {}", p.name, p.sha256, p.state.word());
+                }
                 println!("note: {}", s.desk_limits);
             }
             Ok(check_exit(s.ok || cfg!(target_os = "macos")))

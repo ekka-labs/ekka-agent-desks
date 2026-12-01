@@ -134,9 +134,11 @@ release reads it yet, so this release never writes it, and `status` says why (`a
 on stdin, the only place it is read: an argument, an environment variable or a terminal is refused. After it, one
 line per person EKKA lets read the desks (`person/<user id>`, granted with `ekka desk access add`). The command checks
 the gateway answers before it redeems the authorization once for a two-minute setup pass, then makes the `desks`
-workspace and imports the provider profiles. Its members become exactly the Enclave, the adapter and those people: a
-missing one is added, anyone else is removed, and each is read back. `status --json` lists the people as
-`gateway_people`. A second run changes nothing; a run the
+workspace and imports the provider profiles: the shipped ones, and on a server the organization's own from
+`/etc/ekka-desk-host/profiles` ([A server for your team](../docs/SERVER.md#your-organizations-own-connection-profiles)).
+Its members become exactly the Enclave, the adapter and those people: a missing one is added, anyone else is removed,
+and each is read back. `status --json` lists the people as `gateway_people`, and the organization's profiles as
+`organization_profiles`. A second run changes nothing; a run the
 pass outlives stops, and a fresh authorization finishes it. Exit 0 means set up, 4 waiting, 3 refused, 1 failed.
 It speaks the gateway's admin API (OpenShell v0.1.9's gRPC, from its `.proto` files vendored in
 `vendor/openshell`) over TLS that trusts only this installation's CA, with the setup pass as the bearer.

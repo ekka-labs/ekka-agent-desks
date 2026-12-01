@@ -370,6 +370,19 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         None => None,
     };
     let l = Layout::system(pre.uid, pre.home.clone());
+    // The organization's own provider profiles: one that is not right stops install here, by name, before anything
+    // is changed. Root's step and the gateway's setup read them again, the same way.
+    let org = crate::profiles::read_org(&l.top, &l.org_profiles(), 0)?;
+    crate::records::ceiling(&org, None)?;
+    for p in &org {
+        say(format!(
+            "the organization's {} profile, from {}/{}.yaml (sha256 {})",
+            p.name,
+            crate::profiles::ORG_DIR,
+            p.name,
+            p.sha256
+        ));
+    }
 
     println!("== the installation's binding");
     if let Some(b) = Binding::read(&l.binding())? {
@@ -843,7 +856,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     }
 
     println!("== the gateway's one-time setup");
-    match crate::gateway_setup::check(&l, owners) {
+    match crate::gateway_setup::check(&l, owners).map(|r| r.people) {
         Ok(people) => say(format!(
             "done: the gateway read back the desks workspace, its members (the Enclave, the adapter and {} {}) and \
              every profile",
