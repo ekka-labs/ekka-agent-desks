@@ -2,9 +2,10 @@
 //!
 //! Each archive must equal the sha256 embedded in this binary (deploy/pins.json) AND the publisher's own checksum
 //! entry for it; NVIDIA hashes the archive, not the program. The program is then taken out of the archive (its one
-//! regular member, nothing else accepted) and hashed separately against its own pin, and it must be an arm64
-//! Mach-O. A swapped byte anywhere is refused before activation. The checked program is staged in the developer's
-//! cache; root copies it again and hashes the copy it made before it is installed (`apply`).
+//! regular member, nothing else accepted, except the license files EKKA's backend adapter carries beside its
+//! program, which are checked and dropped) and hashed separately against its own pin, and it must be this
+//! platform's executable. A swapped byte anywhere is refused before activation. The checked program is staged in
+//! the developer's cache; root copies it again and hashes the copy it made before it is installed (`apply`).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,23 @@ use crate::util::{is_sha256_hex, sha256_hex};
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
 const MAX_BINARY: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUMS: usize = 64 * 1024;
+/// The most a license file beside the adapter's program may hold. v0.1.9's largest, THIRD-PARTY-NOTICES.md, is
+/// 294727 bytes.
+const MAX_NOTICE: u64 = 1024 * 1024;
+
+/// The license files EKKA's backend adapter's release archive carries beside its program, each a regular file at
+/// the archive's top. They are read, checked and dropped: never extracted, staged or installed.
+pub const ADAPTER_NOTICES: [&str; 3] = ["LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"];
+
+/// What a pinned release archive may hold besides its program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArchiveHolds {
+    /// The program and nothing else: NVIDIA's gateway, and any archive not named otherwise.
+    #[default]
+    ProgramOnly,
+    /// The program and, beside it, at most one of each of `ADAPTER_NOTICES`: EKKA's backend adapter only.
+    ProgramAndNotices,
+}
 
 /// One pinned program: where its archive is, what it must hash to, and the program inside it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +48,10 @@ pub struct Pinned {
     pub release_asset: String,
     pub archive_sha256: String,
     pub binary_sha256: String,
+    /// What its archive may hold besides the program; set from which pin this is, never from the archive. Not part
+    /// of the release record.
+    #[serde(skip)]
+    pub archive_holds: ArchiveHolds,
 }
 
 /// EKKA's `ekka` release a Linux server installs (`linux.<arch>.ekka`): its version, and the sha256 of this
@@ -170,6 +192,7 @@ impl Pins {
             release_asset: asset,
             archive_sha256: sha(&g["archive_sha256"], &at("gateway.archive_sha256"))?,
             binary_sha256: sha(&g["binary_sha256"], &at("gateway.binary_sha256"))?,
+            archive_holds: ArchiveHolds::ProgramOnly,
         };
         let a = &plat["ekka_backend"];
         // TODO(adapter release): the Darwin adapter is not published yet; its pins are null until it is.
@@ -193,6 +216,8 @@ impl Pins {
                     release_asset: asset,
                     archive_sha256: sha(&a["archive_sha256"], &at("ekka_backend.archive_sha256"))?,
                     binary_sha256: sha(&a["binary_sha256"], &at("ekka_backend.binary_sha256"))?,
+                    // Its release packs its license files beside the program.
+                    archive_holds: ArchiveHolds::ProgramAndNotices,
                 })
             }
             (None, None, None) => None,
@@ -381,18 +406,51 @@ pub fn verify_archive(pin: &Pinned, archive: &[u8], checksums: &str) -> Result<(
     Ok(())
 }
 
-/// The one program in a `.tar.gz`: the archive must hold exactly one entry, a regular file named `member` at its
-/// top, at most 256 MiB. Links, folders, other files and unsafe names are refused.
-pub fn extract_member(archive: &[u8], member: &str) -> Result<Vec<u8>> {
+/// The one program in a `.tar.gz`: a regular file named `member` at its top, at most 256 MiB, held once. For
+/// `ArchiveHolds::ProgramOnly` that is the archive's one entry. For `ArchiveHolds::ProgramAndNotices` the archive
+/// may also hold each of `ADAPTER_NOTICES` once, as a regular file stored under exactly that name (nothing before
+/// it, no folder) and at most 1 MiB; each is read to its end and dropped. Links, folders, devices, any other file,
+/// a name held twice and unsafe names are refused. Only the program is returned.
+pub fn extract_member(archive: &[u8], member: &str, holds: ArchiveHolds) -> Result<Vec<u8>> {
+    let notices: &[&str] = match holds {
+        ArchiveHolds::ProgramOnly => &[],
+        ArchiveHolds::ProgramAndNotices => &ADAPTER_NOTICES,
+    };
     let gz = flate2::read::GzDecoder::new(archive);
     let mut tar = tar::Archive::new(gz);
     let mut out = None;
+    let mut seen: Vec<&str> = Vec::new();
     for entry in tar.entries().map_err(|e| refused(format!("the archive is not a tar.gz: {e}")))? {
         let mut entry = entry.map_err(|e| refused(format!("the archive is damaged: {e}")))?;
+        // A license file is matched on the name exactly as stored: `./LICENSE` or `docs/LICENSE` is not one.
+        let notice = notices.iter().copied().find(|n| entry.path_bytes().as_ref() == n.as_bytes());
+        if let Some(notice) = notice {
+            if !entry.header().entry_type().is_file() {
+                return Err(refused(format!("the archive's {notice:?} is not a regular file")));
+            }
+            if seen.contains(&notice) {
+                return Err(refused(format!("the archive holds {notice:?} twice")));
+            }
+            seen.push(notice);
+            let size = std::io::copy(&mut (&mut entry).take(MAX_NOTICE + 1), &mut std::io::sink())
+                .map_err(|e| refused(format!("the archive is damaged: {e}")))?;
+            if size > MAX_NOTICE {
+                return Err(refused(format!("the archive's {notice:?} is larger than 1 MiB")));
+            }
+            continue;
+        }
         let path = entry.path().map_err(|_| refused("the archive holds a name that is not text"))?.into_owned();
         let name = path.to_string_lossy().trim_start_matches("./").to_string();
         if name != member || !entry.header().entry_type().is_file() {
-            return Err(refused(format!("the archive holds {name:?}; only the program {member:?} is accepted")));
+            let held = path.to_string_lossy();
+            return Err(refused(if notices.is_empty() {
+                format!("the archive holds {held:?}; only the program {member:?} is accepted")
+            } else {
+                format!(
+                    "the archive holds {held:?}; only the program {member:?} and its license files ({}) are accepted",
+                    notices.join(", ")
+                )
+            }));
         }
         if out.is_some() {
             return Err(refused(format!("the archive holds {member:?} twice")));
@@ -503,10 +561,17 @@ pub fn stage(pin: &Pinned, staging: &Path) -> Result<PathBuf> {
     let checksums = crate::net::get(&pin.checksums_url, MAX_CHECKSUMS)?;
     let checksums = String::from_utf8(checksums).map_err(|_| refused("the publisher's checksum file is not text"))?;
     let archive = crate::net::get(&pin.archive_url, MAX_ARCHIVE)?;
-    verify_archive(pin, &archive, &checksums)?;
-    let program = extract_member(&archive, &pin.binary)?;
-    verify_binary(pin, &program)?;
+    let program = checked_program(pin, &archive, &checksums)?;
     stage_bytes(&pin.binary, &program, staging)
+}
+
+/// The program in a downloaded archive: the archive matches its pin and the publisher's entry, holds no more than
+/// its pin allows (`extract_member`), and the program matches its own pin and this platform's format.
+pub fn checked_program(pin: &Pinned, archive: &[u8], checksums: &str) -> Result<Vec<u8>> {
+    verify_archive(pin, archive, checksums)?;
+    let program = extract_member(archive, &pin.binary, pin.archive_holds)?;
+    verify_binary(pin, &program)?;
+    Ok(program)
 }
 
 #[cfg(test)]
@@ -521,6 +586,7 @@ pub(crate) mod tests {
             release_asset: "openshell-gateway-aarch64-apple-darwin.tar.gz".into(),
             archive_sha256: sha256_hex(archive),
             binary_sha256: sha256_hex(program),
+            archive_holds: ArchiveHolds::ProgramOnly,
         }
     }
 
@@ -589,18 +655,38 @@ pub(crate) mod tests {
         assert!(check_elf(&macho()).is_err(), "a Mac program is never a Linux one");
     }
 
-    fn targz(entries: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {
+    /// One archive entry for the tests: its name exactly as stored, its bytes and its kind.
+    type Member<'a> = (&'a str, &'a [u8], tar::EntryType);
+
+    /// A header in GNU tar's format or POSIX ustar's (`ustar`), owned by uid and gid 0, with `name` stored byte for
+    /// byte (`./`, `..` and a leading `/` kept, as a hostile archive would hold them) and, in ustar, `prefix` in its
+    /// prefix field, which a reader joins as `<prefix>/<name>`.
+    fn header(ustar: bool, prefix: &str, name: &str, kind: tar::EntryType, size: usize) -> tar::Header {
+        let mut h = if ustar { tar::Header::new_ustar() } else { tar::Header::new_gnu() };
+        h.set_entry_type(kind);
+        h.set_size(size as u64);
+        h.set_mode(0o755);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        if !prefix.is_empty() {
+            h.as_ustar_mut().expect("a prefix is ustar's").prefix[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        }
+        h.set_cksum();
+        h
+    }
+
+    /// A `.tar.gz` of `entries` with headers in ustar's format (`ustar`) or GNU tar's.
+    fn targz_in(ustar: bool, entries: &[Member]) -> Vec<u8> {
         let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
         for (name, data, kind) in entries {
-            let mut h = tar::Header::new_gnu();
-            h.set_entry_type(*kind);
-            h.set_size(data.len() as u64);
-            h.set_mode(0o755);
-            h.set_path(name).unwrap();
-            h.set_cksum();
-            b.append(&h, *data).unwrap();
+            b.append(&header(ustar, "", name, *kind, data.len()), *data).unwrap();
         }
         b.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn targz(entries: &[Member]) -> Vec<u8> {
+        targz_in(false, entries)
     }
 
     fn sums(pin: &Pinned) -> String {
@@ -680,7 +766,7 @@ pub(crate) mod tests {
         let archive = targz(&[("openshell-gateway", &program, tar::EntryType::Regular)]);
         let pin = pin_for(&program, &archive);
         verify_archive(&pin, &archive, &sums(&pin)).unwrap();
-        let out = extract_member(&archive, "openshell-gateway").unwrap();
+        let out = extract_member(&archive, "openshell-gateway", ArchiveHolds::ProgramOnly).unwrap();
         verify_binary(&pin, &out).unwrap();
     }
 
@@ -731,9 +817,262 @@ pub(crate) mod tests {
             targz(&[("other-name", &p, tar::EntryType::Regular)]),
             targz(&[]),
         ] {
-            assert!(extract_member(&bad, "openshell-gateway").is_err());
+            assert!(extract_member(&bad, "openshell-gateway", ArchiveHolds::ProgramOnly).is_err());
         }
-        assert!(extract_member(b"not gzip", "openshell-gateway").is_err());
+        assert!(extract_member(b"not gzip", "openshell-gateway", ArchiveHolds::ProgramOnly).is_err());
+    }
+
+    const ADAPTER: &str = "ekka-backend";
+    const GATEWAY: &str = "openshell-gateway";
+    const REGULAR: tar::EntryType = tar::EntryType::Regular;
+
+    /// The adapter's release archive as its release packs it: the program, then its three license files.
+    fn four_files(program: &[u8]) -> [Member<'_>; 4] {
+        [
+            (ADAPTER, program, REGULAR),
+            ("LICENSE", b"Apache License, Version 2.0", REGULAR),
+            ("NOTICE", b"EKKA backend adapter", REGULAR),
+            ("THIRD-PARTY-NOTICES.md", b"# Third-party notices", REGULAR),
+        ]
+    }
+
+    /// `archive` read as an adapter pin's archive is.
+    fn adapter_extract(archive: &[u8]) -> Result<Vec<u8>> {
+        extract_member(archive, ADAPTER, ArchiveHolds::ProgramAndNotices)
+    }
+
+    /// A PAX extended header's one record, setting the next entry's path to `path`.
+    fn pax_path(path: &str) -> Vec<u8> {
+        let body = format!(" path={path}\n");
+        let mut len = body.len() + 1;
+        while format!("{len}{body}").len() != len {
+            len += 1;
+        }
+        format!("{len}{body}").into_bytes()
+    }
+
+    #[test]
+    fn the_adapters_archive_with_its_license_files_yields_only_its_program() {
+        let p = native_program();
+        let files = four_files(&p);
+        let mut reversed = files;
+        reversed.reverse();
+        for ustar in [false, true] {
+            assert_eq!(adapter_extract(&targz_in(ustar, &files)).unwrap(), p);
+            assert_eq!(adapter_extract(&targz_in(ustar, &reversed)).unwrap(), p, "the license files first");
+            assert_eq!(adapter_extract(&targz_in(ustar, &files[..1])).unwrap(), p, "no license file");
+            assert_eq!(adapter_extract(&targz_in(ustar, &files[..2])).unwrap(), p, "one license file");
+        }
+        let at_limit = vec![b'x'; 1024 * 1024];
+        let archive = targz(&[files[0], ("THIRD-PARTY-NOTICES.md", &at_limit, REGULAR)]);
+        assert_eq!(adapter_extract(&archive).unwrap(), p, "a license file of exactly 1 MiB");
+    }
+
+    /// The adapter's archive packed by this machine's own tar with the flags its release uses (bsdtar on a Mac, GNU
+    /// tar on Linux), from files written here with the release's modes: its program comes out, and only an adapter
+    /// pin's archive may hold the license files.
+    #[test]
+    fn an_adapter_archive_packed_as_its_release_packs_it_yields_its_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let pack = t.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        let p = native_program();
+        let files = four_files(&p);
+        for (name, data, _) in files {
+            std::fs::write(pack.join(name), data).unwrap();
+            let mode = if name == ADAPTER { 0o755 } else { 0o644 };
+            std::fs::set_permissions(pack.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let version = std::process::Command::new("tar").arg("--version").output().unwrap();
+        let version = String::from_utf8_lossy(&version.stdout).to_string();
+        let mut tar = std::process::Command::new("tar");
+        if cfg!(target_os = "macos") {
+            assert!(version.contains("bsdtar"), "a Mac's release is packed by bsdtar, not {version}");
+            tar.env("COPYFILE_DISABLE", "1").args([
+                "--no-mac-metadata",
+                "--no-xattrs",
+                "--uid",
+                "0",
+                "--gid",
+                "0",
+                "--uname",
+                "root",
+                "--gname",
+                "wheel",
+            ]);
+        } else {
+            assert!(version.contains("GNU tar"), "a Linux release is packed by GNU tar, not {version}");
+            tar.args(["--format=ustar", "--owner=root:0", "--group=root:0"]);
+        }
+        let archive = t.path().join("ekka-backend.tar.gz");
+        let done = tar.arg("-czf").arg(&archive).arg("-C").arg(&pack).args(files.map(|f| f.0)).status().unwrap();
+        assert!(done.success(), "tar: {done}");
+        let archive = std::fs::read(&archive).unwrap();
+        assert_eq!(adapter_extract(&archive).unwrap(), p);
+        let e = extract_member(&archive, ADAPTER, ArchiveHolds::ProgramOnly).unwrap_err();
+        assert!(e.reason.contains("only the program"), "{e}");
+    }
+
+    /// Only the adapter's pin lets its archive hold license files: the same archive, matching every hash, gives the
+    /// adapter's pin its program, and is refused for the gateway's pin.
+    #[test]
+    fn only_the_adapters_pin_accepts_license_files_beside_its_program() {
+        let mut p: Value = serde_json::from_str(kit::PINS_JSON).unwrap();
+        sec(&mut p)["ekka_backend"]["version"] = "0.1.9".into();
+        sec(&mut p)["ekka_backend"]["archive_sha256"] = "a".repeat(64).into();
+        sec(&mut p)["ekka_backend"]["binary_sha256"] = "b".repeat(64).into();
+        let pins = Pins::parse(&p.to_string()).unwrap();
+        let program = native_program();
+        let check = |mut pin: Pinned| {
+            let mut files = four_files(&program);
+            files[0].0 = &pin.binary;
+            let archive = targz(&files);
+            pin.archive_sha256 = sha256_hex(&archive);
+            pin.binary_sha256 = sha256_hex(&program);
+            checked_program(&pin, &archive, &format!("{}  {}\n", pin.archive_sha256, pin.release_asset))
+        };
+        let adapter = pins.adapter.clone().unwrap();
+        assert_eq!(adapter.binary, ADAPTER);
+        assert_eq!(check(adapter.clone()).unwrap(), program);
+        let e = check(pins.gateway.clone()).unwrap_err();
+        assert!(e.reason.contains(r#"holds "LICENSE"; only the program "openshell-gateway" is accepted"#), "{e}");
+        assert_eq!(adapter.archive_holds, ArchiveHolds::ProgramAndNotices);
+        assert_eq!(pins.gateway.archive_holds, ArchiveHolds::ProgramOnly);
+        assert_eq!(Pins::embedded().unwrap().gateway.archive_holds, ArchiveHolds::ProgramOnly);
+    }
+
+    #[test]
+    fn license_files_are_refused_beside_any_other_program() {
+        let p = native_program();
+        for notice in ADAPTER_NOTICES {
+            let beside = (notice, b"text".as_slice(), REGULAR);
+            for archive in [targz(&[(GATEWAY, &p, REGULAR), beside]), targz(&[beside, (GATEWAY, &p, REGULAR)])] {
+                let e = extract_member(&archive, GATEWAY, ArchiveHolds::ProgramOnly).unwrap_err();
+                assert!(
+                    e.reason.contains(&format!("holds {notice:?}; only the program {GATEWAY:?} is accepted")),
+                    "{e}"
+                );
+            }
+        }
+        let e = extract_member(&targz(&four_files(&p)), ADAPTER, ArchiveHolds::ProgramOnly).unwrap_err();
+        assert!(e.reason.contains(r#"holds "LICENSE""#), "the adapter's own archive, read by the one-member rule: {e}");
+    }
+
+    #[test]
+    fn an_unknown_file_beside_the_adapter_is_refused() {
+        let p = native_program();
+        for extra in ["README.md", "license", "LICENSE.txt", "LICENSE ", "NOTICES", "THIRD-PARTY-NOTICES", "ekka"] {
+            let mut files = four_files(&p).to_vec();
+            files.push((extra, b"text", REGULAR));
+            for archive in [targz(&files), targz(&[files[0], (extra, b"text", REGULAR)])] {
+                let e = adapter_extract(&archive).unwrap_err();
+                assert!(e.reason.contains(&format!("holds {extra:?}; only the program")), "{extra}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_license_file_that_is_not_a_regular_file_is_refused() {
+        use tar::EntryType::{Block, Char, Continuous, Directory, Fifo, Link, Symlink};
+        let p = native_program();
+        for notice in ADAPTER_NOTICES {
+            for kind in [Symlink, Link, Directory, Char, Block, Fifo, Continuous] {
+                let e = adapter_extract(&targz(&[(ADAPTER, &p, REGULAR), (notice, b"", kind)])).unwrap_err();
+                assert!(e.reason.contains(&format!("{notice:?} is not a regular file")), "{notice} as {kind:?}: {e}");
+            }
+            // A folder as tar names one, with its slash.
+            let folder = format!("{notice}/");
+            let e = adapter_extract(&targz(&[(ADAPTER, &p, REGULAR), (&folder, b"", Directory)])).unwrap_err();
+            assert!(e.reason.contains(&format!("holds {folder:?}")), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_member_held_twice_is_refused() {
+        let p = native_program();
+        let mut other = p.clone();
+        other.extend_from_slice(b" and another");
+        let files = four_files(&p);
+        let [program, license, notice, third] = files;
+        for archive in
+            [targz(&[program, license, notice, third, (ADAPTER, &other, REGULAR)]), targz(&[program, program])]
+        {
+            let e = adapter_extract(&archive).unwrap_err();
+            assert!(e.reason.contains(r#""ekka-backend" twice"#), "{e}");
+        }
+        for twice in [license, notice, third] {
+            let e = adapter_extract(&targz(&[program, license, notice, third, twice])).unwrap_err();
+            assert!(e.reason.contains(&format!("{:?} twice", twice.0)), "{e}");
+            let e = adapter_extract(&targz(&[twice, program, twice])).unwrap_err();
+            assert!(e.reason.contains(&format!("{:?} twice", twice.0)), "{e}");
+        }
+        let e = extract_member(&targz(&[(GATEWAY, p.as_slice(), REGULAR); 2]), GATEWAY, ArchiveHolds::ProgramOnly)
+            .unwrap_err();
+        assert!(e.reason.contains("twice"), "{e}");
+    }
+
+    #[test]
+    fn a_license_file_not_stored_at_the_top_under_its_exact_name_is_refused() {
+        let p = native_program();
+        for ustar in [false, true] {
+            for name in
+                ["./LICENSE", ".//NOTICE", "dir/LICENSE", "../LICENSE", "../../THIRD-PARTY-NOTICES.md", "/LICENSE"]
+            {
+                let archive = targz_in(ustar, &[(ADAPTER, &p, REGULAR), (name, b"text", REGULAR)]);
+                let e = adapter_extract(&archive).unwrap_err();
+                assert!(e.reason.contains(&format!("holds {name:?}; only the program")), "{name}: {e}");
+            }
+        }
+    }
+
+    /// A license file inside a folder, however the archive puts it there: a path with the folder in it (with or
+    /// without the folder's own entry), ustar's prefix field, or a PAX path record over a plain name.
+    #[test]
+    fn a_license_file_inside_a_folder_is_refused() {
+        let p = native_program();
+        let program = (ADAPTER, p.as_slice(), REGULAR);
+        let in_folder = ("notices/NOTICE", b"text".as_slice(), REGULAR);
+        let with_entry = targz(&[program, ("notices/", b"", tar::EntryType::Directory), in_folder]);
+        assert!(adapter_extract(&with_entry).unwrap_err().reason.contains(r#"holds "notices/""#));
+        for ustar in [false, true] {
+            let e = adapter_extract(&targz_in(ustar, &[program, in_folder])).unwrap_err();
+            assert!(e.reason.contains(r#"holds "notices/NOTICE""#), "{e}");
+        }
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        b.append(&header(true, "", ADAPTER, REGULAR, p.len()), p.as_slice()).unwrap();
+        b.append(&header(true, "notices", "NOTICE", REGULAR, 4), b"text".as_slice()).unwrap();
+        let prefixed = b.into_inner().unwrap().finish().unwrap();
+        let e = adapter_extract(&prefixed).unwrap_err();
+        assert!(e.reason.contains(r#"holds "notices/NOTICE""#), "ustar's prefix field: {e}");
+        let pax = pax_path("notices/LICENSE");
+        let archive =
+            targz_in(true, &[program, ("PaxHeader", &pax, tar::EntryType::XHeader), ("LICENSE", b"text", REGULAR)]);
+        let e = adapter_extract(&archive).unwrap_err();
+        assert!(e.reason.contains(r#"holds "notices/LICENSE""#), "a PAX path record: {e}");
+    }
+
+    #[test]
+    fn an_adapter_archive_without_its_program_is_refused() {
+        let p = native_program();
+        let files = four_files(&p);
+        for archive in [targz(&files[1..]), targz(&files[1..2]), targz(&[])] {
+            let e = adapter_extract(&archive).unwrap_err();
+            assert!(e.reason.contains(r#"does not hold "ekka-backend""#), "{e}");
+        }
+        let e =
+            adapter_extract(&targz(&[("bin/ekka-backend", &p, REGULAR), files[1], files[2], files[3]])).unwrap_err();
+        assert!(e.reason.contains(r#"holds "bin/ekka-backend""#), "{e}");
+    }
+
+    #[test]
+    fn a_license_file_over_1_mib_is_refused() {
+        let p = native_program();
+        let over = vec![b'x'; 1024 * 1024 + 1];
+        for notice in ADAPTER_NOTICES {
+            let e = adapter_extract(&targz(&[(ADAPTER, &p, REGULAR), (notice, &over, REGULAR)])).unwrap_err();
+            assert!(e.reason.contains(&format!("{notice:?} is larger than 1 MiB")), "{e}");
+        }
     }
 
     #[test]

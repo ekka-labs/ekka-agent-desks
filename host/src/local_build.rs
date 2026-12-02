@@ -121,6 +121,8 @@ impl LocalBuild {
             release_asset: String::new(),
             archive_sha256: String::new(),
             binary_sha256: p.sha256.clone(),
+            // No archive: root reads the local build as a file, never through `release::extract_member`.
+            archive_holds: crate::release::ArchiveHolds::ProgramOnly,
         })
     }
 
