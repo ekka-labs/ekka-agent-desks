@@ -100,7 +100,8 @@ It does this, in order:
 If a step must wait, install says so. Run the same command again: it carries on from where it stopped.
 `--no-setup` stops after the machine part (steps 1 to 5). On a server that is not set up yet, no service starts in
 step 5: the Enclave waits to be enrolled, the gateway to be registered and the adapter for its configuration, all in
-step 7. Install then exits saying what waits; run the same command without `--no-setup` to finish.
+step 7. Install then exits with status 3, naming the first check that waits. Run the same command without
+`--no-setup` to finish.
 
 A server's Enclave, gateway and `desks` agent are production class. EKKA sends production work only to production
 Enclaves, and development work only to development ones.

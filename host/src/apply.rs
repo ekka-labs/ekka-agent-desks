@@ -323,6 +323,29 @@ impl RootPlan {
                 "the root plan names an ekka to install; on a Mac root installs none. Nothing was changed",
             ));
         }
+        // A Mac's root step reads a local build as the developer who ran sudo (`Owners::dev`), never as an owner the
+        // plan names: another account's program, read as root, would be published in the release for everyone.
+        if cfg!(target_os = "macos") && self.local_owner.is_some() {
+            return Err(refused(
+                "the root plan names whose local build files to read; on a Mac they are the developer's. Nothing was \
+                 changed",
+            ));
+        }
+        // The release is named for every program it pins (`Pins::release_id`), and status checks each one there:
+        // the plan stages the adapter exactly when one is pinned, so root never makes a release without it.
+        match (&pins.adapter, &self.adapter_staged) {
+            (Some(_), None) => {
+                return Err(refused(
+                    "this release pins a backend adapter, but the plan stages none; nothing was changed",
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(refused(
+                    "the plan stages a backend adapter, but this release pins none; nothing was changed",
+                ))
+            }
+            _ => {}
+        }
         self.want.check()?;
         if let Some(r) = &self.resources {
             if self.want.profile == crate::binding::DEVELOPER_PROFILE {
@@ -892,7 +915,8 @@ pub fn root_apply(
         release: &release,
         openshell_version: &pins.openshell_version,
         gateway: &pins.gateway,
-        adapter: pins.adapter.as_ref().filter(|_| plan.adapter_staged.is_some()),
+        // Staged exactly when pinned (`RootPlan::check`), so placed in `bin` above.
+        adapter: pins.adapter.as_ref(),
     };
     let mut rec = serde_json::to_vec_pretty(&record).map_err(|e| failed(e.to_string()))?;
     rec.push(b'\n');
@@ -1005,6 +1029,10 @@ pub(crate) mod tests {
         // No desk image here: the record it makes is the subject of its own cases (`pinned_desk_image`), which use
         // the embedded pin with the id Docker reports for it.
         pins.desk_image = None;
+        // No adapter either (a Linux server pins one): a plan stages one exactly when one is pinned, and the cases
+        // that have one pin and stage a stand-in (`with_adapter`).
+        pins.adapter = None;
+        pins.adapter_version = None;
         let layout = Layout { top, uid: me().uid, home };
         let plan = RootPlan {
             schema: PLAN_SCHEMA.into(),
@@ -1379,6 +1407,42 @@ pub(crate) mod tests {
         let before = snapshot(r.dir.path());
         let e = root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
         assert!(e.reason.contains("the plan stages another adapter than its local build names"), "{e}");
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
+    }
+
+    /// The release is named for every program it pins, and status checks each one there: root refuses, before any
+    /// change, a plan that stages no adapter while one is pinned, or one while none is.
+    #[test]
+    fn a_plan_that_drops_the_pinned_adapter_or_stages_an_unpinned_one_is_refused_before_any_change() {
+        let mut r = rig();
+        with_adapter(&mut r, "0.3.0");
+        r.plan.adapter = None;
+        let staged = r.plan.adapter_staged.take();
+        let before = snapshot(r.dir.path());
+        for mut ctx in [Ctx::check(), Ctx::apply()] {
+            let e = root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut ctx).unwrap_err();
+            assert!(e.reason.contains("pins a backend adapter, but the plan stages none"), "{e}");
+        }
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
+        r.plan.adapter_staged = staged;
+        r.pins.adapter = None;
+        let e = root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("stages a backend adapter, but this release pins none"), "{e}");
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
+    }
+
+    /// A Mac's root step reads a local build as the developer who ran sudo, never as an owner the plan names: the
+    /// plan comes from the developer's side, and another account's program read as root would be published 0755.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_root_step_refuses_a_plan_that_names_whose_files_to_read() {
+        let (r, _, _) = local_rig();
+        let mut plan = r.plan.clone();
+        plan.local_owner = Some(me().uid);
+        let back: RootPlan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        let before = snapshot(r.dir.path());
+        let e = root_apply(&back, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("on a Mac they are the developer's"), "{e}");
         assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
     }
 
