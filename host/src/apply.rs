@@ -336,12 +336,12 @@ impl RootPlan {
         match (&pins.adapter, &self.adapter_staged) {
             (Some(_), None) => {
                 return Err(refused(
-                    "this release pins a backend adapter, but the plan stages none; nothing was changed",
+                    "this release pins a backend adapter, but the plan stages none; the root step changed nothing",
                 ))
             }
             (None, Some(_)) => {
                 return Err(refused(
-                    "the plan stages a backend adapter, but this release pins none; nothing was changed",
+                    "the plan stages a backend adapter, but this release pins none; the root step changed nothing",
                 ))
             }
             _ => {}
@@ -424,7 +424,7 @@ fn program(
         Some(b) => b.to_vec(),
         // What the developer staged: opened one folder at a time from `/`, never through a link anywhere on the way,
         // each folder root's or theirs; read once from that one handle, and these bytes are hashed and installed.
-        None => fsx::read_regular(fsx::open_owned_path(staged, owners.dev.uid)?, &pin.binary, MAX_PROGRAM)?,
+        None => fsx::read_regular(open_staged(staged, owners.dev.uid)?, &pin.binary, MAX_PROGRAM)?,
     };
     verify_binary(pin, &bytes)?;
     ctx.file(bin, bin_path, &pin.binary, &bytes, 0o755, root)
@@ -530,11 +530,30 @@ fn legacy_bindings(l: &Layout, root: u32) -> Result<Vec<Binding>> {
     Ok(out)
 }
 
+/// A program the developer's side staged, opened for root to read: one folder at a time from `/`, never through a
+/// link, each folder root's or theirs (`fsx::open_owned_path`). On a Mac the root plan names the path, so the file
+/// itself must be the developer's own: root never reads, hashes or publishes for them a file only root may read.
+/// A Linux server's install runs as root, and its staged files are root's.
+fn open_staged(path: &Path, dev_uid: u32) -> Result<OwnedFd> {
+    let fd = fsx::open_owned_path(path, dev_uid)?;
+    if cfg!(target_os = "macos") {
+        let st = rustix::fs::fstat(&fd).map_err(|e| errno(format!("reading {}", path.display()), e))?;
+        if st.st_uid != dev_uid {
+            return Err(refused(format!(
+                "{} is uid {}, not the developer's: on a Mac root reads only the developer's own staged programs",
+                path.display(),
+                st.st_uid
+            )));
+        }
+    }
+    Ok(fd)
+}
+
 /// A developer's local adapter build (dev only), read one folder at a time from `/` (no link, each folder root's or
 /// theirs, a regular file, at most 256 MiB) and hashed here against the manifest's sha256: any difference is
 /// refused, before anything changes. The bytes read are the ones installed.
 fn local_adapter(pin: &Pinned, staged: &Path, dev_uid: u32) -> Result<Vec<u8>> {
-    let fd = fsx::open_owned_path(staged, dev_uid)?;
+    let fd = open_staged(staged, dev_uid)?;
     let bytes = fsx::read_regular(fd, &pin.binary, MAX_PROGRAM)?;
     verify_binary(pin, &bytes).map_err(|e| {
         refused(format!("the local build's adapter {}: {}; nothing was changed", staged.display(), e.reason))
@@ -592,6 +611,13 @@ pub fn root_apply(
         }
         _ => None,
     };
+    // On a Mac, each staged program is the developer's own file (`open_staged`): checked here, before anything
+    // changes, and again when root reads it.
+    if cfg!(target_os = "macos") {
+        for p in [Some(&plan.gateway_staged), plan.adapter_staged.as_ref()].into_iter().flatten() {
+            open_staged(p, dev.uid)?;
+        }
+    }
     let top = &l.top;
 
     // One installation per Mac: the machine-wide binding names the organization, the developer's uid and the
@@ -843,9 +869,9 @@ pub fn root_apply(
         ctx.remove(tls.as_ref(), &tls_path, ROTATING)?;
     }
 
-    // The gateway's and the adapter's configuration: root's, from computed values only. The issuer is Govern's
-    // for this environment and organization; the audience and roles claim follow the registered gateway's id,
-    // and only a registration that is this installation's is used. Without one, the gateway's trust
+    // The gateway's and the adapter's configuration: root's. The gateway's is from computed values only. The
+    // issuer is Govern's for this environment and organization; the audience and roles claim follow the registered
+    // gateway's id, and only a registration that is this installation's is used. Without one, the gateway's trust
     // configuration is removed, so an old one is never left in place.
     match plan.registration.as_ref().map(|r| r.verify(&binding).map(|oidc| (r, oidc))) {
         Some(Ok((r, oidc))) => {
@@ -871,6 +897,9 @@ pub fn root_apply(
         let marker = registration::RestartPending::new(stop, trust_after);
         ctx.file(run.as_ref(), &l.run_dir(), registration::RESTART_PENDING, &marker.bytes(), 0o644, root)?;
     }
+    // The adapter's also takes two values from the plan: the enrolled Enclave's node id and Govern's gate-token
+    // keys, which install reads and fetches. Root checks their form only (`RootPlan::check`). On a Mac they come
+    // from the developer's side, and the adapter runs as that developer, with the developer's own key.
     if let Some(inputs) = &plan.adapter {
         let issuer = identity::issuer(&binding.env, &binding.org)?;
         // The desk-pass sign-in only when this installation's registration names this key and the pinned adapter
@@ -1443,6 +1472,34 @@ pub(crate) mod tests {
         let before = snapshot(r.dir.path());
         let e = root_apply(&back, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
         assert!(e.reason.contains("on a Mac they are the developer's"), "{e}");
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
+    }
+
+    /// On a Mac the root plan names the files root reads. A staged program that is not the developer's own file
+    /// (here the system's /bin/ls, root's) is refused before root reads it, hashes it or changes anything, even
+    /// when a local build names its exact sha256.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_root_step_reads_only_the_developers_own_staged_files() {
+        let r = rig();
+        let mut plan = r.plan.clone();
+        plan.gateway_staged = PathBuf::from("/bin/ls");
+        let before = snapshot(r.dir.path());
+        for mut ctx in [Ctx::check(), Ctx::apply()] {
+            let e = root_apply(&plan, &r.layout, owners(), &r.pins, &r.roots, &mut ctx).unwrap_err();
+            assert!(e.reason.contains("/bin/ls is uid 0, not the developer's"), "{e}");
+            assert!(!e.reason.contains("hashes to"), "nothing of it is read: {e}");
+        }
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
+
+        let (mut r, _, _) = local_rig();
+        let ls = std::fs::read("/bin/ls").unwrap();
+        r.plan.local_build.as_mut().unwrap().ekka_backend =
+            Some(local_build::Program { path: "/bin/ls".into(), sha256: crate::util::sha256_hex(&ls) });
+        r.plan.adapter_staged = Some(PathBuf::from("/bin/ls"));
+        let before = snapshot(r.dir.path());
+        let e = root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("/bin/ls is uid 0, not the developer's"), "{e}");
         assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
     }
 

@@ -88,8 +88,8 @@ It does this, in order:
    and `ekka`. `/usr/local/bin/ekka` becomes a link to this release's `ekka`.
 3. Pulls the desk image by the digest pinned in [`deploy/pins.json`](../deploy/pins.json).
 4. Makes the installation's own certificate authority and the gateway's certificate, for `127.0.0.1` only.
-5. Writes the records EKKA's desk commands read, and starts three systemd services: `ekka-enclave`, `ekka-gateway`
-   and `ekka-backend`.
+5. Writes the records EKKA's desk commands read, and starts three systemd services, `ekka-enclave`, `ekka-gateway`
+   and `ekka-backend`, each once what it waits for is there. On a new server, that is step 7.
 6. Asks you to sign in to EKKA once, for the Enclave, as an owner or administrator of the organization. A server has
    no browser, so it prints a link and a code to open on any computer; with `--admin-email` it mails a sign-in link to
    that address instead.
