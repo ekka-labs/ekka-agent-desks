@@ -396,16 +396,15 @@ impl RootPlan {
     }
 }
 
-/// Puts one verified program in the release's `bin`. Already right: unchanged. Otherwise the staged bytes are
-/// read (never through a link, at most 256 MiB), hashed against the pin, and that same copy is written.
+/// Puts one verified program in the release's `bin`. Already right: unchanged. Otherwise `bytes` are written: the
+/// staged program root read and hashed against the pin before anything changed (`staged_program`).
 fn program(
     ctx: &mut Ctx,
     bin: Option<&OwnedFd>,
     bin_path: &Path,
     pin: &Pinned,
-    staged: &Path,
+    bytes: &[u8],
     owners: Owners,
-    checked: Option<&[u8]>,
 ) -> Result<()> {
     let root = owners.root;
     if let Some(have) = read(bin, &pin.binary, MAX_PROGRAM)? {
@@ -419,21 +418,9 @@ fn program(
         ctx.note(format!("install {}", bin_path.join(&pin.binary).display()));
         return Ok(());
     }
-    let bytes = match checked {
-        // A local build root already read and hashed, before any change (`local_adapter`): those same bytes.
-        Some(b) => b.to_vec(),
-        // What the developer staged: opened one folder at a time from `/`, never through a link anywhere on the way,
-        // each folder root's or theirs; read once from that one handle, and these bytes are hashed and installed.
-        None => fsx::read_regular(open_staged(staged, owners.dev.uid)?, &pin.binary, MAX_PROGRAM)?,
-    };
-    verify_binary(pin, &bytes)?;
-    ctx.file(bin, bin_path, &pin.binary, &bytes, 0o755, root)
+    ctx.file(bin, bin_path, &pin.binary, bytes, 0o755, root)
 }
 
-/// Puts the verified `ekka` in the release's `bin` (Linux). Already right: unchanged. Otherwise it is read as root
-/// from where install found it (one folder at a time from `/`, never through a link, each folder root's or the
-/// administrator's), its sha256 must be the one install verified, it must be this machine's executable format, and
-/// that same copy is written, root's, 0755.
 fn ekka_program(ctx: &mut Ctx, bin: Option<&OwnedFd>, bin_path: &Path, e: &EkkaProgram, root: Owner) -> Result<()> {
     if !crate::util::is_digest(&format!("sha256:{}", e.sha256)) {
         return Err(refused("the plan's ekka sha256 is not 64 lowercase hex"));
@@ -549,15 +536,16 @@ fn open_staged(path: &Path, dev_uid: u32) -> Result<OwnedFd> {
     Ok(fd)
 }
 
-/// A developer's local adapter build (dev only), read one folder at a time from `/` (no link, each folder root's or
-/// theirs, a regular file, at most 256 MiB) and hashed here against the manifest's sha256: any difference is
-/// refused, before anything changes. The bytes read are the ones installed.
-fn local_adapter(pin: &Pinned, staged: &Path, dev_uid: u32) -> Result<Vec<u8>> {
-    let fd = open_staged(staged, dev_uid)?;
+/// A staged program, read before anything changes: one folder at a time from `/` (no link, each folder root's or
+/// theirs, a regular file, at most 256 MiB; on a Mac the developer's own, `open_staged`) and hashed here against its
+/// pin. Any difference is refused, so a plan that stages another program changes nothing, even when the release
+/// already holds the pinned one. The bytes read are the ones installed. A developer's local adapter build (dev only)
+/// is checked the same way, against the manifest's sha256.
+fn staged_program(pin: &Pinned, staged: &Path, uid: u32, what: &str) -> Result<Vec<u8>> {
+    let fd = open_staged(staged, uid)?;
     let bytes = fsx::read_regular(fd, &pin.binary, MAX_PROGRAM)?;
-    verify_binary(pin, &bytes).map_err(|e| {
-        refused(format!("the local build's adapter {}: {}; nothing was changed", staged.display(), e.reason))
-    })?;
+    verify_binary(pin, &bytes)
+        .map_err(|e| refused(format!("{what} {}: {}; nothing was changed", staged.display(), e.reason)))?;
     Ok(bytes)
 }
 
@@ -605,19 +593,15 @@ pub fn root_apply(
     let org = crate::profiles::read_org(&l.top, &l.org_profiles(), owners.root.uid)?;
     records::ceiling(&org, plan.resources)?;
     let (root, dev) = (owners.root, owners.dev);
-    let local_adapter = match (&pins.adapter, &plan.adapter_staged) {
+    // Every staged program, read and hashed against its pin here, before anything changes (`staged_program`).
+    let gateway_bytes = staged_program(&pins.gateway, &plan.gateway_staged, dev.uid, "the staged gateway")?;
+    let adapter_bytes = match (&pins.adapter, &plan.adapter_staged) {
         (Some(pin), Some(staged)) if pins.adapter_local => {
-            Some(local_adapter(pin, staged, plan.local_owner.unwrap_or(dev.uid))?)
+            Some(staged_program(pin, staged, plan.local_owner.unwrap_or(dev.uid), "the local build's adapter")?)
         }
+        (Some(pin), Some(staged)) => Some(staged_program(pin, staged, dev.uid, "the staged adapter")?),
         _ => None,
     };
-    // On a Mac, each staged program is the developer's own file (`open_staged`): checked here, before anything
-    // changes, and again when root reads it.
-    if cfg!(target_os = "macos") {
-        for p in [Some(&plan.gateway_staged), plan.adapter_staged.as_ref()].into_iter().flatten() {
-            open_staged(p, dev.uid)?;
-        }
-    }
     let top = &l.top;
 
     // One installation per Mac: the machine-wide binding names the organization, the developer's uid and the
@@ -932,9 +916,9 @@ pub fn root_apply(
     let rel = ctx.sub_dir(rels.as_ref(), &opt.join("releases"), &release, 0o755, root)?;
     let bin = ctx.sub_dir(rel.as_ref(), &rel_path, "bin", 0o755, root)?;
     let bin_path = rel_path.join("bin");
-    program(ctx, bin.as_ref(), &bin_path, &pins.gateway, &plan.gateway_staged, owners, None)?;
-    if let (Some(pin), Some(staged)) = (&pins.adapter, &plan.adapter_staged) {
-        program(ctx, bin.as_ref(), &bin_path, pin, staged, owners, local_adapter.as_deref())?;
+    program(ctx, bin.as_ref(), &bin_path, &pins.gateway, &gateway_bytes, owners)?;
+    if let (Some(pin), Some(bytes)) = (&pins.adapter, &adapter_bytes) {
+        program(ctx, bin.as_ref(), &bin_path, pin, bytes, owners)?;
     }
     if let Some(e) = &plan.ekka {
         ekka_program(ctx, bin.as_ref(), &bin_path, e, root)?;
@@ -1196,6 +1180,34 @@ pub(crate) mod tests {
         let bin = r.layout.release_dir(&r.pins.release_id()).join("bin/openshell-gateway");
         assert!(!bin.exists());
         assert!(std::fs::symlink_metadata(r.layout.opt().join("current")).is_err(), "nothing was activated");
+    }
+
+    /// A rerun whose staged program is not the pinned one is refused before anything changes, checking or applying,
+    /// although the release already holds the pinned program: root does not quietly skip the plan's program.
+    #[test]
+    fn a_rerun_whose_staged_program_is_not_the_pin_is_refused_before_any_change() {
+        let mut r = rig();
+        with_adapter(&mut r, "0.3.0");
+        root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let baseline = r.layout.records().join(records::BASELINE);
+        std::fs::remove_file(&baseline).unwrap();
+        for (staged, what) in [
+            (r.plan.adapter_staged.clone().unwrap(), "the staged adapter"),
+            (r.plan.gateway_staged.clone(), "the staged gateway"),
+        ] {
+            let good = std::fs::read(&staged).unwrap();
+            let mut bytes = good.clone();
+            *bytes.last_mut().unwrap() ^= 1;
+            std::fs::write(&staged, &bytes).unwrap();
+            for mut ctx in [Ctx::check(), Ctx::apply()] {
+                let e = root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut ctx).unwrap_err();
+                assert!(e.reason.contains(what) && e.reason.contains("nothing was changed"), "{e}");
+            }
+            assert!(!baseline.exists(), "refused before the records were written again");
+            std::fs::write(&staged, &good).unwrap();
+        }
+        root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        assert!(baseline.exists());
     }
 
     #[test]

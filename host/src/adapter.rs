@@ -233,6 +233,22 @@ pub fn signin(
     })
 }
 
+/// What the adapter reads only when it starts, as one digest: its service file, its configuration, and the release
+/// its program is in. `None` when one of them cannot be read. Install restarts an adapter that started on others and
+/// records this once a new one answers (`Layout::adapter_started_record`); status compares the two.
+pub fn started_digest(l: &Layout) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let unit = std::fs::read(l.plist(crate::platform::os::LABEL_BACKEND)).ok()?;
+    let config = std::fs::read(l.adapter_config()).ok()?;
+    let release = std::fs::read_link(l.opt().join("current")).ok()?;
+    let mut all = Vec::new();
+    for part in [&unit[..], &config[..], release.as_os_str().as_bytes()] {
+        all.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        all.extend_from_slice(part);
+    }
+    Some(crate::util::sha256_hex(&all))
+}
+
 /// The adapter's configuration file for this installation, with the desk-pass sign-in when `signin` is given.
 pub fn config_bytes(
     l: &Layout,

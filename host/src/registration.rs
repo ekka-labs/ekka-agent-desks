@@ -227,11 +227,7 @@ pub fn finish(launchd: &dyn Launchd, pending: &RestartPending, wait: std::time::
     let deadline = std::time::Instant::now() + wait;
     loop {
         let now = launchd.state();
-        let done = if pending.stops() {
-            !now.loaded && !now.running
-        } else {
-            now.running && now.pid.is_some() && (now.pid != before.pid || !before.running)
-        };
+        let done = if pending.stops() { !now.loaded && !now.running } else { restarted(&before, &now) };
         if done {
             return Ok(true);
         }
@@ -240,6 +236,12 @@ pub fn finish(launchd: &dyn Launchd, pending: &RestartPending, wait: std::time::
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
+}
+
+/// Whether a service runs a process started since `before` was read: it runs, and under another process id than
+/// before, or it did not run before. A process that was already running proves nothing about a restart.
+pub fn restarted(before: &crate::platform::os::ServiceState, now: &crate::platform::os::ServiceState) -> bool {
+    now.running && now.pid.is_some() && (now.pid != before.pid || !before.running)
 }
 
 /// What the developer's side does with the gateway's LaunchAgent after the root step.

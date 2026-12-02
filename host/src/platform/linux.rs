@@ -120,6 +120,10 @@ impl Layout {
     pub fn enclave_executor_record(&self) -> PathBuf {
         self.run_dir().join("enclave-executor.sha256")
     }
+    /// The digest of what the backend adapter was last started on (`adapter::started_digest`), recorded by install.
+    pub fn adapter_started_record(&self) -> PathBuf {
+        self.run_dir().join("adapter-started.sha256")
+    }
     pub fn backend_socket_dir(&self) -> PathBuf {
         self.run_dir().join("backend")
     }

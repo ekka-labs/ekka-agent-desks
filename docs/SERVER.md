@@ -15,13 +15,6 @@ the server.
 **Who follows this guide:** an administrator with SSH and sudo access to the server, who is an owner or administrator
 of an EKKA organization.
 
-## Before the first Linux release
-
-The commands below need two releases that are not published yet: `ekka-desk-host` for Linux, and EKKA's backend
-adapter for Linux. Until both are published, the Linux install is for EKKA's own testing, with local builds
-(`--env dev --local-build <dir>`, see [host/README.md](../host/README.md#a-local-build-dev-only)). This page will not
-change when they are published, except for the version number.
-
 ## 1. Choose the machine
 
 **Why:** each working agent needs memory, and the machine runs the agents of your company, so it should do nothing else.
@@ -94,7 +87,8 @@ It does this, in order:
    no browser, so it prints a link and a code to open on any computer; with `--admin-email` it mails a sign-in link to
    that address instead.
 7. As the `ekka` user, it enrolls the Enclave in your organization, registers the gateway with EKKA, sets the gateway
-   up, and makes the `desks` agent, its two desk administration plans, its grants, its connection and the first desk.
+   up, and makes the `desks` agent, its two desk administration plans, its grants and its connection. It makes no
+   desk: each desk comes from a desk file, made with `ekka desk create -f <file> <kind> --name <name>`.
 8. Signs you out of the Enclave's home. The Enclave keeps only its own identity.
 
 If a step must wait, install says so. Run the same command again: it carries on from where it stopped.

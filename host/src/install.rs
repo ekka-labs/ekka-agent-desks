@@ -25,7 +25,7 @@ use crate::local_build::{self, LocalBuild};
 use crate::meter;
 use crate::platform::os::{self, Layout, ServiceInputs, LABEL_BACKEND, LABEL_ENCLAVE, LABEL_GATEWAY};
 use crate::records::Resources;
-use crate::registration::{finish, gateway_action, GatewayAction, Launchd, Registration, RestartPending};
+use crate::registration::{finish, gateway_action, restarted, GatewayAction, Launchd, Registration, RestartPending};
 use crate::release::{self, Pins};
 use crate::runtime::docker::Docker;
 use crate::tls;
@@ -775,7 +775,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         // The Enclave reads enclave.env only when it starts: a running one whose executor settings changed since
         // (setup wrote a new gateway, say) is restarted, or it would keep working with the old ones.
         let record = l.enclave_executor_record();
-        let started_with = read_executor_record(&record);
+        let started_with = read_digest_record(&record);
         let now = executor.as_ref().map(|e| e.digest.as_str());
         let state = os::service_state(user.uid, LABEL_ENCLAVE);
         match enclave_action(&state, changed[LABEL_ENCLAVE], started_with.as_deref(), now) {
@@ -791,7 +791,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         let answers = wait_for_interceptor(&l.interceptor_socket(), Duration::from_secs(60));
         // Recorded only once the Enclave answers: one that did not start is restarted by the next install.
         if let Some(now) = now.filter(|n| answers && started_with.as_deref() != Some(*n)) {
-            if let Err(e) = write_executor_record(&record, now) {
+            if let Err(e) = write_digest_record(&record, now, 0o600) {
                 out.pending.push(format!(
                     "the Enclave's executor record: writing {}: {e}; the next install restarts the Enclave again",
                     record.display()
@@ -808,10 +808,13 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             let state = os::service_state(user.uid, LABEL_GATEWAY);
             match gateway_action(true, &state, changed[LABEL_GATEWAY], pending.is_some()) {
                 GatewayAction::Start => {
-                    os::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), changed[LABEL_GATEWAY])?;
+                    // Starting leaves a running process as it is. One running on the old trust (on a server, running
+                    // though not enabled at boot) is restarted, and the marker clears only for a new process.
+                    let restart = start_restarts(changed[LABEL_GATEWAY], pending.is_some(), &state);
+                    os::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), restart)?;
                     if pending.is_some()
                         && wait_for("the gateway", Duration::from_secs(30), |_| {
-                            os::service_state(user.uid, LABEL_GATEWAY).running
+                            restarted(&state, &os::service_state(user.uid, LABEL_GATEWAY))
                         })
                     {
                         let p = pending.take().expect("checked just above");
@@ -845,8 +848,40 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             if wait_for("the gateway", Duration::from_secs(60), |_| tls::probe(addr, tls::GATEWAY_DNS, &ca).is_ok()) {
                 say("the gateway answers with verified TLS on 127.0.0.1");
                 if plan.adapter.is_some() {
-                    let again = changed[LABEL_BACKEND] || adapter_config_changed;
+                    // The adapter reads its service file, configuration and release only when it starts. One running
+                    // on others is restarted, whether they changed now or in an install that stopped before it
+                    // restarted the adapter. What it started on is recorded only once a new process answers, so one
+                    // that did not is restarted by the next install.
+                    let record = l.adapter_started_record();
+                    let now = adapter::started_digest(&l);
+                    let started_on = read_digest_record(&record);
+                    let before = os::service_state(user.uid, LABEL_BACKEND);
+                    let again = adapter_again(
+                        changed[LABEL_BACKEND] || adapter_config_changed,
+                        started_on.as_deref(),
+                        now.as_deref(),
+                    );
                     os::bootstrap(user.uid, LABEL_BACKEND, &l.plist(LABEL_BACKEND), again)?;
+                    let answers = wait_for("the backend adapter", Duration::from_secs(60), |remaining| {
+                        (!again || restarted(&before, &os::service_state(user.uid, LABEL_BACKEND)))
+                            && crate::status::socket_answers(&l.adapter_socket(), remaining).is_ok()
+                    });
+                    if !answers {
+                        out.pending.push(format!(
+                            "the backend adapter did not answer on {}; see {}. The next install restarts it",
+                            l.adapter_socket().display(),
+                            l.logs().join("backend.log").display()
+                        ));
+                    } else if let Some(now) = now.filter(|n| started_on.as_deref() != Some(n.as_str())) {
+                        // Readable by the Enclave's user, whose status compares it (`adapter_current`): a digest only.
+                        if let Err(e) = write_digest_record(&record, &now, 0o644) {
+                            out.pending.push(format!(
+                                "the adapter's start record: writing {}: {e}; the next install restarts the adapter \
+                                 again",
+                                record.display()
+                            ));
+                        }
+                    }
                 }
             } else {
                 out.pending.push(format!("the gateway did not answer; see {}", l.logs().join("gateway.log").display()));
@@ -948,16 +983,32 @@ fn enclave_action(
     }
 }
 
-/// The recorded digest, or `None` when there is none or it is not a digest.
-fn read_executor_record(path: &Path) -> Option<String> {
+/// Whether starting a service restarts it: its unit file changed, or a restart is pending for a process that runs
+/// now. Starting leaves a running process as it is, and it keeps what it read when it started (on a server, one
+/// running though not enabled at boot is started, `ServiceState::kept`).
+fn start_restarts(unit_changed: bool, restart_pending: bool, state: &os::ServiceState) -> bool {
+    unit_changed || (restart_pending && state.running)
+}
+
+/// Whether the adapter is (re)started: its unit or configuration changed in this install, or what it last started on
+/// (`started_on`, recorded once a new adapter answered) is not what is there now (`adapter::started_digest`). The
+/// second covers an install that wrote the new files and stopped before it restarted the adapter. With no record it
+/// is restarted once: what it read is unknown.
+fn adapter_again(changed: bool, started_on: Option<&str>, now: Option<&str>) -> bool {
+    changed || started_on.is_none() || started_on != now
+}
+
+/// The digest a service was last started on (the Enclave's executor settings, the adapter's files), or `None`
+/// when there is none or it is not a digest.
+pub(crate) fn read_digest_record(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let d = text.trim();
     crate::util::is_sha256_hex(d).then(|| d.to_string())
 }
 
-/// Writes the record whole: a new file beside it, 0600, renamed over it, so a link in its place is replaced rather
+/// Writes the record whole: a new file beside it, with `mode`, renamed over it, so a link in its place is replaced rather
 /// than followed.
-fn write_executor_record(path: &Path, digest: &str) -> std::io::Result<()> {
+pub(crate) fn write_digest_record(path: &Path, digest: &str, mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("sha256.new");
@@ -965,7 +1016,7 @@ fn write_executor_record(path: &Path, digest: &str) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
     f.write_all(format!("{digest}\n").as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)
@@ -1038,6 +1089,36 @@ mod tests {
         }
     }
 
+    /// A restart pending for a gateway that runs, though not enabled at boot, restarts it: starting alone leaves the
+    /// process running on the old trust. The marker then clears only for a new process: seeing the old one still run
+    /// is no restart.
+    #[test]
+    fn a_pending_restart_of_a_running_gateway_restarts_it_and_its_old_process_is_no_restart() {
+        let running_not_enabled = svc(false, true);
+        assert_eq!(gateway_action(true, &running_not_enabled, false, true), GatewayAction::Start);
+        assert!(start_restarts(false, true, &running_not_enabled), "pending and running: restarted");
+        assert!(!start_restarts(false, false, &running_not_enabled), "nothing pending: left as it is");
+        assert!(!start_restarts(false, true, &svc(false, false)), "not running: the start is the restart");
+        assert!(start_restarts(true, false, &svc(true, true)), "its unit changed");
+
+        assert!(!restarted(&running_not_enabled, &running_not_enabled.clone()), "the same process");
+        let new_process = os::ServiceState { pid: Some(8), ..running_not_enabled.clone() };
+        assert!(restarted(&running_not_enabled, &new_process));
+        assert!(restarted(&svc(false, false), &svc(true, true)), "it was not running: any process is new");
+        assert!(!restarted(&svc(false, false), &svc(true, false)), "not running yet");
+    }
+
+    /// The adapter is restarted whenever what it started on is not what is there now, also by an install that
+    /// changed nothing: an earlier one may have written its new configuration and stopped before restarting it.
+    #[test]
+    fn an_adapter_started_on_older_files_is_restarted_by_an_install_that_changed_nothing() {
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        assert!(adapter_again(false, Some(&old), Some(&new)), "an earlier install wrote the files, then stopped");
+        assert!(adapter_again(false, None, Some(&new)), "no record: restarted once");
+        assert!(!adapter_again(false, Some(&new), Some(&new)), "started on what is there");
+        assert!(adapter_again(true, Some(&new), Some(&new)), "changed now");
+    }
+
     /// A service as the service manager reports it, neither failed.
     fn svc(loaded: bool, running: bool) -> os::ServiceState {
         os::ServiceState { loaded, running, pid: running.then_some(7), failed: false }
@@ -1047,10 +1128,10 @@ mod tests {
     fn the_executor_record_round_trips_and_a_bad_one_is_no_record() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("enclave-executor.sha256");
-        assert_eq!(read_executor_record(&p), None);
+        assert_eq!(read_digest_record(&p), None);
         let d = "c".repeat(64);
-        write_executor_record(&p, &d).unwrap();
-        assert_eq!(read_executor_record(&p).as_deref(), Some(d.as_str()));
+        write_digest_record(&p, &d, 0o600).unwrap();
+        assert_eq!(read_digest_record(&p).as_deref(), Some(d.as_str()));
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         // A link in its place is replaced, never written through.
@@ -1058,11 +1139,11 @@ mod tests {
         std::fs::write(&elsewhere, "keep").unwrap();
         std::fs::remove_file(&p).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &p).unwrap();
-        write_executor_record(&p, &d).unwrap();
+        write_digest_record(&p, &d, 0o600).unwrap();
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep");
         assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_file());
         std::fs::write(&p, "not a digest\n").unwrap();
-        assert_eq!(read_executor_record(&p), None);
+        assert_eq!(read_digest_record(&p), None);
     }
 
     #[test]

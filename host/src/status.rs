@@ -696,6 +696,20 @@ fn doctor_from(l: &Layout, pins: &Pins, s: Status, server: bool) -> Doctor {
     Doctor { schema: DOCTOR_SCHEMA, host_version: env!("CARGO_PKG_VERSION"), ok, local_build, desk_limits, checks }
 }
 
+/// Whether the running adapter started on its service file, configuration and release as they are now. It reads them
+/// only when it starts, so an answering socket alone says nothing about which ones it runs on. Install records them
+/// once a new adapter answers (`adapter::started_digest`).
+pub(crate) fn adapter_current(l: &Layout) -> std::result::Result<(), String> {
+    let now = crate::adapter::started_digest(l)
+        .ok_or("cannot read the adapter's service file, its configuration or the current release")?;
+    match crate::install::read_digest_record(&l.adapter_started_record()) {
+        Some(started) if started == now => Ok(()),
+        _ => Err("the adapter has not been restarted since its service file, configuration or release changed. Run \
+                  install again: it restarts the adapter"
+            .into()),
+    }
+}
+
 fn live_checks(l: &Layout, adapter: bool, server: bool, groups: Option<(u32, u32)>) -> Vec<Check> {
     let mut checks = Vec::new();
     // The interceptor's socket is shared with the gateway's group on a Linux server (0660); every other is 0600.
@@ -713,6 +727,7 @@ fn live_checks(l: &Layout, adapter: bool, server: bool, groups: Option<(u32, u32
             let metadata = check_socket(id, &path, l.uid, groups.map(|g| g.1), 0o600);
             checks.push(if metadata.ok { from(id, socket_answers(&path, Duration::from_secs(1))) } else { metadata });
         }
+        checks.push(from("adapter_current", adapter_current(l)));
     }
     let gw = SocketAddr::from((GATEWAY_IP, GATEWAY_PORT));
     let ca = std::fs::read(l.tls_dir().join(CA_CERT))
@@ -853,6 +868,42 @@ mod tests {
         assert!(server_listeners(None).is_err());
     }
 
+    /// The adapter reads its unit file, configuration and release only when it starts. Status calls it current only
+    /// while install's record of what it last started on matches them, so an answering socket alone is not enough.
+    #[test]
+    fn an_adapter_is_current_only_while_it_runs_on_its_files_as_they_are() {
+        let mut r = apply_tests::rig();
+        apply_tests::with_adapter(&mut r, "0.3.0");
+        root_apply(&r.plan, &r.layout, apply_tests::owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let l = &r.layout;
+        let unit = l.plist(LABEL_BACKEND);
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(&unit, "the adapter's unit").unwrap();
+        std::fs::create_dir_all(l.run_dir()).unwrap();
+        assert!(adapter_current(l).unwrap_err().contains("Run install again"), "no record yet");
+        let started_on = crate::adapter::started_digest(l).unwrap();
+        crate::install::write_digest_record(&l.adapter_started_record(), &started_on, 0o644).unwrap();
+        assert_eq!(adapter_current(l), Ok(()));
+
+        // An install wrote a new configuration (a desk-pass sign-in, say), then stopped before restarting it.
+        let config = std::fs::read(l.adapter_config()).unwrap();
+        std::fs::write(l.adapter_config(), [&config[..], b" "].concat()).unwrap();
+        assert!(adapter_current(l).is_err(), "a new configuration");
+        std::fs::write(l.adapter_config(), &config).unwrap();
+        assert_eq!(adapter_current(l), Ok(()));
+        std::fs::write(&unit, "the adapter's new unit").unwrap();
+        assert!(adapter_current(l).is_err(), "a new unit file");
+        std::fs::write(&unit, "the adapter's unit").unwrap();
+        let current = l.opt().join("current");
+        let release = std::fs::read_link(&current).unwrap();
+        std::fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink("releases/another", &current).unwrap();
+        assert!(adapter_current(l).is_err(), "a new release");
+        std::fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(&release, &current).unwrap();
+        assert_eq!(adapter_current(l), Ok(()));
+    }
+
     #[test]
     fn server_commands_share_all_required_findings_even_without_an_adapter_pin() {
         let mut r = apply_tests::rig();
@@ -868,6 +919,7 @@ mod tests {
             "services",
             "adapter_socket",
             "claim_socket",
+            "adapter_current",
             "interceptor_socket",
             "gateway_tls",
             "gateway_tls_ip",
