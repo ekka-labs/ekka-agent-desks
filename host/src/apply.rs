@@ -2224,11 +2224,15 @@ pub(crate) mod tests {
         let mut r = rig();
         // What install stages on a Mac is the developer's own file, which is all root reads (`open_staged`): the
         // gateway, staged as the developer in a folder of theirs, not in root's temporary folder.
+        // Modes set, not left to sudo's umask; the file is given to the developer before its folder, so no chown
+        // runs in a folder the developer already controls.
         let stage = dir.path().join("stage");
         std::fs::create_dir(&stage).unwrap();
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
         let staged = stage.join("openshell-gateway");
         std::fs::write(&staged, fake_program()).unwrap();
-        for p in [&stage, &staged] {
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for p in [&staged, &stage] {
             std::os::unix::fs::chown(p, Some(dev.uid), Some(dev.gid)).unwrap();
         }
         r.plan.gateway_staged = staged;
