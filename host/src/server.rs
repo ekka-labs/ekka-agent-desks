@@ -550,7 +550,7 @@ mod tests {
         assert!(!alone.exists(), "a folder holding only install's files goes: {done:?}");
     }
 
-    /// The shapes `ekka` really prints (0.6.24): `org list --json` names each organization's id, slug and whether
+    /// The shapes `ekka` really prints (0.6.25 on): `org list --json` names each organization's id, slug and whether
     /// it is active; `whoami --json` names the signed-in address as `signed_in_as` and in its live answer.
     #[test]
     fn the_org_is_found_by_its_id_and_the_admin_by_whoamis_own_fields() {

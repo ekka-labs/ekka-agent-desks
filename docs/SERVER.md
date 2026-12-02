@@ -71,7 +71,9 @@ checked by sha256 against `local-build.json` instead.
 
 **Why:** one command sets up the whole server, and running it again changes only what differs.
 
-Find your organization's id on any computer with `ekka login`, then `ekka org list --json` (its `org_id`). Then:
+Find your organization's id on any computer with `ekka` 0.6.25 or later (`ekka --version` says which you have):
+`ekka login`, then `ekka org list --json`, and take your organization's `org_id`. An older `ekka` does not print
+`org_id`. Then:
 
 ```sh
 sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host install --env prod --org <organization id> \
@@ -96,7 +98,9 @@ It does this, in order:
 8. Signs you out of the Enclave's home. The Enclave keeps only its own identity.
 
 If a step must wait, install says so. Run the same command again: it carries on from where it stopped.
-`--no-setup` stops after the machine part (steps 1 to 5).
+`--no-setup` stops after the machine part (steps 1 to 5). On a server that is not set up yet, no service starts in
+step 5: the Enclave waits to be enrolled, the gateway to be registered and the adapter for its configuration, all in
+step 7. Install then exits saying what waits; run the same command without `--no-setup` to finish.
 
 A server's Enclave, gateway and `desks` agent are production class. EKKA sends production work only to production
 Enclaves, and development work only to development ones.

@@ -334,9 +334,12 @@ impl RootPlan {
         }
         if let Some(lb) = &self.local_build {
             lb.check(&self.want.env)?;
-            let local = lb.ekka_backend.as_ref().map(|p| Path::new(&p.path));
-            if self.adapter_staged.is_some() && self.adapter_staged.as_deref() != local {
-                return Err(refused("the plan stages another adapter than its local build names"));
+            // A local build's adapter stands in for the pinned one: the plan stages exactly it. A local build that
+            // names none leaves the pinned release's, staged and checked against its pin like any release.
+            if let (Some(local), Some(staged)) = (&lb.ekka_backend, &self.adapter_staged) {
+                if staged != Path::new(&local.path) {
+                    return Err(refused("the plan stages another adapter than its local build names"));
+                }
             }
         }
         if let Some(a) = &self.adapter {
@@ -1346,6 +1349,37 @@ pub(crate) mod tests {
         root_apply(&release_plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
         assert!(!r.layout.records().join(local_build::MARKER).exists());
         assert!(!r.layout.records().join(records::IMAGE).exists());
+    }
+
+    /// A local build that names no adapter leaves the pinned release's in place: staged like any release, checked
+    /// against its pin and placed in the release named for it. One that names an adapter stands in for the pinned
+    /// one, and a plan that stages another is refused before any change.
+    #[test]
+    fn a_local_build_without_an_adapter_keeps_the_pinned_one_and_one_with_an_adapter_takes_no_other() {
+        let mut r = rig();
+        with_adapter(&mut r, "0.3.0");
+        r.plan.adapter = None;
+        r.plan.want.env = "dev".into();
+        r.plan.local_build = Some(LocalBuild {
+            ekka: None,
+            ekka_backend: None,
+            desk_image: Some(local_build::Image { image_id: format!("sha256:{}", "c".repeat(64)) }),
+        });
+        root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let pins = r.pins.with_local(r.plan.local_build.as_ref());
+        let pin = pins.adapter.as_ref().unwrap();
+        assert!(!pins.adapter_local);
+        let bin = r.layout.release_dir(&pins.release_id()).join("bin").join(&pin.binary);
+        verify_binary(pin, &std::fs::read(bin).unwrap()).unwrap();
+
+        let (mut r, _, _) = local_rig();
+        let other = r.layout.home.join("another-ekka-backend");
+        std::fs::write(&other, fake_program()).unwrap();
+        r.plan.adapter_staged = Some(std::fs::canonicalize(&other).unwrap());
+        let before = snapshot(r.dir.path());
+        let e = root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("the plan stages another adapter than its local build names"), "{e}");
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
     }
 
     /// A Mac's root step never installs an `ekka` a plan names: the plan comes from the developer's side, and root
