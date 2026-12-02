@@ -728,7 +728,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         let launchd = GatewayLaunchd { uid: user.uid, plist: l.plist(LABEL_GATEWAY) };
         let stop = RestartPending::new(true, String::new());
         let state = os::service_state(user.uid, LABEL_GATEWAY);
-        if state.loaded || state.running || pending.is_some() {
+        if gateway_action(false, &state, false, false) == GatewayAction::Unload || pending.is_some() {
             if finish(&launchd, &stop, Duration::from_secs(30))? {
                 out.changes.push("stopped the gateway: it has no registration for this installation".into());
                 if let Some(p) = pending.take() {
