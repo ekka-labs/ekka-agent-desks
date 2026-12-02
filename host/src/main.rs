@@ -63,8 +63,9 @@ programs an EKKA server runs: no shell script, no Python, no Compose.
       with --admin-email a sign-in link mailed to that address), enrolls the Enclave, registers the gateway with
       Govern, sets it up, and makes the desks agent, its plans, grants and connection; then signs you out of that
       account. Desks come from desk files: make each one with `ekka desk create -f`. You must be an owner or
-      admin of the organization (`ekka org list --json` shows its org_id). Run it again any time: it changes
-      only what differs. --no-setup stops after the machine part. --no-docker-install requires an existing Engine.
+      admin of the organization (`ekka org list --json` from ekka 0.6.25 shows its org_id). Run it again any time:
+      it changes only what differs. --no-setup stops after the machine part. --no-docker-install requires an
+      existing Engine.
       --local-build <dir> (--env dev only) installs the builds <dir>/local-build.json names, by their sha256.
 
   Who may read the desks is Govern's: an owner or admin runs `ekka desk access add <email>` (or `remove`), on

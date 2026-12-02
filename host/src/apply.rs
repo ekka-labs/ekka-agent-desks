@@ -323,6 +323,29 @@ impl RootPlan {
                 "the root plan names an ekka to install; on a Mac root installs none. Nothing was changed",
             ));
         }
+        // A Mac's root step reads a local build as the developer who ran sudo (`Owners::dev`), never as an owner the
+        // plan names: another account's program, read as root, would be published in the release for everyone.
+        if cfg!(target_os = "macos") && self.local_owner.is_some() {
+            return Err(refused(
+                "the root plan names whose local build files to read; on a Mac they are the developer's. Nothing was \
+                 changed",
+            ));
+        }
+        // The release is named for every program it pins (`Pins::release_id`), and status checks each one there:
+        // the plan stages the adapter exactly when one is pinned, so root never makes a release without it.
+        match (&pins.adapter, &self.adapter_staged) {
+            (Some(_), None) => {
+                return Err(refused(
+                    "this release pins a backend adapter, but the plan stages none; the root step changed nothing",
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(refused(
+                    "the plan stages a backend adapter, but this release pins none; the root step changed nothing",
+                ))
+            }
+            _ => {}
+        }
         self.want.check()?;
         if let Some(r) = &self.resources {
             if self.want.profile == crate::binding::DEVELOPER_PROFILE {
@@ -334,9 +357,12 @@ impl RootPlan {
         }
         if let Some(lb) = &self.local_build {
             lb.check(&self.want.env)?;
-            let local = lb.ekka_backend.as_ref().map(|p| Path::new(&p.path));
-            if self.adapter_staged.is_some() && self.adapter_staged.as_deref() != local {
-                return Err(refused("the plan stages another adapter than its local build names"));
+            // A local build's adapter stands in for the pinned one: the plan stages exactly it. A local build that
+            // names none leaves the pinned release's, staged and checked against its pin like any release.
+            if let (Some(local), Some(staged)) = (&lb.ekka_backend, &self.adapter_staged) {
+                if staged != Path::new(&local.path) {
+                    return Err(refused("the plan stages another adapter than its local build names"));
+                }
             }
         }
         if let Some(a) = &self.adapter {
@@ -398,7 +424,7 @@ fn program(
         Some(b) => b.to_vec(),
         // What the developer staged: opened one folder at a time from `/`, never through a link anywhere on the way,
         // each folder root's or theirs; read once from that one handle, and these bytes are hashed and installed.
-        None => fsx::read_regular(fsx::open_owned_path(staged, owners.dev.uid)?, &pin.binary, MAX_PROGRAM)?,
+        None => fsx::read_regular(open_staged(staged, owners.dev.uid)?, &pin.binary, MAX_PROGRAM)?,
     };
     verify_binary(pin, &bytes)?;
     ctx.file(bin, bin_path, &pin.binary, &bytes, 0o755, root)
@@ -504,11 +530,30 @@ fn legacy_bindings(l: &Layout, root: u32) -> Result<Vec<Binding>> {
     Ok(out)
 }
 
+/// A program the developer's side staged, opened for root to read: one folder at a time from `/`, never through a
+/// link, each folder root's or theirs (`fsx::open_owned_path`). On a Mac the root plan names the path, so the file
+/// itself must be the developer's own: root never reads, hashes or publishes for them a file only root may read.
+/// A Linux server's install runs as root, and its staged files are root's.
+fn open_staged(path: &Path, dev_uid: u32) -> Result<OwnedFd> {
+    let fd = fsx::open_owned_path(path, dev_uid)?;
+    if cfg!(target_os = "macos") {
+        let st = rustix::fs::fstat(&fd).map_err(|e| errno(format!("reading {}", path.display()), e))?;
+        if st.st_uid != dev_uid {
+            return Err(refused(format!(
+                "{} is uid {}, not the developer's: on a Mac root reads only the developer's own staged programs",
+                path.display(),
+                st.st_uid
+            )));
+        }
+    }
+    Ok(fd)
+}
+
 /// A developer's local adapter build (dev only), read one folder at a time from `/` (no link, each folder root's or
 /// theirs, a regular file, at most 256 MiB) and hashed here against the manifest's sha256: any difference is
 /// refused, before anything changes. The bytes read are the ones installed.
 fn local_adapter(pin: &Pinned, staged: &Path, dev_uid: u32) -> Result<Vec<u8>> {
-    let fd = fsx::open_owned_path(staged, dev_uid)?;
+    let fd = open_staged(staged, dev_uid)?;
     let bytes = fsx::read_regular(fd, &pin.binary, MAX_PROGRAM)?;
     verify_binary(pin, &bytes).map_err(|e| {
         refused(format!("the local build's adapter {}: {}; nothing was changed", staged.display(), e.reason))
@@ -566,6 +611,13 @@ pub fn root_apply(
         }
         _ => None,
     };
+    // On a Mac, each staged program is the developer's own file (`open_staged`): checked here, before anything
+    // changes, and again when root reads it.
+    if cfg!(target_os = "macos") {
+        for p in [Some(&plan.gateway_staged), plan.adapter_staged.as_ref()].into_iter().flatten() {
+            open_staged(p, dev.uid)?;
+        }
+    }
     let top = &l.top;
 
     // One installation per Mac: the machine-wide binding names the organization, the developer's uid and the
@@ -817,9 +869,9 @@ pub fn root_apply(
         ctx.remove(tls.as_ref(), &tls_path, ROTATING)?;
     }
 
-    // The gateway's and the adapter's configuration: root's, from computed values only. The issuer is Govern's
-    // for this environment and organization; the audience and roles claim follow the registered gateway's id,
-    // and only a registration that is this installation's is used. Without one, the gateway's trust
+    // The gateway's and the adapter's configuration: root's. The gateway's is from computed values only. The
+    // issuer is Govern's for this environment and organization; the audience and roles claim follow the registered
+    // gateway's id, and only a registration that is this installation's is used. Without one, the gateway's trust
     // configuration is removed, so an old one is never left in place.
     match plan.registration.as_ref().map(|r| r.verify(&binding).map(|oidc| (r, oidc))) {
         Some(Ok((r, oidc))) => {
@@ -845,6 +897,10 @@ pub fn root_apply(
         let marker = registration::RestartPending::new(stop, trust_after);
         ctx.file(run.as_ref(), &l.run_dir(), registration::RESTART_PENDING, &marker.bytes(), 0o644, root)?;
     }
+    // The adapter's also takes two values from the plan: the enrolled Enclave's node id and Govern's gate-token
+    // keys, which install reads and fetches. Root checks their form only (the keys in `RootPlan::check`, the node
+    // id in `adapter::config_bytes`). On a Mac they come from the developer's side, and the adapter runs as that
+    // developer, with the developer's own key.
     if let Some(inputs) = &plan.adapter {
         let issuer = identity::issuer(&binding.env, &binding.org)?;
         // The desk-pass sign-in only when this installation's registration names this key and the pinned adapter
@@ -889,7 +945,8 @@ pub fn root_apply(
         release: &release,
         openshell_version: &pins.openshell_version,
         gateway: &pins.gateway,
-        adapter: pins.adapter.as_ref().filter(|_| plan.adapter_staged.is_some()),
+        // Staged exactly when pinned (`RootPlan::check`), so placed in `bin` above.
+        adapter: pins.adapter.as_ref(),
     };
     let mut rec = serde_json::to_vec_pretty(&record).map_err(|e| failed(e.to_string()))?;
     rec.push(b'\n');
@@ -1002,6 +1059,10 @@ pub(crate) mod tests {
         // No desk image here: the record it makes is the subject of its own cases (`pinned_desk_image`), which use
         // the embedded pin with the id Docker reports for it.
         pins.desk_image = None;
+        // No adapter either (a Linux server pins one): a plan stages one exactly when one is pinned, and the cases
+        // that have one pin and stage a stand-in (`with_adapter`).
+        pins.adapter = None;
+        pins.adapter_version = None;
         let layout = Layout { top, uid: me().uid, home };
         let plan = RootPlan {
             schema: PLAN_SCHEMA.into(),
@@ -1346,6 +1407,101 @@ pub(crate) mod tests {
         root_apply(&release_plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
         assert!(!r.layout.records().join(local_build::MARKER).exists());
         assert!(!r.layout.records().join(records::IMAGE).exists());
+    }
+
+    /// A local build that names no adapter leaves the pinned release's in place: staged like any release, checked
+    /// against its pin and placed in the release named for it. One that names an adapter stands in for the pinned
+    /// one, and a plan that stages another is refused before any change.
+    #[test]
+    fn a_local_build_without_an_adapter_keeps_the_pinned_one_and_one_with_an_adapter_takes_no_other() {
+        let mut r = rig();
+        with_adapter(&mut r, "0.3.0");
+        r.plan.adapter = None;
+        r.plan.want.env = "dev".into();
+        r.plan.local_build = Some(LocalBuild {
+            ekka: None,
+            ekka_backend: None,
+            desk_image: Some(local_build::Image { image_id: format!("sha256:{}", "c".repeat(64)) }),
+        });
+        root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let pins = r.pins.with_local(r.plan.local_build.as_ref());
+        let pin = pins.adapter.as_ref().unwrap();
+        assert!(!pins.adapter_local);
+        let bin = r.layout.release_dir(&pins.release_id()).join("bin").join(&pin.binary);
+        verify_binary(pin, &std::fs::read(bin).unwrap()).unwrap();
+
+        let (mut r, _, _) = local_rig();
+        let other = r.layout.home.join("another-ekka-backend");
+        std::fs::write(&other, fake_program()).unwrap();
+        r.plan.adapter_staged = Some(std::fs::canonicalize(&other).unwrap());
+        let before = snapshot(r.dir.path());
+        let e = root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("the plan stages another adapter than its local build names"), "{e}");
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
+    }
+
+    /// The release is named for every program it pins, and status checks each one there: root refuses, before any
+    /// change, a plan that stages no adapter while one is pinned, or one while none is.
+    #[test]
+    fn a_plan_that_drops_the_pinned_adapter_or_stages_an_unpinned_one_is_refused_before_any_change() {
+        let mut r = rig();
+        with_adapter(&mut r, "0.3.0");
+        r.plan.adapter = None;
+        let staged = r.plan.adapter_staged.take();
+        let before = snapshot(r.dir.path());
+        for mut ctx in [Ctx::check(), Ctx::apply()] {
+            let e = root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut ctx).unwrap_err();
+            assert!(e.reason.contains("pins a backend adapter, but the plan stages none"), "{e}");
+        }
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
+        r.plan.adapter_staged = staged;
+        r.pins.adapter = None;
+        let e = root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("stages a backend adapter, but this release pins none"), "{e}");
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
+    }
+
+    /// A Mac's root step reads a local build as the developer who ran sudo, never as an owner the plan names: the
+    /// plan comes from the developer's side, and another account's program read as root would be published 0755.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_root_step_refuses_a_plan_that_names_whose_files_to_read() {
+        let (r, _, _) = local_rig();
+        let mut plan = r.plan.clone();
+        plan.local_owner = Some(me().uid);
+        let back: RootPlan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        let before = snapshot(r.dir.path());
+        let e = root_apply(&back, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("on a Mac they are the developer's"), "{e}");
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
+    }
+
+    /// On a Mac the root plan names the files root reads. A staged program that is not the developer's own file
+    /// (here the system's /bin/ls, root's) is refused before root reads it, hashes it or changes anything, even
+    /// when a local build names its exact sha256.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_root_step_reads_only_the_developers_own_staged_files() {
+        let r = rig();
+        let mut plan = r.plan.clone();
+        plan.gateway_staged = PathBuf::from("/bin/ls");
+        let before = snapshot(r.dir.path());
+        for mut ctx in [Ctx::check(), Ctx::apply()] {
+            let e = root_apply(&plan, &r.layout, owners(), &r.pins, &r.roots, &mut ctx).unwrap_err();
+            assert!(e.reason.contains("/bin/ls is uid 0, not the developer's"), "{e}");
+            assert!(!e.reason.contains("hashes to"), "nothing of it is read: {e}");
+        }
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
+
+        let (mut r, _, _) = local_rig();
+        let ls = std::fs::read("/bin/ls").unwrap();
+        r.plan.local_build.as_mut().unwrap().ekka_backend =
+            Some(local_build::Program { path: "/bin/ls".into(), sha256: crate::util::sha256_hex(&ls) });
+        r.plan.adapter_staged = Some(PathBuf::from("/bin/ls"));
+        let before = snapshot(r.dir.path());
+        let e = root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("/bin/ls is uid 0, not the developer's"), "{e}");
+        assert_eq!(snapshot(r.dir.path()), before, "refused before any change");
     }
 
     /// A Mac's root step never installs an `ekka` a plan names: the plan comes from the developer's side, and root
@@ -2066,6 +2222,20 @@ pub(crate) mod tests {
         let dir = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut r = rig();
+        // What install stages on a Mac is the developer's own file, which is all root reads (`open_staged`): the
+        // gateway, staged as the developer in a folder of theirs, not in root's temporary folder.
+        // Modes set, not left to sudo's umask; the file is given to the developer before its folder, so no chown
+        // runs in a folder the developer already controls.
+        let stage = dir.path().join("stage");
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&stage).unwrap();
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let staged = stage.join("openshell-gateway");
+        std::fs::write(&staged, fake_program()).unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for p in [&staged, &stage] {
+            std::os::unix::fs::chown(p, Some(dev.uid), Some(dev.gid)).unwrap();
+        }
+        r.plan.gateway_staged = staged;
         let top = dir.path().join("root");
         std::fs::create_dir(&top).unwrap();
         std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o755)).unwrap();

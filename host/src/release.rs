@@ -548,14 +548,25 @@ pub fn stage_bytes(name: &str, bytes: &[u8], staging: &Path) -> Result<PathBuf> 
     Ok(path)
 }
 
+/// Whether `path` is a regular file of `uid`'s, not a link: the only staged file root reads on a Mac
+/// (`apply::open_staged`).
+fn own_regular_file(path: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.uid() == uid)
+}
+
 /// Downloads, verifies and stages one program in the developer's cache folder `staging` (0700), as the
-/// developer. A program already staged that still verifies is used again without a download.
+/// developer. A program already staged that still verifies is used again without a download: as it is while it
+/// is this user's own file, or else staged afresh from those same checked bytes.
 pub fn stage(pin: &Pinned, staging: &Path) -> Result<PathBuf> {
     staging_dir(staging)?;
     let path = staging.join(&pin.binary);
     if let Ok(have) = std::fs::read(&path) {
         if verify_binary(pin, &have).is_ok() {
-            return Ok(path);
+            if own_regular_file(&path, rustix::process::geteuid().as_raw()) {
+                return Ok(path);
+            }
+            return stage_bytes(&pin.binary, &have, staging);
         }
     }
     let checksums = crate::net::get(&pin.checksums_url, MAX_CHECKSUMS)?;
@@ -641,6 +652,37 @@ pub(crate) mod tests {
         let mut b = native_header();
         b.extend_from_slice(b"the rest of a program");
         b
+    }
+
+    /// A staged program is used again only while it is this user's own regular file, which is all root reads on a
+    /// Mac (`apply::open_staged`). A link to a checked copy, or a copy another account left, is staged afresh from
+    /// the same checked bytes, with no download.
+    #[test]
+    fn a_staged_program_is_used_again_only_as_this_users_own_file() {
+        let t = tempfile::tempdir().unwrap();
+        let staging = t.path().join("stage");
+        let mut program = native_header();
+        program.extend_from_slice(b" a staged program");
+        let mut pin = pin_for(&program, b"an archive");
+        // Nothing here may download: an address nothing answers on, should anything try.
+        pin.archive_url = "https://127.0.0.1:9/a.tar.gz".into();
+        pin.checksums_url = "https://127.0.0.1:9/sums.txt".into();
+        staging_dir(&staging).unwrap();
+        let elsewhere = t.path().join("elsewhere");
+        std::fs::write(&elsewhere, &program).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, staging.join(&pin.binary)).unwrap();
+        let path = stage(&pin, &staging).unwrap();
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_file(), "a copy of its own, not the link");
+        assert_eq!(std::fs::read(&path).unwrap(), program);
+        let me = rustix::process::geteuid().as_raw();
+        assert!(own_regular_file(&path, me));
+        assert!(!own_regular_file(&path, me + 1), "another account's copy is not used again");
+        assert!(!own_regular_file(&elsewhere.with_extension("missing"), me));
+        let first = std::fs::metadata(&path).unwrap();
+        assert_eq!(stage(&pin, &staging).unwrap(), path);
+        let again = std::fs::metadata(&path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!((first.dev(), first.ino()), (again.dev(), again.ino()), "its own copy is used again, not rewritten");
     }
 
     #[test]

@@ -178,7 +178,9 @@ fn check_binding(l: &Layout) -> (Check, Option<Binding>) {
     }
 }
 
-fn check_release(l: &Layout, pins: &Pins) -> Check {
+/// The current release: this host's, root's, with every program it is named for (`Pins::release_id`) in its `bin`,
+/// each matching its pin.
+fn check_release(l: &Layout, pins: &Pins, root: u32) -> Check {
     let want = format!("releases/{}", pins.release_id());
     // A Linux server's release also names its `ekka` (`<release>-<ekka sha256 prefix>`).
     let release = match std::fs::read_link(l.opt().join("current")) {
@@ -189,14 +191,14 @@ fn check_release(l: &Layout, pins: &Pins) -> Check {
         Ok(t) => return fail("release", format!("current is {}, not {want}", t.display())),
         Err(_) => return fail("release", "no current release"),
     };
-    if let Err(e) = expect(&l.opt(), 0, 0o755) {
+    if let Err(e) = expect(&l.opt(), root, 0o755) {
         return fail("release", e);
     }
     let mut programs = vec![&pins.gateway];
     programs.extend(pins.adapter.as_ref());
     for p in programs {
         let path = l.release_dir(&release).join("bin").join(&p.binary);
-        if let Err(e) = expect(&path, 0, 0o755) {
+        if let Err(e) = expect(&path, root, 0o755) {
             return fail("release", e);
         }
         match std::fs::read(&path) {
@@ -554,7 +556,7 @@ fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server
     let pins = &pins.with_local(local.as_ref());
     if binding.is_some() {
         checks.extend([
-            check_release(l, pins),
+            check_release(l, pins, owners.root.uid),
             check_records(l, pins, local.as_ref(), owners.root.uid),
             check_folders(l, owners),
             check_tls(l, owners),

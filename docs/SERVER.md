@@ -71,7 +71,9 @@ checked by sha256 against `local-build.json` instead.
 
 **Why:** one command sets up the whole server, and running it again changes only what differs.
 
-Find your organization's id on any computer with `ekka login`, then `ekka org list --json` (its `org_id`). Then:
+Find your organization's id on any computer with `ekka` 0.6.25 or later (`ekka --version` says which you have):
+`ekka login`, then `ekka org list --json`, and take your organization's `org_id`. An older `ekka` does not print
+`org_id`. Then:
 
 ```sh
 sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host install --env prod --org <organization id> \
@@ -86,8 +88,8 @@ It does this, in order:
    and `ekka`. `/usr/local/bin/ekka` becomes a link to this release's `ekka`.
 3. Pulls the desk image by the digest pinned in [`deploy/pins.json`](../deploy/pins.json).
 4. Makes the installation's own certificate authority and the gateway's certificate, for `127.0.0.1` only.
-5. Writes the records EKKA's desk commands read, and starts three systemd services: `ekka-enclave`, `ekka-gateway`
-   and `ekka-backend`.
+5. Writes the records EKKA's desk commands read, and starts three systemd services, `ekka-enclave`, `ekka-gateway`
+   and `ekka-backend`, each once what it waits for is there. On a new server, that is step 7.
 6. Asks you to sign in to EKKA once, for the Enclave, as an owner or administrator of the organization. A server has
    no browser, so it prints a link and a code to open on any computer; with `--admin-email` it mails a sign-in link to
    that address instead.
@@ -96,7 +98,10 @@ It does this, in order:
 8. Signs you out of the Enclave's home. The Enclave keeps only its own identity.
 
 If a step must wait, install says so. Run the same command again: it carries on from where it stopped.
-`--no-setup` stops after the machine part (steps 1 to 5).
+`--no-setup` stops after the machine part (steps 1 to 5). On a server that is not set up yet, no service starts in
+step 5: the Enclave waits to be enrolled, the gateway to be registered and the adapter for its configuration, all in
+step 7. Install then exits with status 3, naming the first check that waits. Run the same command without
+`--no-setup` to finish.
 
 A server's Enclave, gateway and `desks` agent are production class. EKKA sends production work only to production
 Enclaves, and development work only to development ones.

@@ -156,6 +156,42 @@ fn no_pinned_image_line() -> String {
     )
 }
 
+/// The backend adapter's part of the root plan: the program root places, and the inputs its configuration is made
+/// from. A pinned adapter, checked and staged, always goes into the release: the release is named for it
+/// (`Pins::release_id`) and `status` checks it there, so a first install or a `--no-setup` run places it too. Only
+/// its configuration, and with it its service (`services`), waits for the enrolled Enclave: Govern's keys are
+/// fetched only then.
+fn adapter_plan(
+    staged: Option<PathBuf>,
+    enclave: Option<&adapter::EnclaveValues>,
+    govern_keys: impl FnOnce() -> Result<Vec<adapter::GovernKey>>,
+    pending: &mut Vec<String>,
+) -> Result<(Option<PathBuf>, Option<AdapterInputs>)> {
+    let inputs = match (&staged, enclave) {
+        (Some(_), Some(e)) => Some(AdapterInputs { node_id: e.node_id.clone(), govern_keys: govern_keys()? }),
+        (Some(_), None) => {
+            pending.push("the backend adapter's configuration: it needs the enrolled Enclave's node id".into());
+            None
+        }
+        _ => None,
+    };
+    Ok((staged, inputs))
+}
+
+/// The services install writes and starts: the Enclave always, the gateway once it is registered for this
+/// installation, and the backend adapter once root has written its configuration (`plan.adapter`). Its program is
+/// in the release before then, but no service runs it without a configuration.
+fn services(l: &Layout, inputs: &ServiceInputs, registered: bool, plan: &RootPlan) -> Vec<os::Agent> {
+    let mut agents = vec![os::enclave_agent(l, inputs)];
+    if registered {
+        agents.push(os::gateway_agent(l));
+    }
+    if plan.adapter.is_some() {
+        agents.push(os::backend_agent(l));
+    }
+    agents
+}
+
 /// What status, doctor and install say about desk limits on a developer's Mac.
 pub fn no_desk_limits(vm: Option<(u64, u64)>) -> String {
     let size = match vm {
@@ -567,16 +603,8 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         }
     };
 
-    let adapter_inputs = match (&adapter_staged, &enclave) {
-        (Some(_), Some(e)) => {
-            Some(AdapterInputs { node_id: e.node_id.clone(), govern_keys: adapter::fetch_govern_keys(origin)? })
-        }
-        (Some(_), None) => {
-            out.pending.push("the backend adapter's configuration: it needs the enrolled Enclave's node id".into());
-            None
-        }
-        _ => None,
-    };
+    let (adapter_staged, adapter_inputs) =
+        adapter_plan(adapter_staged, enclave.as_ref(), || adapter::fetch_govern_keys(origin), &mut out.pending)?;
     // A registration that is not well-formed is no registration: the gateway is stopped and its trust removed.
     let registration = match pre_profile.as_ref().and_then(|p| p.registration.as_ref()).map(Registration::from_answer) {
         Some(Ok(r)) => Some(r),
@@ -615,7 +643,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         schema: PLAN_SCHEMA.into(),
         want: want.clone(),
         gateway_staged,
-        adapter_staged: adapter_staged.filter(|_| adapter_inputs.is_some()),
+        adapter_staged,
         resources,
         registration: registration.clone(),
         adapter: adapter_inputs,
@@ -695,10 +723,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     // A restart (or stop) the root step asked for, now or in an earlier install that did not finish it.
     let marker = l.run_dir().join(crate::registration::RESTART_PENDING);
     let mut pending: Option<RestartPending> = read_pending(&marker, user.uid)?;
-    let mut agents = vec![os::enclave_agent(&l, &inputs)];
-    if registered {
-        agents.push(os::gateway_agent(&l));
-    } else {
+    if !registered {
         // Not registered, or not this installation's: never leave a gateway running on an old configuration.
         let launchd = GatewayLaunchd { uid: user.uid, plist: l.plist(LABEL_GATEWAY) };
         let stop = RestartPending::new(true, String::new());
@@ -722,9 +747,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             out.changes.push(format!("removed {}", l.plist(LABEL_GATEWAY).display()));
         }
     }
-    if plan.adapter.is_some() {
-        agents.push(os::backend_agent(&l));
-    }
+    let agents = services(&l, &inputs, registered, &plan);
     let mut changed = BTreeMap::new();
     for a in &agents {
         let c = os::write_plist(&l.plist(a.label), &os::render_plist(a))?;
@@ -1109,5 +1132,70 @@ mod tests {
         assert_eq!(read_pending(&m, 501).unwrap(), Some(b.clone()));
         assert!(clear_pending(&m, &b, 501).unwrap());
         assert!(!m.exists());
+    }
+
+    /// A first install, or any `--no-setup` run, with a backend adapter pinned and no Enclave enrolled: the pinned
+    /// program is in the release that is named for it, and status finds it there. Only its configuration and its
+    /// service wait for the Enclave; once it is enrolled, both follow.
+    #[test]
+    fn a_first_install_places_the_pinned_adapter_and_only_its_configuration_and_service_wait_for_the_enclave() {
+        use crate::apply::{root_apply, tests as apply_tests};
+        let mut r = apply_tests::rig();
+        apply_tests::with_adapter(&mut r, "0.3.0");
+        let pin = r.pins.adapter.clone().unwrap();
+        let owners = apply_tests::owners();
+        let mut pending = Vec::new();
+        let (staged, inputs) = adapter_plan(
+            r.plan.adapter_staged.clone(),
+            None,
+            || panic!("Govern's keys are fetched only for an enrolled Enclave"),
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(pending, ["the backend adapter's configuration: it needs the enrolled Enclave's node id"]);
+        (r.plan.adapter_staged, r.plan.adapter) = (staged, inputs);
+        root_apply(&r.plan, &r.layout, owners, &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+
+        let status = crate::status::status_with(&r.layout, &r.pins, None, owners);
+        let check = status.checks.iter().find(|c| c.id == "release").unwrap();
+        assert!(check.ok, "{check:?}");
+        let rel = r.layout.release_dir(&r.pins.release_id());
+        let placed = std::fs::read(rel.join("bin").join(&pin.binary)).expect("the pinned adapter is in the release");
+        release::verify_binary(&pin, &placed).unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(rel.join("release.json")).unwrap()).unwrap();
+        assert_eq!(record["adapter"]["binary_sha256"], pin.binary_sha256.as_str(), "release.json names what bin holds");
+        assert!(std::fs::symlink_metadata(r.layout.adapter_config()).is_err(), "no configuration without the Enclave");
+        let b = Binding::read(&r.layout.binding()).unwrap().unwrap();
+        let inputs = ServiceInputs {
+            ekka: Path::new("/usr/local/bin/ekka"),
+            env: "prod",
+            gateway_key_b64: "AAAA",
+            installation_id: &b.installation_id,
+        };
+        let labels = |plan: &RootPlan, registered| -> Vec<&str> {
+            services(&r.layout, &inputs, registered, plan).iter().map(|a| a.label).collect()
+        };
+        assert_eq!(labels(&r.plan, false), [LABEL_ENCLAVE], "no adapter service without its configuration");
+        assert_eq!(labels(&r.plan, true), [LABEL_ENCLAVE, LABEL_GATEWAY]);
+
+        // The Enclave enrolled: the adapter's configuration is written, and its service with it.
+        let enclave = adapter::EnclaveValues {
+            tenant_id: b.org.clone(),
+            node_id: "2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19".into(),
+            govern_url: "https://api.ekka.ai".into(),
+        };
+        let keys = vec![adapter::GovernKey {
+            key_id: "govern-gate-token-v1".into(),
+            public_key_b64: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into(),
+        }];
+        let mut pending = Vec::new();
+        let (staged, inputs) =
+            adapter_plan(r.plan.adapter_staged.clone(), Some(&enclave), || Ok(keys), &mut pending).unwrap();
+        assert!(pending.is_empty(), "{pending:?}");
+        (r.plan.adapter_staged, r.plan.adapter) = (staged, inputs);
+        root_apply(&r.plan, &r.layout, owners, &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        assert!(r.layout.adapter_config().is_file());
+        assert_eq!(labels(&r.plan, true), [LABEL_ENCLAVE, LABEL_GATEWAY, LABEL_BACKEND]);
     }
 }
