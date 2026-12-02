@@ -2227,7 +2227,7 @@ pub(crate) mod tests {
         // Modes set, not left to sudo's umask; the file is given to the developer before its folder, so no chown
         // runs in a folder the developer already controls.
         let stage = dir.path().join("stage");
-        std::fs::create_dir(&stage).unwrap();
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&stage).unwrap();
         std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
         let staged = stage.join("openshell-gateway");
         std::fs::write(&staged, fake_program()).unwrap();

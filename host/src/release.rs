@@ -678,7 +678,11 @@ pub(crate) mod tests {
         assert!(own_regular_file(&path, me));
         assert!(!own_regular_file(&path, me + 1), "another account's copy is not used again");
         assert!(!own_regular_file(&elsewhere.with_extension("missing"), me));
-        assert_eq!(stage(&pin, &staging).unwrap(), path, "its own copy is used again");
+        let first = std::fs::metadata(&path).unwrap();
+        assert_eq!(stage(&pin, &staging).unwrap(), path);
+        let again = std::fs::metadata(&path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!((first.dev(), first.ino()), (again.dev(), again.ino()), "its own copy is used again, not rewritten");
     }
 
     #[test]
