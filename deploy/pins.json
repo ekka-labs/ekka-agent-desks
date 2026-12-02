@@ -110,14 +110,14 @@
         "binary_sha256": "865e8c5ae15a599ca001d023efc137527ff8e102b0cccb90a85184a1c6e33978"
       },
       "ekka_backend": {
-        "todo": "Not published yet. Pin version, archive_sha256 and binary_sha256 from the tagged ekka-backend release; until then a local build (--local-build, dev only) stands in.",
+        "about": "EKKA's backend adapter for this server: ekka-backend's release archive for v<version>. CI checks it is listed in the release's checksum file and signed by ekka-backend's release workflow for exactly that tag; install checks archive_sha256 and binary_sha256.",
         "release": "https://github.com/ekka-labs/ekka-backend/releases/download",
-        "version": null,
+        "version": "0.1.10",
         "release_asset": "ekka-backend-x86_64-unknown-linux-musl.tar.gz",
         "release_checksums": "ekka-backend-checksums-sha256.txt",
-        "archive_sha256": null,
+        "archive_sha256": "89db3d44c91fe59bbe57edf21833eb7d431f4717c100ae698dab9d4135e739e0",
         "binary": "ekka-backend",
-        "binary_sha256": null
+        "binary_sha256": "e521724f81f07ace53fddd205d917fc2b9e38adc4cea58ac42e3e3a20e9afb53"
       },
       "desk_image": {
         "about": "The kit's v0.1.0 desk image (the same signed index as macos.desk_image); image_id is its linux/amd64 config digest.",
@@ -139,14 +139,14 @@
         "binary_sha256": "552cbc13729ec37ba4a159a44e5d4b5d70230db873698dace78322d91d34e02e"
       },
       "ekka_backend": {
-        "todo": "Not published yet. Pin version, archive_sha256 and binary_sha256 from the tagged ekka-backend release; until then a local build (--local-build, dev only) stands in.",
+        "about": "EKKA's backend adapter for this server: ekka-backend's release archive for v<version>. CI checks it is listed in the release's checksum file and signed by ekka-backend's release workflow for exactly that tag; install checks archive_sha256 and binary_sha256.",
         "release": "https://github.com/ekka-labs/ekka-backend/releases/download",
-        "version": null,
+        "version": "0.1.10",
         "release_asset": "ekka-backend-aarch64-unknown-linux-musl.tar.gz",
         "release_checksums": "ekka-backend-checksums-sha256.txt",
-        "archive_sha256": null,
+        "archive_sha256": "c8aa3b5c529954a6c43a1d39038a852f9bd8ab536103050fde4b7db85a5b3f27",
         "binary": "ekka-backend",
-        "binary_sha256": null
+        "binary_sha256": "678d080e4b3ba58dc4161b940cceb83b88eb2688e8049053aa57f3cdd3300041"
       },
       "desk_image": {
         "about": "The kit's v0.1.0 desk image; image_id is its linux/arm64 config digest.",
