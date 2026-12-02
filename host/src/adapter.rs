@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use crate::binding::Binding;
 use crate::error::{refused, Result};
-use crate::platform::os::{Layout, CA_CERT, GATEWAY_PORT, WORKSPACE};
+use crate::platform::os::{Layout, BUNDLE, CA_CERT, GATEWAY_PORT, WORKSPACE};
 use crate::registration::Registration;
 use crate::release::Pins;
 use crate::tls::GATEWAY_IP;
@@ -233,16 +233,21 @@ pub fn signin(
     })
 }
 
-/// What the adapter reads only when it starts, as one digest: its service file, its configuration, and the release
-/// its program is in. `None` when one of them cannot be read. Install restarts an adapter that started on others and
-/// records this once a new one answers (`Layout::adapter_started_record`); status compares the two.
-pub fn started_digest(l: &Layout) -> Option<String> {
+/// What the adapter reads only when it starts, as one digest: its service file, its configuration, the release its
+/// program is in, the installation's CA and trust bundle it reaches the gateway and Govern with, and its signing key
+/// (by `key_kid`, the public thumbprint). `None` when a file cannot be read. Install restarts an adapter that
+/// started on others and records this once a new one runs (`Layout::adapter_started_record`); status compares the
+/// two.
+pub fn started_digest(l: &Layout, key_kid: Option<&str>) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     let unit = std::fs::read(l.plist(crate::platform::os::LABEL_BACKEND)).ok()?;
     let config = std::fs::read(l.adapter_config()).ok()?;
     let release = std::fs::read_link(l.opt().join("current")).ok()?;
+    let ca = std::fs::read(l.tls_dir().join(CA_CERT)).ok()?;
+    let bundle = std::fs::read(l.tls_dir().join(BUNDLE)).ok()?;
     let mut all = Vec::new();
-    for part in [&unit[..], &config[..], release.as_os_str().as_bytes()] {
+    for part in [&unit[..], &config[..], release.as_os_str().as_bytes(), &ca, &bundle, key_kid.unwrap_or("").as_bytes()]
+    {
         all.extend_from_slice(&(part.len() as u64).to_be_bytes());
         all.extend_from_slice(part);
     }

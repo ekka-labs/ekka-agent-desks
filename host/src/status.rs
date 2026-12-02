@@ -609,6 +609,12 @@ fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server
         checks.push(check_adapter_key(&key));
         checks.push(check_adapter_signin(l, pins, b, &key));
     }
+    // An adapter with a configuration runs as a service, on a server and on a Mac alike: current only on its files
+    // as they are now. Install's start records are root's on a server and the developer's on a Mac.
+    if (server || pins.adapter.is_some()) && std::fs::symlink_metadata(l.adapter_config()).is_ok() {
+        let owner = if server { owners.root.uid } else { owners.dev.uid };
+        checks.push(from("adapter_current", adapter_current(l, key.kid(), owner)));
+    }
     let setup = crate::gateway_setup::check(l, owners);
     let bootstrap = from("bootstrap", setup.as_ref().map(|_| ()).map_err(Clone::clone));
     let gateway_people = setup.map(|r| r.people).unwrap_or_default();
@@ -696,16 +702,16 @@ fn doctor_from(l: &Layout, pins: &Pins, s: Status, server: bool) -> Doctor {
     Doctor { schema: DOCTOR_SCHEMA, host_version: env!("CARGO_PKG_VERSION"), ok, local_build, desk_limits, checks }
 }
 
-/// Whether the running adapter started on its service file, configuration and release as they are now. It reads them
-/// only when it starts, so an answering socket alone says nothing about which ones it runs on. Install records them
-/// once a new adapter answers (`adapter::started_digest`).
-pub(crate) fn adapter_current(l: &Layout) -> std::result::Result<(), String> {
-    let now = crate::adapter::started_digest(l)
-        .ok_or("cannot read the adapter's service file, its configuration or the current release")?;
-    match crate::install::read_digest_record(&l.adapter_started_record()) {
+/// Whether the running adapter started on what it reads only at start, as it is now (`adapter::started_digest`:
+/// its service file, configuration, release, CA, trust bundle and signing key), so an answering socket alone says
+/// nothing about which ones it runs on. Install records them once a new adapter runs; `owner` wrote the record.
+pub(crate) fn adapter_current(l: &Layout, key_kid: Option<&str>, owner: u32) -> std::result::Result<(), String> {
+    let now = crate::adapter::started_digest(l, key_kid)
+        .ok_or("cannot read the adapter's service file, configuration, release, CA or trust bundle")?;
+    match crate::install::read_digest_record(&l.adapter_started_record(), owner) {
         Some(started) if started == now => Ok(()),
-        _ => Err("the adapter has not been restarted since its service file, configuration or release changed. Run \
-                  install again: it restarts the adapter"
+        _ => Err("the adapter has not been restarted since what it reads at start changed. Run install again: it \
+                  restarts the adapter"
             .into()),
     }
 }
@@ -727,7 +733,6 @@ fn live_checks(l: &Layout, adapter: bool, server: bool, groups: Option<(u32, u32
             let metadata = check_socket(id, &path, l.uid, groups.map(|g| g.1), 0o600);
             checks.push(if metadata.ok { from(id, socket_answers(&path, Duration::from_secs(1))) } else { metadata });
         }
-        checks.push(from("adapter_current", adapter_current(l)));
     }
     let gw = SocketAddr::from((GATEWAY_IP, GATEWAY_PORT));
     let ca = std::fs::read(l.tls_dir().join(CA_CERT))
@@ -874,34 +879,50 @@ mod tests {
     fn an_adapter_is_current_only_while_it_runs_on_its_files_as_they_are() {
         let mut r = apply_tests::rig();
         apply_tests::with_adapter(&mut r, "0.3.0");
-        root_apply(&r.plan, &r.layout, apply_tests::owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let owners = apply_tests::owners();
+        root_apply(&r.plan, &r.layout, owners, &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
         let l = &r.layout;
+        let me = owners.root.uid;
+        // No signing key in this rig, so status reads none: the record is made the same way.
+        let kid: Option<String> = None;
+        let current = |kid: &Option<String>| adapter_current(l, kid.as_deref(), me);
         let unit = l.plist(LABEL_BACKEND);
         std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
         std::fs::write(&unit, "the adapter's unit").unwrap();
         std::fs::create_dir_all(l.run_dir()).unwrap();
-        assert!(adapter_current(l).unwrap_err().contains("Run install again"), "no record yet");
-        let started_on = crate::adapter::started_digest(l).unwrap();
+        assert!(current(&kid).unwrap_err().contains("Run install again"), "no record yet");
+        let started_on = crate::adapter::started_digest(l, kid.as_deref()).unwrap();
         crate::install::write_digest_record(&l.adapter_started_record(), &started_on, 0o644).unwrap();
-        assert_eq!(adapter_current(l), Ok(()));
+        assert_eq!(current(&kid), Ok(()));
+        assert!(adapter_current(l, kid.as_deref(), me + 1).is_err(), "a record someone else wrote is none");
+        // Plain status says the same, on a server and on a Mac.
+        let s = status_for(l, &r.pins, None, owners, true);
+        assert!(s.checks.iter().any(|c| c.id == "adapter_current" && c.ok), "{:?}", s.checks);
 
-        // An install wrote a new configuration (a desk-pass sign-in, say), then stopped before restarting it.
-        let config = std::fs::read(l.adapter_config()).unwrap();
-        std::fs::write(l.adapter_config(), [&config[..], b" "].concat()).unwrap();
-        assert!(adapter_current(l).is_err(), "a new configuration");
-        std::fs::write(l.adapter_config(), &config).unwrap();
-        assert_eq!(adapter_current(l), Ok(()));
-        std::fs::write(&unit, "the adapter's new unit").unwrap();
-        assert!(adapter_current(l).is_err(), "a new unit file");
-        std::fs::write(&unit, "the adapter's unit").unwrap();
-        let current = l.opt().join("current");
-        let release = std::fs::read_link(&current).unwrap();
-        std::fs::remove_file(&current).unwrap();
-        std::os::unix::fs::symlink("releases/another", &current).unwrap();
-        assert!(adapter_current(l).is_err(), "a new release");
-        std::fs::remove_file(&current).unwrap();
-        std::os::unix::fs::symlink(&release, &current).unwrap();
-        assert_eq!(adapter_current(l), Ok(()));
+        // An install wrote a new file (a desk-pass sign-in, a rotated CA, ...), then stopped before restarting it.
+        for (path, what) in [
+            (l.adapter_config(), "a new configuration"),
+            (unit.clone(), "a new unit file"),
+            (l.tls_dir().join(CA_CERT), "a rotated CA"),
+            (l.tls_dir().join(BUNDLE), "a new trust bundle"),
+        ] {
+            let was = std::fs::read(&path).unwrap();
+            std::fs::write(&path, [&was[..], b" "].concat()).unwrap();
+            assert!(current(&kid).is_err(), "{what}");
+            let s = status_for(l, &r.pins, None, owners, true);
+            assert!(s.checks.iter().any(|c| c.id == "adapter_current" && !c.ok), "{what}");
+            std::fs::write(&path, &was).unwrap();
+            assert_eq!(current(&kid), Ok(()), "{what} put back");
+        }
+        assert!(current(&Some("j".repeat(43))).is_err(), "a signing key it did not start with");
+        let link = l.opt().join("current");
+        let release = std::fs::read_link(&link).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("releases/another", &link).unwrap();
+        assert!(current(&kid).is_err(), "a new release");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&release, &link).unwrap();
+        assert_eq!(current(&kid), Ok(()));
     }
 
     #[test]
@@ -919,7 +940,6 @@ mod tests {
             "services",
             "adapter_socket",
             "claim_socket",
-            "adapter_current",
             "interceptor_socket",
             "gateway_tls",
             "gateway_tls_ip",

@@ -720,6 +720,8 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         gateway_key_b64: &key_b64,
         installation_id: &binding.installation_id,
     };
+    // Who writes the start records (`read_digest_record`): root on a server, the developer on a Mac.
+    let record_owner = if cfg!(target_os = "linux") { owners.root.uid } else { owners.dev.uid };
     // A restart (or stop) the root step asked for, now or in an earlier install that did not finish it.
     let marker = l.run_dir().join(crate::registration::RESTART_PENDING);
     let mut pending: Option<RestartPending> = read_pending(&marker, user.uid)?;
@@ -775,7 +777,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         // The Enclave reads enclave.env only when it starts: a running one whose executor settings changed since
         // (setup wrote a new gateway, say) is restarted, or it would keep working with the old ones.
         let record = l.enclave_executor_record();
-        let started_with = read_digest_record(&record);
+        let started_with = read_digest_record(&record, record_owner);
         let now = executor.as_ref().map(|e| e.digest.as_str());
         let state = os::service_state(user.uid, LABEL_ENCLAVE);
         match enclave_action(&state, changed[LABEL_ENCLAVE], started_with.as_deref(), now) {
@@ -810,7 +812,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
                 GatewayAction::Start => {
                     // Starting leaves a running process as it is. One running on the old trust (on a server, running
                     // though not enabled at boot) is restarted, and the marker clears only for a new process.
-                    let restart = start_restarts(changed[LABEL_GATEWAY], pending.is_some(), &state);
+                    let restart = start_restarts(changed[LABEL_GATEWAY], pending.is_some());
                     os::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), restart)?;
                     if pending.is_some()
                         && wait_for("the gateway", Duration::from_secs(30), |_| {
@@ -848,39 +850,66 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             if wait_for("the gateway", Duration::from_secs(60), |_| tls::probe(addr, tls::GATEWAY_DNS, &ca).is_ok()) {
                 say("the gateway answers with verified TLS on 127.0.0.1");
                 if plan.adapter.is_some() {
-                    // The adapter reads its service file, configuration and release only when it starts. One running
-                    // on others is restarted, whether they changed now or in an install that stopped before it
-                    // restarted the adapter. What it started on is recorded only once a new process answers, so one
-                    // that did not is restarted by the next install.
+                    // The adapter reads its service file, configuration, release, CA, trust bundle and signing key
+                    // only when it starts. One running on others is restarted, whether they changed now or in an
+                    // install that stopped before it restarted the adapter. The record of what it started on is
+                    // removed before a restart and written only once a new process runs, so an install stopped in
+                    // between leaves none, and the next install restarts the adapter again.
                     let record = l.adapter_started_record();
-                    let now = adapter::started_digest(&l);
-                    let started_on = read_digest_record(&record);
+                    let now = adapter::started_digest(&l, key.state.kid());
+                    let started_on = read_digest_record(&record, record_owner);
                     let before = os::service_state(user.uid, LABEL_BACKEND);
                     let again = adapter_again(
                         changed[LABEL_BACKEND] || adapter_config_changed,
                         started_on.as_deref(),
                         now.as_deref(),
                     );
+                    if again {
+                        match std::fs::remove_file(&record) {
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                                return Err(failed(format!(
+                                    "removing {} before the adapter restarts: {e}",
+                                    record.display()
+                                )))
+                            }
+                            _ => {}
+                        }
+                    }
                     os::bootstrap(user.uid, LABEL_BACKEND, &l.plist(LABEL_BACKEND), again)?;
-                    let answers = wait_for("the backend adapter", Duration::from_secs(60), |remaining| {
-                        (!again || restarted(&before, &os::service_state(user.uid, LABEL_BACKEND)))
-                            && crate::status::socket_answers(&l.adapter_socket(), remaining).is_ok()
-                    });
-                    if !answers {
+                    let started = !again
+                        || wait_for("the backend adapter's new process", Duration::from_secs(30), |_| {
+                            restarted(&before, &os::service_state(user.uid, LABEL_BACKEND))
+                        });
+                    match (started, now) {
+                        (false, _) => out.pending.push(
+                            "the backend adapter: the service manager did not confirm its restart; the next install \
+                             restarts it"
+                                .into(),
+                        ),
+                        (true, None) => out.pending.push(format!(
+                            "the backend adapter: cannot read its service file, configuration, release, CA or trust \
+                             bundle to record what it started on ({}); the next install restarts it",
+                            record.display()
+                        )),
+                        // Readable by the Enclave's user, whose status compares it (`adapter_current`): a digest only.
+                        (true, Some(now)) => {
+                            if let Err(e) = write_digest_record(&record, &now, 0o644) {
+                                out.pending.push(format!(
+                                    "the adapter's start record: writing {}: {e}; the next install restarts the \
+                                     adapter again",
+                                    record.display()
+                                ));
+                            }
+                        }
+                    }
+                    if !wait_for("the backend adapter", Duration::from_secs(60), |remaining| {
+                        crate::status::socket_answers(&l.adapter_socket(), remaining).is_ok()
+                    }) {
                         out.pending.push(format!(
-                            "the backend adapter did not answer on {}; see {}. The next install restarts it",
+                            "the backend adapter did not answer on {}; see {}",
                             l.adapter_socket().display(),
                             l.logs().join("backend.log").display()
                         ));
-                    } else if let Some(now) = now.filter(|n| started_on.as_deref() != Some(n.as_str())) {
-                        // Readable by the Enclave's user, whose status compares it (`adapter_current`): a digest only.
-                        if let Err(e) = write_digest_record(&record, &now, 0o644) {
-                            out.pending.push(format!(
-                                "the adapter's start record: writing {}: {e}; the next install restarts the adapter \
-                                 again",
-                                record.display()
-                            ));
-                        }
                     }
                 }
             } else {
@@ -983,11 +1012,12 @@ fn enclave_action(
     }
 }
 
-/// Whether starting a service restarts it: its unit file changed, or a restart is pending for a process that runs
-/// now. Starting leaves a running process as it is, and it keeps what it read when it started (on a server, one
-/// running though not enabled at boot is started, `ServiceState::kept`).
-fn start_restarts(unit_changed: bool, restart_pending: bool, state: &os::ServiceState) -> bool {
-    unit_changed || (restart_pending && state.running)
+/// Whether starting a service restarts it: its unit file changed, or a restart is pending. Starting leaves a running
+/// process as it is, and it keeps what it read when it started (on a server, one running though not enabled at boot
+/// is started, `ServiceState::kept`). A pending restart restarts whatever the service manager said before: a query
+/// that failed reads as "not running", and must not turn the restart into a start.
+fn start_restarts(unit_changed: bool, restart_pending: bool) -> bool {
+    unit_changed || restart_pending
 }
 
 /// Whether the adapter is (re)started: its unit or configuration changed in this install, or what it last started on
@@ -1000,8 +1030,18 @@ fn adapter_again(changed: bool, started_on: Option<&str>, now: Option<&str>) -> 
 
 /// The digest a service was last started on (the Enclave's executor settings, the adapter's files), or `None`
 /// when there is none or it is not a digest.
-pub(crate) fn read_digest_record(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+pub(crate) fn read_digest_record(path: &Path, owner: u32) -> Option<String> {
+    use rustix::fs::{fstat, open, FileType, Mode, OFlags};
+    use std::io::Read;
+    // Never through a link, never a FIFO or device (opened without blocking), only `owner`'s regular file, and a
+    // digest's size at most.
+    let fd = open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let st = fstat(&fd).ok()?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_uid != owner || st.st_size > 128 {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::from(fd).take(128).read_to_string(&mut text).ok()?;
     let d = text.trim();
     crate::util::is_sha256_hex(d).then(|| d.to_string())
 }
@@ -1017,6 +1057,8 @@ pub(crate) fn write_digest_record(path: &Path, digest: &str, mode: u32) -> std::
         _ => {}
     }
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+    // The mode exactly, whatever the umask: the Enclave's user reads the adapter's record.
+    f.set_permissions(std::fs::Permissions::from_mode(mode))?;
     f.write_all(format!("{digest}\n").as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)
@@ -1096,10 +1138,9 @@ mod tests {
     fn a_pending_restart_of_a_running_gateway_restarts_it_and_its_old_process_is_no_restart() {
         let running_not_enabled = svc(false, true);
         assert_eq!(gateway_action(true, &running_not_enabled, false, true), GatewayAction::Start);
-        assert!(start_restarts(false, true, &running_not_enabled), "pending and running: restarted");
-        assert!(!start_restarts(false, false, &running_not_enabled), "nothing pending: left as it is");
-        assert!(!start_restarts(false, true, &svc(false, false)), "not running: the start is the restart");
-        assert!(start_restarts(true, false, &svc(true, true)), "its unit changed");
+        assert!(start_restarts(false, true), "a pending restart is a restart, whatever the state query said");
+        assert!(!start_restarts(false, false), "nothing pending: left as it is");
+        assert!(start_restarts(true, false), "its unit changed");
 
         assert!(!restarted(&running_not_enabled, &running_not_enabled.clone()), "the same process");
         let new_process = os::ServiceState { pid: Some(8), ..running_not_enabled.clone() };
@@ -1128,10 +1169,12 @@ mod tests {
     fn the_executor_record_round_trips_and_a_bad_one_is_no_record() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("enclave-executor.sha256");
-        assert_eq!(read_digest_record(&p), None);
+        let me = crate::apply::tests::me().uid;
+        assert_eq!(read_digest_record(&p, me), None);
         let d = "c".repeat(64);
         write_digest_record(&p, &d, 0o600).unwrap();
-        assert_eq!(read_digest_record(&p).as_deref(), Some(d.as_str()));
+        assert_eq!(read_digest_record(&p, me).as_deref(), Some(d.as_str()));
+        assert_eq!(read_digest_record(&p, me + 1), None, "another owner's record is none");
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         // A link in its place is replaced, never written through.
@@ -1143,7 +1186,37 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep");
         assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_file());
         std::fs::write(&p, "not a digest\n").unwrap();
-        assert_eq!(read_digest_record(&p), None);
+        assert_eq!(read_digest_record(&p, me), None);
+        std::fs::write(&p, format!("{d}\n{}", " ".repeat(200))).unwrap();
+        assert_eq!(read_digest_record(&p, me), None, "more than a digest");
+    }
+
+    /// The record is read only as its owner's small regular file: a link to a digest, or a FIFO no one writes to
+    /// (which would hang a blocking read), is no record, and reading it returns at once.
+    #[test]
+    fn a_record_that_is_a_link_or_a_fifo_is_no_record() {
+        let t = tempfile::tempdir().unwrap();
+        let me = crate::apply::tests::me().uid;
+        let real = t.path().join("real.sha256");
+        write_digest_record(&real, &"d".repeat(64), 0o644).unwrap();
+        let link = t.path().join("link.sha256");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(read_digest_record(&link, me), None);
+        let fifo = t.path().join("fifo.sha256");
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&fifo).status().unwrap().success());
+        assert_eq!(read_digest_record(&fifo, me), None);
+    }
+
+    /// The adapter's record is 0644 whatever the umask, so the Enclave's user can read it for status.
+    #[test]
+    fn a_record_has_its_mode_whatever_the_umask() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("adapter-started.sha256");
+        let old = rustix::process::umask(rustix::fs::Mode::from(0o077));
+        let written = write_digest_record(&p, &"e".repeat(64), 0o644);
+        rustix::process::umask(old);
+        written.unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o644);
     }
 
     #[test]
