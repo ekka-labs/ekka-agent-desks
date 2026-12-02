@@ -211,11 +211,12 @@ pub trait Launchd {
 }
 
 /// Restarts (or stops) the gateway as the pending marker asks, and says whether launchd confirmed it: a restart is
-/// confirmed only by the service running under a new process id, a stop only by the service being gone.
+/// confirmed only by the service running under a new process id, a stop only by the service being gone, neither
+/// loaded nor running (on a server, a unit no longer enabled at boot can still run).
 pub fn finish(launchd: &dyn Launchd, pending: &RestartPending, wait: std::time::Duration) -> Result<bool> {
     let before = launchd.state();
     if pending.stops() {
-        if before.loaded {
+        if before.loaded || before.running {
             launchd.stop()?;
         }
     } else if before.loaded {
@@ -227,7 +228,7 @@ pub fn finish(launchd: &dyn Launchd, pending: &RestartPending, wait: std::time::
     loop {
         let now = launchd.state();
         let done = if pending.stops() {
-            !now.loaded
+            !now.loaded && !now.running
         } else {
             now.running && now.pid.is_some() && (now.pid != before.pid || !before.running)
         };
@@ -253,10 +254,17 @@ pub enum GatewayAction {
     Keep,
 }
 
-pub fn gateway_action(registered: bool, loaded: bool, plist_changed: bool, trust_changed: bool) -> GatewayAction {
-    match (registered, loaded) {
-        (false, true) => GatewayAction::Unload,
-        (false, false) => GatewayAction::Keep,
+/// `state` is the gateway's service as the service manager reports it; only one install may keep as it is
+/// (`ServiceState::kept`) is kept or reloaded, and any other is started.
+pub fn gateway_action(
+    registered: bool,
+    state: &crate::platform::os::ServiceState,
+    plist_changed: bool,
+    trust_changed: bool,
+) -> GatewayAction {
+    match (registered, state.kept()) {
+        (false, _) if state.loaded || state.running => GatewayAction::Unload,
+        (false, _) => GatewayAction::Keep,
         (true, false) => GatewayAction::Start,
         (true, true) if plist_changed => GatewayAction::Start,
         (true, true) if trust_changed => GatewayAction::Reload,
@@ -368,7 +376,7 @@ pub(crate) mod tests {
     }
 
     fn st(loaded: bool, running: bool, pid: Option<u32>) -> ServiceState {
-        ServiceState { loaded, running, pid }
+        ServiceState { loaded, running, pid, failed: false }
     }
 
     #[test]
@@ -389,14 +397,25 @@ pub(crate) mod tests {
         assert_eq!(*l.calls.borrow(), ["stop"]);
         let stuck = FakeLaunchd::new(vec![st(true, true, Some(10))]);
         assert!(!finish(&stuck, &stop, wait).unwrap(), "still loaded: the marker stays");
+        // On a server a unit no longer enabled at boot can still run: it is stopped, and the stop is done only once
+        // it is neither enabled nor running.
+        let running = FakeLaunchd::new(vec![st(false, true, Some(10))]);
+        assert!(!finish(&running, &stop, wait).unwrap(), "still running: the marker stays");
+        assert_eq!(*running.calls.borrow(), ["stop"]);
+        let l = FakeLaunchd::new(vec![st(false, true, Some(10)), st(false, false, None)]);
+        assert!(finish(&l, &stop, wait).unwrap());
+        assert_eq!(*l.calls.borrow(), ["stop"]);
     }
 
     #[test]
     fn an_unregistered_gateway_is_unloaded_and_a_trust_change_restarts_a_running_one() {
-        assert_eq!(gateway_action(false, true, false, false), GatewayAction::Unload);
-        assert_eq!(gateway_action(true, true, false, true), GatewayAction::Reload);
-        assert_eq!(gateway_action(true, true, true, true), GatewayAction::Start);
-        assert_eq!(gateway_action(true, false, false, false), GatewayAction::Start);
-        assert_eq!(gateway_action(true, true, false, false), GatewayAction::Keep);
+        let (up, gone) = (st(true, true, Some(10)), st(false, false, None));
+        assert_eq!(gateway_action(false, &up, false, false), GatewayAction::Unload);
+        assert_eq!(gateway_action(false, &st(false, true, Some(10)), false, false), GatewayAction::Unload);
+        assert_eq!(gateway_action(false, &gone, false, false), GatewayAction::Keep);
+        assert_eq!(gateway_action(true, &up, false, true), GatewayAction::Reload);
+        assert_eq!(gateway_action(true, &up, true, true), GatewayAction::Start);
+        assert_eq!(gateway_action(true, &gone, false, false), GatewayAction::Start);
+        assert_eq!(gateway_action(true, &up, false, false), GatewayAction::Keep);
     }
 }

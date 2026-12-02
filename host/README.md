@@ -121,8 +121,9 @@ key). `status --json` shows its public half and thumbprint as `adapter_public_jw
 the gateway; it never shows the key.
 
 The adapter's configuration gets the desk-pass sign-in (`backend_gateway.signin`) only when the gateway's
-registration is this installation's, Govern registered this key, and the pinned adapter release reads it. No adapter
-release reads it yet, so this release never writes it, and `status` says why (`adapter_signin`).
+registration is this installation's, Govern registered this key, and the pinned adapter release reads it: 0.1.9 and
+later do. A Linux server pins 0.1.10; a Mac pins no adapter release yet. When it is not written, `status` says why
+(`adapter_signin`).
 
 ## The gateway's one-time setup
 

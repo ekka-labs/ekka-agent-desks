@@ -1338,6 +1338,37 @@ pub(crate) mod tests {
         assert!(adapter_config(&r)["backend_gateway"]["signin"].is_null(), "not registered: never written");
     }
 
+    /// The adapter this release pins for a Linux server reads the desk-pass sign-in (`ADAPTER_SIGNIN_MIN_VERSION`).
+    /// So, with this release's own pins, a registered gateway and its registered key, root writes the sign-in, in
+    /// exactly the shape the adapter reads (`backend_gateway.signin`, closed: these four members and no other), with
+    /// Govern's issuer for the organization.
+    #[test]
+    fn this_releases_linux_adapter_gets_the_desk_pass_sign_in() {
+        let pins: serde_json::Value = serde_json::from_str(crate::kit::PINS_JSON).unwrap();
+        let mut versions = Vec::new();
+        for arch in ["x86_64", "aarch64"] {
+            let v = pins["linux"][arch]["ekka_backend"]["version"].as_str().expect("a Linux adapter is pinned");
+            crate::release::signin_support(Some(v), crate::release::ADAPTER_SIGNIN_MIN_VERSION)
+                .unwrap_or_else(|why| panic!("{arch}: the pinned adapter {v} would get no sign-in: {why}"));
+            versions.push(v.to_string());
+        }
+        let mut r = rig();
+        with_adapter(&mut r, &versions[0]);
+        assert_eq!(r.pins.adapter_signin_from.as_deref(), crate::release::ADAPTER_SIGNIN_MIN_VERSION, "this release's");
+        registered(&mut r, owners());
+        let key = crate::adapter_key::ensure(&r.layout, owners(), false, None).unwrap();
+        r.plan.registration.as_mut().unwrap().adapter_kid = key.state.kid().map(str::to_string);
+        root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
+        let cfg = adapter_config(&r);
+        let b = Binding::read(&r.layout.binding()).unwrap().unwrap();
+        assert_eq!(
+            cfg["backend_gateway"]["signin"],
+            serde_json::json!({"mode": "ekka_desk_pass.v1", "installation_id": b.installation_id, "gateway_id": GATEWAY,
+                "key_path": r.layout.backend_dir().join("adapter-key.pem").display().to_string()})
+        );
+        assert_eq!(cfg["backend_gateway"]["issuer"], format!("https://govern.ekka.ai/oidc/orgs/{ORG}"));
+    }
+
     /// A dev rig with a developer's local adapter build named by a local build manifest, at its real path.
     fn local_rig() -> (Rig, PathBuf, Vec<u8>) {
         let mut r = rig();

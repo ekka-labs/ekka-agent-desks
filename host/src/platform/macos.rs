@@ -357,6 +357,16 @@ pub struct ServiceState {
     pub loaded: bool,
     pub running: bool,
     pub pid: Option<u32>,
+    /// Always false on a Mac: launchd has no failed state, and starts a job that keeps exiting again, throttled.
+    pub failed: bool,
+}
+
+impl ServiceState {
+    /// Whether install may leave the service as it is: loaded in the login session (and not failed, which a Mac's
+    /// never is).
+    pub fn kept(&self) -> bool {
+        self.loaded && !self.failed
+    }
 }
 
 const LAUNCHCTL: &str = "/bin/launchctl";
@@ -365,7 +375,7 @@ pub fn service_state(uid: u32, label: &str) -> ServiceState {
     let out = Command::new(LAUNCHCTL).arg("print").arg(format!("gui/{uid}/{label}")).output();
     match out {
         Ok(o) if o.status.success() => parse_print(&String::from_utf8_lossy(&o.stdout)),
-        _ => ServiceState { loaded: false, running: false, pid: None },
+        _ => ServiceState { loaded: false, running: false, pid: None, failed: false },
     }
 }
 
@@ -381,7 +391,7 @@ pub fn parse_print(text: &str) -> ServiceState {
             pid = pid.or(v.parse().ok());
         }
     }
-    ServiceState { loaded: true, running, pid }
+    ServiceState { loaded: true, running, pid, failed: false }
 }
 
 fn launchctl(args: &[&str], what: &str) -> Result<()> {
@@ -809,7 +819,7 @@ mod tests {
     fn launchctl_print_is_read_for_state_and_pid() {
         let st =
             parse_print("gui/501/com.ekka.desks.gateway = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n}\n");
-        assert_eq!(st, ServiceState { loaded: true, running: true, pid: Some(4242) });
+        assert_eq!(st, ServiceState { loaded: true, running: true, pid: Some(4242), failed: false });
         assert!(!parse_print("x = {\n\tstate = waiting\n}\n").running);
     }
 }
