@@ -301,10 +301,10 @@ impl Pins {
 }
 
 /// The first backend adapter release that reads `backend_gateway.signin` (the desk-pass sign-in, contracts
-/// `backend/adapter-config.v1` from 0.89.0). An older adapter refuses a configuration that has it, so the host
-/// writes `signin` only for a pinned adapter at or after this version. `None` until that release is published: no
-/// pinned adapter reads it yet, and `signin` is never written.
-pub const ADAPTER_SIGNIN_MIN_VERSION: Option<&str> = None;
+/// `backend/adapter-config.v1` from 0.89.0): 0.1.9, where ekka-backend's `config.rs` first has
+/// `SignInMode::DeskPass` (0.1.8 has no `signin`). An older adapter refuses a configuration that has it, so the
+/// host writes `signin` only for a pinned adapter at or after this version.
+pub const ADAPTER_SIGNIN_MIN_VERSION: Option<&str> = Some("0.1.9");
 
 /// `major.minor.patch`, numbers only (a pre-release or build suffix is not a release this compares).
 fn version_parts(v: &str) -> Option<(u64, u64, u64)> {
@@ -1240,9 +1240,13 @@ pub(crate) mod tests {
 
     #[test]
     fn signin_is_written_only_for_an_adapter_release_that_reads_it() {
-        // Today: nothing pinned, and no release that reads it named.
-        assert!(adapter_signin(&Pins::embedded().unwrap()).unwrap_err().starts_with("waiting"));
-        assert_eq!(ADAPTER_SIGNIN_MIN_VERSION, None, "no adapter release reads signin yet; name it when one does");
+        // This release: a Linux server's pinned adapter reads it; a Mac pins no adapter yet.
+        let embedded = adapter_signin(&Pins::embedded().unwrap());
+        #[cfg(target_os = "linux")]
+        assert_eq!(embedded, Ok(()));
+        #[cfg(target_os = "macos")]
+        assert!(embedded.unwrap_err().starts_with("waiting: no backend adapter is pinned for a Mac"));
+        assert_eq!(ADAPTER_SIGNIN_MIN_VERSION, Some("0.1.9"), "the first adapter release with SignInMode::DeskPass");
         let e = signin_support(Some("0.2.0"), None).unwrap_err();
         assert!(e.contains("0.2.0") && e.contains("no adapter release that does is published yet"), "{e}");
         assert!(signin_support(Some("0.2.0"), Some("0.3.0")).unwrap_err().contains("predates 0.3.0"));
