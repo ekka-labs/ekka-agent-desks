@@ -1219,6 +1219,7 @@ pub(crate) mod tests {
             release_asset: "ekka-backend-aarch64-apple-darwin.tar.gz".into(),
             archive_sha256: "a".repeat(64),
             binary_sha256: crate::util::sha256_hex(&program),
+            archive_holds: crate::release::ArchiveHolds::ProgramAndNotices,
         });
         r.pins.adapter_version = Some(version.into());
         r.plan.adapter_staged = Some(staged);
