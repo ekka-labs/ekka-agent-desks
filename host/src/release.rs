@@ -716,7 +716,26 @@ pub(crate) mod tests {
             )
         };
         assert_eq!(p.gateway.archive_sha256, archive);
-        assert!(p.adapter.is_none(), "the Linux adapter is not published yet; pin it when it is");
+        // EKKA's backend adapter for this server: ekka-backend's signed v0.1.10 release archive for this architecture.
+        let a = p.adapter.as_ref().expect("the Linux adapter is pinned");
+        assert_eq!(p.adapter_version.as_deref(), Some("0.1.10"));
+        let (adapter_archive, adapter_binary) = if ARCH == "x86_64" {
+            (
+                "89db3d44c91fe59bbe57edf21833eb7d431f4717c100ae698dab9d4135e739e0",
+                "e521724f81f07ace53fddd205d917fc2b9e38adc4cea58ac42e3e3a20e9afb53",
+            )
+        } else {
+            (
+                "c8aa3b5c529954a6c43a1d39038a852f9bd8ab536103050fde4b7db85a5b3f27",
+                "678d080e4b3ba58dc4161b940cceb83b88eb2688e8049053aa57f3cdd3300041",
+            )
+        };
+        assert_eq!(a.archive_sha256, adapter_archive);
+        assert_eq!(a.binary_sha256, adapter_binary);
+        assert_eq!(
+            a.archive_url,
+            format!("https://github.com/ekka-labs/ekka-backend/releases/download/v0.1.10/{}", adapter_asset())
+        );
         let desk = p.desk_image.as_ref().unwrap();
         assert_eq!(
             desk.image,
@@ -1088,6 +1107,9 @@ pub(crate) mod tests {
     #[test]
     fn a_half_pinned_adapter_is_refused() {
         let mut p: Value = serde_json::from_str(kit::PINS_JSON).unwrap();
+        // Half pinned: a version without its hashes, whatever the embedded pins hold for this platform.
+        sec(&mut p)["ekka_backend"]["archive_sha256"] = Value::Null;
+        sec(&mut p)["ekka_backend"]["binary_sha256"] = Value::Null;
         sec(&mut p)["ekka_backend"]["version"] = "0.2.0".into();
         assert!(Pins::parse(&p.to_string()).is_err());
         sec(&mut p)["ekka_backend"]["archive_sha256"] = "a".repeat(64).into();
