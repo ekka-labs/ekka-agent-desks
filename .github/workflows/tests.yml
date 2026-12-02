@@ -71,7 +71,10 @@ jobs:
             | jq -r 'select(.profile.test == true and .target.name == "ekka-desk-host") | .executable' | head -1)
           [[ -n $bin && -x $bin ]] || { echo "::error::the test program was not built"; exit 1; }
           t=apply::tests::root_a_developer_cannot_replace_a_record_nor_read_the_ca_key
-          "$bin" --ignored --list | grep -qx "$t: test" || { echo "::error::$t is not among the host's ignored tests"; exit 1; }
+          # The whole list to a file first: `grep -q` stops reading at the first match, the test program then
+          # writes into a closed pipe, and with pipefail a test that IS listed reads as missing.
+          "$bin" --ignored --list > "$RUNNER_TEMP/ignored-tests.txt"
+          grep -qx "$t: test" "$RUNNER_TEMP/ignored-tests.txt" || { echo "::error::$t is not among the host's ignored tests"; exit 1; }
           sudo "$bin" --ignored --exact "$t"
   host-linux:
     # ekka-desk-host on Linux, x86_64 and aarch64: formatting, lints with warnings as errors, and its unit tests.
@@ -113,7 +116,10 @@ jobs:
           bin="$(cargo test --locked --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.kind == ["bin"]) | .executable')"
           [ -x "$bin" ] || { echo "::error::cargo built no host test program"; exit 1; }
-          "$bin" --ignored --list | grep -qx "$t: test" || { echo "::error::$t is not among the host's ignored tests"; exit 1; }
+          # The whole list to a file first: `grep -q` stops reading at the first match, the test program then
+          # writes into a closed pipe, and with pipefail a test that IS listed reads as missing.
+          "$bin" --ignored --list > "$RUNNER_TEMP/ignored-tests.txt"
+          grep -qx "$t: test" "$RUNNER_TEMP/ignored-tests.txt" || { echo "::error::$t is not among the host's ignored tests"; exit 1; }
           sudo "$bin" --ignored --exact "$t"
       - name: The release build is one static program (as release-host.yml makes it)
         env:
