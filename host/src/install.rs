@@ -776,7 +776,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         let record = l.enclave_executor_record();
         let started_with = read_executor_record(&record);
         let now = executor.as_ref().map(|e| e.digest.as_str());
-        let loaded = os::service_state(user.uid, LABEL_ENCLAVE).loaded;
+        let loaded = os::service_state(user.uid, LABEL_ENCLAVE).kept();
         match enclave_action(loaded, changed[LABEL_ENCLAVE], started_with.as_deref(), now) {
             EnclaveAction::Start => {
                 os::bootstrap(user.uid, LABEL_ENCLAVE, &l.plist(LABEL_ENCLAVE), changed[LABEL_ENCLAVE])?
@@ -804,7 +804,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             ));
         } else if registered {
             say("the Enclave's interceptor answers");
-            let loaded = os::service_state(user.uid, LABEL_GATEWAY).loaded;
+            let loaded = os::service_state(user.uid, LABEL_GATEWAY).kept();
             match gateway_action(true, loaded, changed[LABEL_GATEWAY], pending.is_some()) {
                 GatewayAction::Start => {
                     os::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), changed[LABEL_GATEWAY])?;
@@ -1006,6 +1006,19 @@ mod tests {
         assert_eq!(enclave_action(true, false, None, a), EnclaveAction::Restart);
         // No enclave.env to read: nothing to compare, left alone.
         assert_eq!(enclave_action(true, false, a, None), EnclaveAction::Keep);
+    }
+
+    /// A service systemd left failed (enabled, not running) is started by install, the Enclave and the gateway alike,
+    /// rather than kept as it is and waited on. One that runs is kept.
+    #[test]
+    fn a_failed_service_is_started_not_kept() {
+        let failed = os::ServiceState { loaded: true, running: false, pid: None, failed: true };
+        assert_eq!(enclave_action(failed.kept(), false, None, None), EnclaveAction::Start);
+        assert_eq!(gateway_action(true, failed.kept(), false, false), GatewayAction::Start);
+        assert_eq!(gateway_action(true, failed.kept(), false, true), GatewayAction::Start, "a pending restart too");
+        let up = os::ServiceState { loaded: true, running: true, pid: Some(7), failed: false };
+        assert_eq!(enclave_action(up.kept(), false, None, None), EnclaveAction::Keep);
+        assert_eq!(gateway_action(true, up.kept(), false, false), GatewayAction::Keep);
     }
 
     #[test]

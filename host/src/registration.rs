@@ -368,7 +368,7 @@ pub(crate) mod tests {
     }
 
     fn st(loaded: bool, running: bool, pid: Option<u32>) -> ServiceState {
-        ServiceState { loaded, running, pid }
+        ServiceState { loaded, running, pid, failed: false }
     }
 
     #[test]

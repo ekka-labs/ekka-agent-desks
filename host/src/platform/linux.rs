@@ -907,6 +907,17 @@ pub struct ServiceState {
     pub loaded: bool,
     pub running: bool,
     pub pid: Option<u32>,
+    /// systemd stopped it as failed (`ActiveState=failed`), for example at its start limit: nothing starts it again
+    /// until its failed state is cleared.
+    pub failed: bool,
+}
+
+impl ServiceState {
+    /// Whether install may leave the service as it is: enabled, and not left failed. A failed one is started again,
+    /// its failed state cleared first (`bootstrap`), rather than waited on: nothing else would start it.
+    pub fn kept(&self) -> bool {
+        self.loaded && !self.failed
+    }
 }
 
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -916,7 +927,7 @@ pub fn service_state(_uid: u32, label: &str) -> ServiceState {
     let out = super::show_service(SYSTEMCTL, label);
     match out {
         Ok(o) if o.status.success() => parse_show(&String::from_utf8_lossy(&o.stdout)),
-        _ => ServiceState { loaded: false, running: false, pid: None },
+        _ => ServiceState { loaded: false, running: false, pid: None, failed: false },
     }
 }
 
@@ -928,6 +939,7 @@ pub fn parse_show(text: &str) -> ServiceState {
         loaded: get("UnitFileState") == Some("enabled"),
         running,
         pid: get("MainPID").and_then(|p| p.parse().ok()).filter(|p| *p != 0 && running),
+        failed: get("ActiveState") == Some("failed"),
     }
 }
 
@@ -935,21 +947,47 @@ fn systemctl(args: &[&str], what: &str) -> Result<()> {
     run_root(SYSTEMCTL, args, what)
 }
 
-/// Starts one service (and enables it at boot), restarting it when its unit file changed.
+/// What starting a service asks of systemd: its state, and one `systemctl` command.
+trait Systemd {
+    fn state(&self, label: &str) -> ServiceState;
+    fn run(&self, args: &[&str], what: &str) -> Result<()>;
+}
+
+struct SystemctlAsRoot;
+
+impl Systemd for SystemctlAsRoot {
+    fn state(&self, label: &str) -> ServiceState {
+        service_state(0, label)
+    }
+    fn run(&self, args: &[&str], what: &str) -> Result<()> {
+        systemctl(args, what)
+    }
+}
+
+/// Starts one service (and enables it at boot), restarting it when its unit file changed. One systemd left failed,
+/// for example at its start limit, has its failed state cleared first.
 pub fn bootstrap(_uid: u32, label: &str, _unit: &Path, changed: bool) -> Result<()> {
+    start_with(&SystemctlAsRoot, label, changed)
+}
+
+fn start_with(sd: &dyn Systemd, label: &str, changed: bool) -> Result<()> {
     let unit = format!("{label}.service");
     if changed {
-        systemctl(&["daemon-reload"], "reloading systemd's units")?;
+        sd.run(&["daemon-reload"], "reloading systemd's units")?;
     }
-    let state = service_state(0, label);
+    let state = sd.state(label);
     if state.loaded && state.running && !changed {
         return Ok(());
     }
-    systemctl(&["enable", "--", &unit], &format!("enabling {label}"))?;
+    // systemd refuses to start a unit it stopped at its start limit until its failed state is cleared.
+    if state.failed {
+        sd.run(&["reset-failed", "--", &unit], &format!("clearing {label}'s failed state"))?;
+    }
+    sd.run(&["enable", "--", &unit], &format!("enabling {label}"))?;
     if state.running && changed {
-        systemctl(&["restart", "--", &unit], &format!("restarting {label}"))
+        sd.run(&["restart", "--", &unit], &format!("restarting {label}"))
     } else {
-        systemctl(&["start", "--", &unit], &format!("starting {label}"))
+        sd.run(&["start", "--", &unit], &format!("starting {label}"))
     }
 }
 
@@ -1210,9 +1248,65 @@ mod tests {
     #[test]
     fn systemctl_show_says_enabled_and_running_and_the_pid_only_while_running() {
         let st = parse_show("UnitFileState=enabled\nActiveState=active\nMainPID=4242\n");
-        assert_eq!(st, ServiceState { loaded: true, running: true, pid: Some(4242) });
+        assert_eq!(st, ServiceState { loaded: true, running: true, pid: Some(4242), failed: false });
         let st = parse_show("UnitFileState=disabled\nActiveState=inactive\nMainPID=0\n");
-        assert_eq!(st, ServiceState { loaded: false, running: false, pid: None });
+        assert_eq!(st, ServiceState { loaded: false, running: false, pid: None, failed: false });
+    }
+
+    /// systemd as install meets it for one unit: what `systemctl show` says, and every command, in order. Like
+    /// systemd, it refuses to start a unit it left failed at its start limit until that is cleared (`reset-failed`).
+    struct FakeSystemd {
+        state: std::cell::RefCell<ServiceState>,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Systemd for FakeSystemd {
+        fn state(&self, _label: &str) -> ServiceState {
+            self.state.borrow().clone()
+        }
+        fn run(&self, args: &[&str], what: &str) -> Result<()> {
+            self.calls.borrow_mut().push(args.join(" "));
+            let mut s = self.state.borrow_mut();
+            match args[0] {
+                "reset-failed" => s.failed = false,
+                "enable" => s.loaded = true,
+                "start" | "restart" if s.failed => {
+                    return Err(failed(format!("{what}: Start request repeated too quickly.")))
+                }
+                "start" | "restart" => (s.running, s.pid) = (true, Some(4242)),
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    /// Measured on a server: the gateway exited ten times, systemd stopped it at its start limit, and the next
+    /// install waited on it for 60 s and left it so. A unit systemd left failed is not one install keeps: install
+    /// clears its failed state and starts it. A running unit is left alone, and one that is only stopped is started.
+    #[test]
+    fn a_unit_systemd_left_failed_at_its_start_limit_is_cleared_and_started() {
+        let fake = |st: ServiceState| FakeSystemd { state: std::cell::RefCell::new(st), calls: Default::default() };
+        let st = parse_show("UnitFileState=enabled\nActiveState=failed\nMainPID=0\n");
+        assert!(st.loaded && !st.running && st.failed, "{st:?}");
+        assert!(!st.kept(), "a failed unit is started again, never waited on as it is");
+        let sd = fake(st);
+        start_with(&sd, "ekka-gateway", false).unwrap();
+        assert!(sd.state.borrow().running);
+        assert_eq!(
+            *sd.calls.borrow(),
+            ["reset-failed -- ekka-gateway.service", "enable -- ekka-gateway.service", "start -- ekka-gateway.service"]
+        );
+
+        let running = parse_show("UnitFileState=enabled\nActiveState=active\nMainPID=7\n");
+        assert!(running.kept());
+        let sd = fake(running);
+        start_with(&sd, "ekka-gateway", false).unwrap();
+        assert!(sd.calls.borrow().is_empty(), "{:?}", sd.calls.borrow());
+
+        let stopped = parse_show("UnitFileState=enabled\nActiveState=inactive\nMainPID=0\n");
+        let sd = fake(stopped);
+        start_with(&sd, "ekka-backend", false).unwrap();
+        assert_eq!(*sd.calls.borrow(), ["enable -- ekka-backend.service", "start -- ekka-backend.service"]);
     }
 
     #[test]
