@@ -25,7 +25,7 @@ use crate::local_build::{self, LocalBuild};
 use crate::meter;
 use crate::platform::os::{self, Layout, ServiceInputs, LABEL_BACKEND, LABEL_ENCLAVE, LABEL_GATEWAY};
 use crate::records::Resources;
-use crate::registration::{finish, gateway_action, GatewayAction, Launchd, Registration, RestartPending};
+use crate::registration::{finish, gateway_action, restarted, GatewayAction, Launchd, Registration, RestartPending};
 use crate::release::{self, Pins};
 use crate::runtime::docker::Docker;
 use crate::tls;
@@ -93,8 +93,10 @@ impl Launchd for GatewayLaunchd {
     fn restart(&self) -> Result<()> {
         os::kickstart(self.uid, LABEL_GATEWAY)
     }
+    /// Only a pending restart calls this (`registration::finish`), so it is a restart too: a state query that failed
+    /// reads as "not loaded", and a plain start would leave a running gateway on its old trust.
     fn start(&self) -> Result<()> {
-        os::bootstrap(self.uid, LABEL_GATEWAY, &self.plist, false)
+        os::bootstrap(self.uid, LABEL_GATEWAY, &self.plist, true)
     }
     fn stop(&self) -> Result<()> {
         os::bootout(self.uid, LABEL_GATEWAY)
@@ -624,6 +626,8 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     // One already there was checked against --org above, before anything changed, and is not read again.
     identity_profile_path(args, &user)?;
     let l = Layout::system(user.uid, user.home.clone());
+    #[cfg(target_os = "linux")]
+    hold_install_lock(&l)?;
 
     println!("== what root owns");
     let dev = Owner { uid: user.uid, gid: user.gid };
@@ -632,6 +636,8 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     #[cfg(target_os = "macos")]
     let gateway = dev;
     let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway };
+    // Who writes the start records (`read_digest_record`): root on a server, the developer on a Mac.
+    let record_owner = if cfg!(target_os = "linux") { owners.root.uid } else { owners.dev.uid };
     // A Linux server's `ekka` is installed with the release, for every person and the Enclave alike.
     let ekka_program = cfg!(target_os = "linux").then(|| apply::EkkaProgram {
         path: ekka.clone(),
@@ -660,6 +666,17 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     let release_before = std::fs::read_link(l.opt().join("current")).ok();
     let mut check = Ctx::check();
     apply::root_apply(&plan, &l, owners, &pins, &roots, &mut check)?;
+    // What the adapter last started on, read now and removed once the dry run has passed, before anything it reads can
+    // change. Only a new process writes it again (below), so an install stopped in between, or a reboot that starts
+    // the adapter on files this install changed, leaves no record, and the next install restarts the adapter.
+    let adapter_record = l.adapter_started_record();
+    let adapter_started_on = read_digest_record(&adapter_record, record_owner);
+    match std::fs::remove_file(&adapter_record) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(failed(format!("removing {} before anything changes: {e}", adapter_record.display())))
+        }
+        _ => {}
+    }
     if check.changes.is_empty() {
         say("nothing root owns needs to change");
     } else {
@@ -775,7 +792,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         // The Enclave reads enclave.env only when it starts: a running one whose executor settings changed since
         // (setup wrote a new gateway, say) is restarted, or it would keep working with the old ones.
         let record = l.enclave_executor_record();
-        let started_with = read_executor_record(&record);
+        let started_with = read_digest_record(&record, record_owner);
         let now = executor.as_ref().map(|e| e.digest.as_str());
         let state = os::service_state(user.uid, LABEL_ENCLAVE);
         match enclave_action(&state, changed[LABEL_ENCLAVE], started_with.as_deref(), now) {
@@ -791,7 +808,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         let answers = wait_for_interceptor(&l.interceptor_socket(), Duration::from_secs(60));
         // Recorded only once the Enclave answers: one that did not start is restarted by the next install.
         if let Some(now) = now.filter(|n| answers && started_with.as_deref() != Some(*n)) {
-            if let Err(e) = write_executor_record(&record, now) {
+            if let Err(e) = write_digest_record(&record, now, 0o600) {
                 out.pending.push(format!(
                     "the Enclave's executor record: writing {}: {e}; the next install restarts the Enclave again",
                     record.display()
@@ -808,10 +825,13 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             let state = os::service_state(user.uid, LABEL_GATEWAY);
             match gateway_action(true, &state, changed[LABEL_GATEWAY], pending.is_some()) {
                 GatewayAction::Start => {
-                    os::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), changed[LABEL_GATEWAY])?;
+                    // Starting leaves a running process as it is. One running on the old trust (on a server, running
+                    // though not enabled at boot) is restarted, and the marker clears only for a new process.
+                    let restart = start_restarts(changed[LABEL_GATEWAY], pending.is_some());
+                    os::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), restart)?;
                     if pending.is_some()
                         && wait_for("the gateway", Duration::from_secs(30), |_| {
-                            os::service_state(user.uid, LABEL_GATEWAY).running
+                            restarted(&state, &os::service_state(user.uid, LABEL_GATEWAY))
                         })
                     {
                         let p = pending.take().expect("checked just above");
@@ -845,8 +865,55 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             if wait_for("the gateway", Duration::from_secs(60), |_| tls::probe(addr, tls::GATEWAY_DNS, &ca).is_ok()) {
                 say("the gateway answers with verified TLS on 127.0.0.1");
                 if plan.adapter.is_some() {
-                    let again = changed[LABEL_BACKEND] || adapter_config_changed;
+                    // The adapter reads its service file, configuration, release, CA, trust bundle and signing key
+                    // only when it starts. One running on others is restarted, whether they changed now or in an
+                    // install that stopped before it restarted the adapter. The record of what it started on was
+                    // removed before anything changed, and is written again once a new process runs, or as it was
+                    // when nothing it reads changed.
+                    let record = &adapter_record;
+                    let now = adapter::started_digest(&l, key.state.kid());
+                    let before = os::service_state(user.uid, LABEL_BACKEND);
+                    let again = adapter_again(
+                        changed[LABEL_BACKEND] || adapter_config_changed,
+                        adapter_started_on.as_deref(),
+                        now.as_deref(),
+                    );
                     os::bootstrap(user.uid, LABEL_BACKEND, &l.plist(LABEL_BACKEND), again)?;
+                    let started = !again
+                        || wait_for("the backend adapter's new process", Duration::from_secs(30), |_| {
+                            restarted(&before, &os::service_state(user.uid, LABEL_BACKEND))
+                        });
+                    match (started, now) {
+                        (false, _) => out.pending.push(
+                            "the backend adapter: the service manager did not confirm its restart; the next install \
+                             restarts it"
+                                .into(),
+                        ),
+                        (true, None) => out.pending.push(format!(
+                            "the backend adapter: cannot read its service file, configuration, release, CA or trust \
+                             bundle to record what it started on ({}); the next install restarts it",
+                            record.display()
+                        )),
+                        // Readable by the Enclave's user, whose status compares it (`adapter_current`): a digest only.
+                        (true, Some(now)) => {
+                            if let Err(e) = write_digest_record(record, &now, 0o644) {
+                                out.pending.push(format!(
+                                    "the adapter's start record: writing {}: {e}; the next install restarts the \
+                                     adapter again",
+                                    record.display()
+                                ));
+                            }
+                        }
+                    }
+                    if !wait_for("the backend adapter", Duration::from_secs(60), |remaining| {
+                        crate::status::socket_answers(&l.adapter_socket(), remaining).is_ok()
+                    }) {
+                        out.pending.push(format!(
+                            "the backend adapter did not answer on {}; see {}",
+                            l.adapter_socket().display(),
+                            l.logs().join("backend.log").display()
+                        ));
+                    }
                 }
             } else {
                 out.pending.push(format!("the gateway did not answer; see {}", l.logs().join("gateway.log").display()));
@@ -948,16 +1015,80 @@ fn enclave_action(
     }
 }
 
-/// The recorded digest, or `None` when there is none or it is not a digest.
-fn read_executor_record(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+/// The whole-install lock of a server, once taken: kept until this program exits.
+#[cfg(target_os = "linux")]
+static INSTALL_LOCK: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
+
+/// One install at a time on a server. The first pass takes the lock once its read-only checks pass, so a refused
+/// command line changes nothing, and keeps it until the program exits: through setup and the later passes of the
+/// same install (`install_server`). The root step holds its own lock only while it runs; this one keeps two installs
+/// from each recording the other's adapter files as the ones it started on, or one taking over the other's setup.
+#[cfg(target_os = "linux")]
+fn hold_install_lock(l: &Layout) -> Result<()> {
+    if INSTALL_LOCK.get().is_none() {
+        let _ = INSTALL_LOCK.set(install_run_lock(l, 0)?);
+    }
+    Ok(())
+}
+
+/// `D/.install-run.lock`, root's: a second install is refused at once rather than queued behind the first.
+#[cfg(target_os = "linux")]
+fn install_run_lock(l: &Layout, root: u32) -> Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{flock, openat, FlockOperation, Mode, OFlags};
+    let dir = crate::fsx::open_trusted_dir(&l.d(), &l.top, root, Some(0o755))?;
+    let fd = openat(
+        &dir,
+        ".install-run.lock",
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| crate::error::errno("taking the install lock", e))?;
+    match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(fd),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(refused(
+            "another ekka-desk-host install is running on this server; wait for it to finish, then run install again",
+        )),
+        Err(e) => Err(crate::error::errno("taking the install lock", e)),
+    }
+}
+
+/// Whether starting a service restarts it: its unit file changed, or a restart is pending. Starting leaves a running
+/// process as it is, and it keeps what it read when it started (on a server, one running though not enabled at boot
+/// is started, `ServiceState::kept`). A pending restart restarts whatever the service manager said before: a query
+/// that failed reads as "not running", and must not turn the restart into a start.
+fn start_restarts(unit_changed: bool, restart_pending: bool) -> bool {
+    unit_changed || restart_pending
+}
+
+/// Whether the adapter is (re)started: its unit or configuration changed in this install, or what it last started on
+/// (`started_on`, recorded once a new adapter answered) is not what is there now (`adapter::started_digest`). The
+/// second covers an install that wrote the new files and stopped before it restarted the adapter. With no record it
+/// is restarted once: what it read is unknown.
+fn adapter_again(changed: bool, started_on: Option<&str>, now: Option<&str>) -> bool {
+    changed || started_on.is_none() || started_on != now
+}
+
+/// The digest a service was last started on (the Enclave's executor settings, the adapter's files), or `None`
+/// when there is none or it is not a digest.
+pub(crate) fn read_digest_record(path: &Path, owner: u32) -> Option<String> {
+    use rustix::fs::{fstat, open, FileType, Mode, OFlags};
+    use std::io::Read;
+    // Never through a link, never a FIFO or device (opened without blocking), only `owner`'s regular file, and a
+    // digest's size at most.
+    let fd = open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let st = fstat(&fd).ok()?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_uid != owner || st.st_size > 128 {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::from(fd).take(128).read_to_string(&mut text).ok()?;
     let d = text.trim();
     crate::util::is_sha256_hex(d).then(|| d.to_string())
 }
 
-/// Writes the record whole: a new file beside it, 0600, renamed over it, so a link in its place is replaced rather
+/// Writes the record whole: a new file beside it, with `mode`, renamed over it, so a link in its place is replaced rather
 /// than followed.
-fn write_executor_record(path: &Path, digest: &str) -> std::io::Result<()> {
+pub(crate) fn write_digest_record(path: &Path, digest: &str, mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("sha256.new");
@@ -965,7 +1096,9 @@ fn write_executor_record(path: &Path, digest: &str) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+    // The mode exactly, whatever the umask: the Enclave's user reads the adapter's record.
+    f.set_permissions(std::fs::Permissions::from_mode(mode))?;
     f.write_all(format!("{digest}\n").as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)
@@ -1038,6 +1171,58 @@ mod tests {
         }
     }
 
+    /// A restart pending for a gateway that runs, though not enabled at boot, restarts it: starting alone leaves the
+    /// process running on the old trust. The marker then clears only for a new process: seeing the old one still run
+    /// is no restart.
+    #[test]
+    fn a_pending_restart_of_a_running_gateway_restarts_it_and_its_old_process_is_no_restart() {
+        let running_not_enabled = svc(false, true);
+        assert_eq!(gateway_action(true, &running_not_enabled, false, true), GatewayAction::Start);
+        assert!(start_restarts(false, true), "a pending restart is a restart, whatever the state query said");
+        assert!(!start_restarts(false, false), "nothing pending: left as it is");
+        assert!(start_restarts(true, false), "its unit changed");
+
+        assert!(!restarted(&running_not_enabled, &running_not_enabled.clone()), "the same process");
+        let new_process = os::ServiceState { pid: Some(8), ..running_not_enabled.clone() };
+        assert!(restarted(&running_not_enabled, &new_process));
+        assert!(restarted(&svc(false, false), &svc(true, true)), "it was not running: any process is new");
+        assert!(!restarted(&svc(false, false), &svc(true, false)), "not running yet");
+    }
+
+    /// The adapter is restarted whenever what it started on is not what is there now, also by an install that
+    /// changed nothing: an earlier one may have written its new configuration and stopped before restarting it.
+    #[test]
+    fn an_adapter_started_on_older_files_is_restarted_by_an_install_that_changed_nothing() {
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        assert!(adapter_again(false, Some(&old), Some(&new)), "an earlier install wrote the files, then stopped");
+        assert!(adapter_again(false, None, Some(&new)), "no record: restarted once");
+        assert!(!adapter_again(false, Some(&new), Some(&new)), "started on what is there");
+        assert!(adapter_again(true, Some(&new), Some(&new)), "changed now");
+    }
+
+    /// One install at a time on a server: a second is refused at once while the first holds the lock, and takes it
+    /// once the first is done.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_install_is_refused_while_one_runs() {
+        let r = crate::apply::tests::rig();
+        let me = crate::apply::tests::me().uid;
+        crate::apply::root_apply(
+            &r.plan,
+            &r.layout,
+            crate::apply::tests::owners(),
+            &r.pins,
+            &r.roots,
+            &mut Ctx::apply(),
+        )
+        .unwrap();
+        let first = install_run_lock(&r.layout, me).unwrap();
+        let e = install_run_lock(&r.layout, me).unwrap_err();
+        assert!(e.reason.contains("another ekka-desk-host install is running"), "{e}");
+        drop(first);
+        install_run_lock(&r.layout, me).unwrap();
+    }
+
     /// A service as the service manager reports it, neither failed.
     fn svc(loaded: bool, running: bool) -> os::ServiceState {
         os::ServiceState { loaded, running, pid: running.then_some(7), failed: false }
@@ -1047,10 +1232,12 @@ mod tests {
     fn the_executor_record_round_trips_and_a_bad_one_is_no_record() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("enclave-executor.sha256");
-        assert_eq!(read_executor_record(&p), None);
+        let me = crate::apply::tests::me().uid;
+        assert_eq!(read_digest_record(&p, me), None);
         let d = "c".repeat(64);
-        write_executor_record(&p, &d).unwrap();
-        assert_eq!(read_executor_record(&p).as_deref(), Some(d.as_str()));
+        write_digest_record(&p, &d, 0o600).unwrap();
+        assert_eq!(read_digest_record(&p, me).as_deref(), Some(d.as_str()));
+        assert_eq!(read_digest_record(&p, me + 1), None, "another owner's record is none");
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         // A link in its place is replaced, never written through.
@@ -1058,11 +1245,56 @@ mod tests {
         std::fs::write(&elsewhere, "keep").unwrap();
         std::fs::remove_file(&p).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &p).unwrap();
-        write_executor_record(&p, &d).unwrap();
+        write_digest_record(&p, &d, 0o600).unwrap();
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep");
         assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_file());
         std::fs::write(&p, "not a digest\n").unwrap();
-        assert_eq!(read_executor_record(&p), None);
+        assert_eq!(read_digest_record(&p, me), None);
+        std::fs::write(&p, format!("{d}\n{}", " ".repeat(200))).unwrap();
+        assert_eq!(read_digest_record(&p, me), None, "more than a digest");
+    }
+
+    /// The record is read only as its owner's small regular file: a link to a digest, or a FIFO no one writes to
+    /// (which would hang a blocking read), is no record, and reading it returns at once.
+    #[test]
+    fn a_record_that_is_a_link_or_a_fifo_is_no_record() {
+        let t = tempfile::tempdir().unwrap();
+        let me = crate::apply::tests::me().uid;
+        let real = t.path().join("real.sha256");
+        write_digest_record(&real, &"d".repeat(64), 0o644).unwrap();
+        let link = t.path().join("link.sha256");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(read_digest_record(&link, me), None);
+        let fifo = t.path().join("fifo.sha256");
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&fifo).status().unwrap().success());
+        assert_eq!(read_digest_record(&fifo, me), None);
+    }
+
+    /// The adapter's record is 0644 whatever the umask, so the Enclave's user can read it for status. The umask is
+    /// the whole process's, so the restrictive one is set in a child run of this one test, never beside other tests.
+    #[test]
+    fn a_record_has_its_mode_whatever_the_umask() {
+        const CHILD: &str = "EKKA_DESK_HOST_UMASK_CHILD";
+        let Some(dir) = std::env::var_os(CHILD) else {
+            let t = tempfile::tempdir().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "install::tests::a_record_has_its_mode_whatever_the_umask", "--test-threads=1"])
+                .env(CHILD, t.path())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let p = t.path().join("adapter-started.sha256");
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o644);
+            return;
+        };
+        rustix::process::umask(rustix::fs::Mode::from(0o077));
+        write_digest_record(&std::path::Path::new(&dir).join("adapter-started.sha256"), &"e".repeat(64), 0o644)
+            .unwrap();
     }
 
     #[test]

@@ -120,6 +120,12 @@ impl Layout {
     pub fn enclave_executor_record(&self) -> PathBuf {
         self.run_dir().join("enclave-executor.sha256")
     }
+    /// The digest of what the backend adapter was last started on (`adapter::started_digest`), recorded by install.
+    /// In D, which only root may write and everyone may read: not in `ekka`'s run folder, where the adapter's own user
+    /// could put back an old one.
+    pub fn adapter_started_record(&self) -> PathBuf {
+        self.d().join("adapter-started.sha256")
+    }
     pub fn backend_socket_dir(&self) -> PathBuf {
         self.run_dir().join("backend")
     }
@@ -964,7 +970,8 @@ impl Systemd for SystemctlAsRoot {
     }
 }
 
-/// Starts one service (and enables it at boot), restarting it when its unit file changed. One systemd left failed,
+/// Starts one service (and enables it at boot), restarting it when `changed`: its unit file changed, or a restart is
+/// asked for. One systemd left failed,
 /// for example at its start limit, has its failed state cleared first.
 pub fn bootstrap(_uid: u32, label: &str, _unit: &Path, changed: bool) -> Result<()> {
     start_with(&SystemctlAsRoot, label, changed)
@@ -984,7 +991,9 @@ fn start_with(sd: &dyn Systemd, label: &str, changed: bool) -> Result<()> {
         sd.run(&["reset-failed", "--", &unit], &format!("clearing {label}'s failed state"))?;
     }
     sd.run(&["enable", "--", &unit], &format!("enabling {label}"))?;
-    if state.running && changed {
+    // A changed unit, or a restart asked for, is a `restart`: it starts a stopped unit too, and a running one is never
+    // left as it is because a state query said it was not running.
+    if changed {
         sd.run(&["restart", "--", &unit], &format!("restarting {label}"))
     } else {
         sd.run(&["start", "--", &unit], &format!("starting {label}"))
@@ -1329,6 +1338,24 @@ mod tests {
         let sd = fake(parse_show("UnitFileState=enabled\nActiveState=active\nMainPID=7\n"));
         restart_with(&sd, "ekka-enclave").unwrap();
         assert_eq!(*sd.calls.borrow(), ["restart -- ekka-enclave.service"]);
+    }
+
+    /// A restart asked for is a `restart` whatever `systemctl show` said: a query that failed reads as "not
+    /// enabled, not running", and a `start` would then leave the running gateway on its old trust.
+    #[test]
+    fn a_restart_asked_for_is_a_restart_even_when_the_state_query_said_not_running() {
+        let fake = |st: ServiceState| FakeSystemd { state: std::cell::RefCell::new(st), calls: Default::default() };
+        let query_failed = ServiceState { loaded: false, running: false, pid: None, failed: false };
+        let sd = fake(query_failed);
+        start_with(&sd, "ekka-gateway", true).unwrap();
+        assert_eq!(
+            *sd.calls.borrow(),
+            ["daemon-reload", "enable -- ekka-gateway.service", "restart -- ekka-gateway.service"]
+        );
+        // Not asked for: a stopped unit is started, as before.
+        let sd = fake(ServiceState { loaded: false, running: false, pid: None, failed: false });
+        start_with(&sd, "ekka-gateway", false).unwrap();
+        assert_eq!(*sd.calls.borrow(), ["enable -- ekka-gateway.service", "start -- ekka-gateway.service"]);
     }
 
     #[test]
