@@ -913,10 +913,10 @@ pub struct ServiceState {
 }
 
 impl ServiceState {
-    /// Whether install may leave the service as it is: enabled, and not left failed. A failed one is started again,
-    /// its failed state cleared first (`bootstrap`), rather than waited on: nothing else would start it.
+    /// Whether install may leave the service as it is: enabled, and running. Any other is started (`bootstrap`),
+    /// rather than waited on: nothing else would start it. One systemd left failed has its failed state cleared first.
     pub fn kept(&self) -> bool {
-        self.loaded && !self.failed
+        self.loaded && self.running
     }
 }
 
@@ -1001,9 +1001,18 @@ pub fn bootout(_uid: u32, label: &str) -> Result<()> {
     systemctl(&["disable", "--now", "--", &format!("{label}.service")], &format!("stopping {label}"))
 }
 
-/// Restarts a running service, so it reads its configuration again.
+/// Restarts a running service, so it reads its configuration again. One systemd left failed since install looked has
+/// its failed state cleared first, as `bootstrap` does.
 pub fn kickstart(_uid: u32, label: &str) -> Result<()> {
-    systemctl(&["restart", "--", &format!("{label}.service")], &format!("restarting {label}"))
+    restart_with(&SystemctlAsRoot, label)
+}
+
+fn restart_with(sd: &dyn Systemd, label: &str) -> Result<()> {
+    let unit = format!("{label}.service");
+    if sd.state(label).failed {
+        sd.run(&["reset-failed", "--", &unit], &format!("clearing {label}'s failed state"))?;
+    }
+    sd.run(&["restart", "--", &unit], &format!("restarting {label}"))
 }
 
 /// Writes one unit file, root's, 0644, replacing it whole; a link in its place is refused. Returns whether it
@@ -1254,7 +1263,9 @@ mod tests {
     }
 
     /// systemd as install meets it for one unit: what `systemctl show` says, and every command, in order. Like
-    /// systemd, it refuses to start a unit it left failed at its start limit until that is cleared (`reset-failed`).
+    /// systemd within a unit's start limit interval (as measured: ten exits in 300 s), it refuses to start or
+    /// restart a unit it left failed until that is cleared (`reset-failed`). After the interval systemd would start
+    /// it without; clearing it first is right either way.
     struct FakeSystemd {
         state: std::cell::RefCell<ServiceState>,
         calls: std::cell::RefCell<Vec<String>>,
@@ -1304,9 +1315,20 @@ mod tests {
         assert!(sd.calls.borrow().is_empty(), "{:?}", sd.calls.borrow());
 
         let stopped = parse_show("UnitFileState=enabled\nActiveState=inactive\nMainPID=0\n");
+        assert!(!stopped.kept(), "enabled but not running: started, never waited on");
         let sd = fake(stopped);
         start_with(&sd, "ekka-backend", false).unwrap();
         assert_eq!(*sd.calls.borrow(), ["enable -- ekka-backend.service", "start -- ekka-backend.service"]);
+
+        // A forced restart (the Enclave's new settings, the gateway's new trust) of a unit that failed since.
+        let failed = parse_show("UnitFileState=enabled\nActiveState=failed\nMainPID=0\n");
+        let sd = fake(failed);
+        restart_with(&sd, "ekka-enclave").unwrap();
+        assert!(sd.state.borrow().running);
+        assert_eq!(*sd.calls.borrow(), ["reset-failed -- ekka-enclave.service", "restart -- ekka-enclave.service"]);
+        let sd = fake(parse_show("UnitFileState=enabled\nActiveState=active\nMainPID=7\n"));
+        restart_with(&sd, "ekka-enclave").unwrap();
+        assert_eq!(*sd.calls.borrow(), ["restart -- ekka-enclave.service"]);
     }
 
     #[test]

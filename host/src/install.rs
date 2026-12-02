@@ -727,7 +727,8 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         // Not registered, or not this installation's: never leave a gateway running on an old configuration.
         let launchd = GatewayLaunchd { uid: user.uid, plist: l.plist(LABEL_GATEWAY) };
         let stop = RestartPending::new(true, String::new());
-        if os::service_state(user.uid, LABEL_GATEWAY).loaded || pending.is_some() {
+        let state = os::service_state(user.uid, LABEL_GATEWAY);
+        if state.loaded || state.running || pending.is_some() {
             if finish(&launchd, &stop, Duration::from_secs(30))? {
                 out.changes.push("stopped the gateway: it has no registration for this installation".into());
                 if let Some(p) = pending.take() {
@@ -776,8 +777,8 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         let record = l.enclave_executor_record();
         let started_with = read_executor_record(&record);
         let now = executor.as_ref().map(|e| e.digest.as_str());
-        let loaded = os::service_state(user.uid, LABEL_ENCLAVE).kept();
-        match enclave_action(loaded, changed[LABEL_ENCLAVE], started_with.as_deref(), now) {
+        let state = os::service_state(user.uid, LABEL_ENCLAVE);
+        match enclave_action(&state, changed[LABEL_ENCLAVE], started_with.as_deref(), now) {
             EnclaveAction::Start => {
                 os::bootstrap(user.uid, LABEL_ENCLAVE, &l.plist(LABEL_ENCLAVE), changed[LABEL_ENCLAVE])?
             }
@@ -804,8 +805,8 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             ));
         } else if registered {
             say("the Enclave's interceptor answers");
-            let loaded = os::service_state(user.uid, LABEL_GATEWAY).kept();
-            match gateway_action(true, loaded, changed[LABEL_GATEWAY], pending.is_some()) {
+            let state = os::service_state(user.uid, LABEL_GATEWAY);
+            match gateway_action(true, &state, changed[LABEL_GATEWAY], pending.is_some()) {
                 GatewayAction::Start => {
                     os::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), changed[LABEL_GATEWAY])?;
                     if pending.is_some()
@@ -930,8 +931,15 @@ enum EnclaveAction {
 
 /// `started_with` is the digest recorded when the Enclave last started, `now` the one in enclave.env. An Enclave
 /// started by an install that kept no record is restarted once: what it read then is unknown.
-fn enclave_action(loaded: bool, plist_changed: bool, started_with: Option<&str>, now: Option<&str>) -> EnclaveAction {
-    if !loaded || plist_changed {
+/// `state` is the Enclave's service as the service manager reports it: only one install may keep as it is
+/// (`ServiceState::kept`) is kept or restarted, and any other is started.
+fn enclave_action(
+    state: &os::ServiceState,
+    plist_changed: bool,
+    started_with: Option<&str>,
+    now: Option<&str>,
+) -> EnclaveAction {
+    if !state.kept() || plist_changed {
         return EnclaveAction::Start;
     }
     match now {
@@ -995,17 +1003,18 @@ mod tests {
         let (a, b) = ("a".repeat(64), "b".repeat(64));
         let (a, b) = (Some(a.as_str()), Some(b.as_str()));
         // Not loaded, or its LaunchAgent changed: started fresh, whatever the record says.
-        assert_eq!(enclave_action(false, false, a, a), EnclaveAction::Start);
-        assert_eq!(enclave_action(false, false, None, b), EnclaveAction::Start);
-        assert_eq!(enclave_action(true, true, a, b), EnclaveAction::Start);
+        let (up, gone) = (svc(true, true), svc(false, false));
+        assert_eq!(enclave_action(&gone, false, a, a), EnclaveAction::Start);
+        assert_eq!(enclave_action(&gone, false, None, b), EnclaveAction::Start);
+        assert_eq!(enclave_action(&up, true, a, b), EnclaveAction::Start);
         // Running with what it started with: left alone.
-        assert_eq!(enclave_action(true, false, a, a), EnclaveAction::Keep);
+        assert_eq!(enclave_action(&up, false, a, a), EnclaveAction::Keep);
         // Running, and setup wrote new executor settings since: restarted.
-        assert_eq!(enclave_action(true, false, a, b), EnclaveAction::Restart);
+        assert_eq!(enclave_action(&up, false, a, b), EnclaveAction::Restart);
         // Running, started by an install that kept no record: restarted once.
-        assert_eq!(enclave_action(true, false, None, a), EnclaveAction::Restart);
+        assert_eq!(enclave_action(&up, false, None, a), EnclaveAction::Restart);
         // No enclave.env to read: nothing to compare, left alone.
-        assert_eq!(enclave_action(true, false, a, None), EnclaveAction::Keep);
+        assert_eq!(enclave_action(&up, false, a, None), EnclaveAction::Keep);
     }
 
     /// A service systemd left failed (enabled, not running) is started by install, the Enclave and the gateway alike,
@@ -1013,12 +1022,25 @@ mod tests {
     #[test]
     fn a_failed_service_is_started_not_kept() {
         let failed = os::ServiceState { loaded: true, running: false, pid: None, failed: true };
-        assert_eq!(enclave_action(failed.kept(), false, None, None), EnclaveAction::Start);
-        assert_eq!(gateway_action(true, failed.kept(), false, false), GatewayAction::Start);
-        assert_eq!(gateway_action(true, failed.kept(), false, true), GatewayAction::Start, "a pending restart too");
-        let up = os::ServiceState { loaded: true, running: true, pid: Some(7), failed: false };
-        assert_eq!(enclave_action(up.kept(), false, None, None), EnclaveAction::Keep);
-        assert_eq!(gateway_action(true, up.kept(), false, false), GatewayAction::Keep);
+        assert_eq!(enclave_action(&failed, false, None, None), EnclaveAction::Start);
+        assert_eq!(gateway_action(true, &failed, false, false), GatewayAction::Start);
+        assert_eq!(gateway_action(true, &failed, false, true), GatewayAction::Start, "a pending restart too");
+        let up = svc(true, true);
+        assert_eq!(enclave_action(&up, false, None, None), EnclaveAction::Keep);
+        assert_eq!(gateway_action(true, &up, false, false), GatewayAction::Keep);
+        // On a server, enabled but not running (as after an install stopped between clearing a failed state and the
+        // start): started too, never waited on. A Mac's launchd starts a loaded job again itself.
+        #[cfg(target_os = "linux")]
+        {
+            let stopped = svc(true, false);
+            assert_eq!(enclave_action(&stopped, false, None, None), EnclaveAction::Start);
+            assert_eq!(gateway_action(true, &stopped, false, false), GatewayAction::Start);
+        }
+    }
+
+    /// A service as the service manager reports it, neither failed.
+    fn svc(loaded: bool, running: bool) -> os::ServiceState {
+        os::ServiceState { loaded, running, pid: running.then_some(7), failed: false }
     }
 
     #[test]
