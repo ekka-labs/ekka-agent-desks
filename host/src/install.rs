@@ -626,6 +626,10 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     // One already there was checked against --org above, before anything changed, and is not read again.
     identity_profile_path(args, &user)?;
     let l = Layout::system(user.uid, user.home.clone());
+    // One install at a time on a server. The root step holds its own lock only while it runs; this one covers the
+    // whole install, so two at once cannot each record the other's adapter files as the ones it started on.
+    #[cfg(target_os = "linux")]
+    let _one_install = install_run_lock(&l, 0)?;
 
     println!("== what root owns");
     let dev = Owner { uid: user.uid, gid: user.gid };
@@ -636,17 +640,6 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway };
     // Who writes the start records (`read_digest_record`): root on a server, the developer on a Mac.
     let record_owner = if cfg!(target_os = "linux") { owners.root.uid } else { owners.dev.uid };
-    // What the adapter last started on, read now and removed before anything it reads can change. Only a new process
-    // writes it again (below), so an install stopped in between, or a reboot that starts the adapter on files this
-    // install changed, leaves no record, and the next install restarts the adapter.
-    let adapter_record = l.adapter_started_record();
-    let adapter_started_on = read_digest_record(&adapter_record, record_owner);
-    match std::fs::remove_file(&adapter_record) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(failed(format!("removing {} before anything changes: {e}", adapter_record.display())))
-        }
-        _ => {}
-    }
     // A Linux server's `ekka` is installed with the release, for every person and the Enclave alike.
     let ekka_program = cfg!(target_os = "linux").then(|| apply::EkkaProgram {
         path: ekka.clone(),
@@ -675,6 +668,17 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     let release_before = std::fs::read_link(l.opt().join("current")).ok();
     let mut check = Ctx::check();
     apply::root_apply(&plan, &l, owners, &pins, &roots, &mut check)?;
+    // What the adapter last started on, read now and removed once the dry run has passed, before anything it reads can
+    // change. Only a new process writes it again (below), so an install stopped in between, or a reboot that starts
+    // the adapter on files this install changed, leaves no record, and the next install restarts the adapter.
+    let adapter_record = l.adapter_started_record();
+    let adapter_started_on = read_digest_record(&adapter_record, record_owner);
+    match std::fs::remove_file(&adapter_record) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(failed(format!("removing {} before anything changes: {e}", adapter_record.display())))
+        }
+        _ => {}
+    }
     if check.changes.is_empty() {
         say("nothing root owns needs to change");
     } else {
@@ -1013,6 +1017,28 @@ fn enclave_action(
     }
 }
 
+/// The whole-install lock of a server: `D/.install-run.lock`, root's, held until install returns. A second install
+/// is refused at once rather than queued behind the first.
+#[cfg(target_os = "linux")]
+fn install_run_lock(l: &Layout, root: u32) -> Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{flock, openat, FlockOperation, Mode, OFlags};
+    let dir = crate::fsx::open_trusted_dir(&l.d(), &l.top, root, Some(0o755))?;
+    let fd = openat(
+        &dir,
+        ".install-run.lock",
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| crate::error::errno("taking the install lock", e))?;
+    match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(fd),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(refused(
+            "another ekka-desk-host install is running on this server; wait for it to finish, then run install again",
+        )),
+        Err(e) => Err(crate::error::errno("taking the install lock", e)),
+    }
+}
+
 /// Whether starting a service restarts it: its unit file changed, or a restart is pending. Starting leaves a running
 /// process as it is, and it keeps what it read when it started (on a server, one running though not enabled at boot
 /// is started, `ServiceState::kept`). A pending restart restarts whatever the service manager said before: a query
@@ -1159,6 +1185,29 @@ mod tests {
         assert!(adapter_again(false, None, Some(&new)), "no record: restarted once");
         assert!(!adapter_again(false, Some(&new), Some(&new)), "started on what is there");
         assert!(adapter_again(true, Some(&new), Some(&new)), "changed now");
+    }
+
+    /// One install at a time on a server: a second is refused at once while the first holds the lock, and takes it
+    /// once the first is done.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_install_is_refused_while_one_runs() {
+        let r = crate::apply::tests::rig();
+        let me = crate::apply::tests::me().uid;
+        crate::apply::root_apply(
+            &r.plan,
+            &r.layout,
+            crate::apply::tests::owners(),
+            &r.pins,
+            &r.roots,
+            &mut Ctx::apply(),
+        )
+        .unwrap();
+        let first = install_run_lock(&r.layout, me).unwrap();
+        let e = install_run_lock(&r.layout, me).unwrap_err();
+        assert!(e.reason.contains("another ekka-desk-host install is running"), "{e}");
+        drop(first);
+        install_run_lock(&r.layout, me).unwrap();
     }
 
     /// A service as the service manager reports it, neither failed.
