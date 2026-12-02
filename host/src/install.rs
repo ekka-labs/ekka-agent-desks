@@ -626,10 +626,8 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     // One already there was checked against --org above, before anything changed, and is not read again.
     identity_profile_path(args, &user)?;
     let l = Layout::system(user.uid, user.home.clone());
-    // One install at a time on a server. The root step holds its own lock only while it runs; this one covers the
-    // whole install, so two at once cannot each record the other's adapter files as the ones it started on.
     #[cfg(target_os = "linux")]
-    let _one_install = install_run_lock(&l, 0)?;
+    hold_install_lock(&l)?;
 
     println!("== what root owns");
     let dev = Owner { uid: user.uid, gid: user.gid };
@@ -1017,8 +1015,23 @@ fn enclave_action(
     }
 }
 
-/// The whole-install lock of a server: `D/.install-run.lock`, root's, held until install returns. A second install
-/// is refused at once rather than queued behind the first.
+/// The whole-install lock of a server, once taken: kept until this program exits.
+#[cfg(target_os = "linux")]
+static INSTALL_LOCK: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
+
+/// One install at a time on a server. The first pass takes the lock once its read-only checks pass, so a refused
+/// command line changes nothing, and keeps it until the program exits: through setup and the later passes of the
+/// same install (`install_server`). The root step holds its own lock only while it runs; this one keeps two installs
+/// from each recording the other's adapter files as the ones it started on, or one taking over the other's setup.
+#[cfg(target_os = "linux")]
+fn hold_install_lock(l: &Layout) -> Result<()> {
+    if INSTALL_LOCK.get().is_none() {
+        let _ = INSTALL_LOCK.set(install_run_lock(l, 0)?);
+    }
+    Ok(())
+}
+
+/// `D/.install-run.lock`, root's: a second install is refused at once rather than queued behind the first.
 #[cfg(target_os = "linux")]
 fn install_run_lock(l: &Layout, root: u32) -> Result<std::os::fd::OwnedFd> {
     use rustix::fs::{flock, openat, FlockOperation, Mode, OFlags};
