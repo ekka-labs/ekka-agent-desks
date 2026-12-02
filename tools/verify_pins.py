@@ -1,8 +1,11 @@
-"""Check deploy/pins.json, this setup's committed pins for NVIDIA's OpenShell gateway and supervisor.
+"""Check deploy/pins.json, this setup's committed pins for NVIDIA's OpenShell and EKKA's backend adapter.
 
     python3 tools/verify_pins.py                    shape only: digests and checksums are well formed
     python3 tools/verify_pins.py --online           + each release tarball matches NVIDIA's checksums file,
-                                                      and the binary inside it matches the committed sha256
+                                                      and the binary inside it matches the committed sha256;
+                                                      + each pinned adapter archive is the one ekka-backend's
+                                                      release workflow built and signed for that version
+                                                      (needs docker, for the pinned cosign)
     python3 tools/verify_pins.py --online --images  + the binary inside each pinned image matches too (needs docker)
     ... --machine <uname -m>                        only that processor type (an install checks its own only)
 
@@ -11,6 +14,13 @@ NVIDIA's checksummed release tarball AND the binary in the image this setup runs
 setup installs on (PLATFORMS, keyed by `uname -m`) has its own release tarball and its own sha256, and each
 is checked; the image is one multi-platform index, read once per platform. Setup compares against these
 committed values, never against a page it fetches at run time.
+
+The installer checks an adapter archive against its pin and the release's own checksum file, so the pin alone
+decides which program runs. Here, when the pin is made, each pinned adapter archive (a pin with a version) must
+hash to archive_sha256 AND to its line in the release's checksum file, carry a keyless signature by exactly
+ekka-backend's release workflow (ekka_backend.release_workflow) run for the tag v<version>, and hold the program
+whose sha256 is binary_sha256. The downloads go into a fresh temporary folder; nothing in them is run, and only
+the named program is read out of the archive, in memory.
 """
 import hashlib
 import io
@@ -22,6 +32,7 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PINS = os.path.join(ROOT, "deploy", "pins.json")
@@ -31,6 +42,22 @@ COMPONENTS = ("gateway", "supervisor", "sandbox")
 # `uname -m` of each machine this setup installs on, and the image platform docker runs there.
 PLATFORMS = {"x86_64": "linux/amd64", "aarch64": "linux/arm64"}
 
+# EKKA's backend adapter: ekka-backend's release workflow publishes, for a version tag, an archive per platform,
+# a keyless cosign bundle beside each archive (<archive>.cosign.bundle) and one checksum file for all of them.
+BACKEND = "https://github.com/ekka-labs/ekka-backend"
+BACKEND_SUMS = "ekka-backend-checksums-sha256.txt"
+BACKEND_BINARY = "ekka-backend"
+ISSUER = "https://token.actions.githubusercontent.com"
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+WORKFLOW = re.compile(r"\.github/workflows/[A-Za-z0-9_-]+\.ya?ml")
+COSIGN = re.compile(r"gcr\.io/projectsigstore/cosign:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}")
+# Each adapter archive pin, by where it sits in pins.json, and the release target its archive is built for.
+ADAPTERS = {"macos": "aarch64-apple-darwin",
+            "linux.x86_64": "x86_64-unknown-linux-musl",
+            "linux.aarch64": "aarch64-unknown-linux-musl"}
+# One line of a checksum file as sha256sum and `shasum -a 256` write it: `<sha256>  <file name>`.
+SUM_LINE = re.compile(r"([0-9a-f]{64})  (.+)")
+
 
 def binary_sha256(pins, name, machine_name):
     """The committed sha256 of a component's binary for one processor type."""
@@ -38,8 +65,12 @@ def binary_sha256(pins, name, machine_name):
 
 
 def load(path=PINS):
+    return load_all(path)["openshell"]
+
+
+def load_all(path=PINS):
     with open(path) as f:
-        return json.load(f)["openshell"]
+        return json.load(f)
 
 
 def shape_errors(pins):
@@ -137,9 +168,129 @@ def image_binary_sha256(pins, name, machine_name):
         subprocess.run(["docker", "rm", cid], stdout=subprocess.DEVNULL)
 
 
+def adapter_pin(doc, where):
+    """The ekka_backend archive pin in the section `where` names ("macos", "linux.x86_64", ...)."""
+    node = doc
+    for key in where.split("."):
+        node = node.get(key) if isinstance(node, dict) else None
+    node = node.get("ekka_backend") if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else {}
+
+
+def adapter_shape_errors(doc):
+    """Every reason the adapter pins are malformed. A pin with no version is not pinned yet and is skipped."""
+    errors = []
+    b = doc.get("ekka_backend") or {}
+    if not WORKFLOW.fullmatch(str(b.get("release_workflow"))):
+        errors.append("ekka_backend.release_workflow is not .github/workflows/<name>.yml")
+    if not COSIGN.fullmatch(str(b.get("cosign_image"))):
+        errors.append("ekka_backend.cosign_image is not gcr.io/projectsigstore/cosign:v<version>@sha256:<64 hex>")
+    for where, target in ADAPTERS.items():
+        a = adapter_pin(doc, where)
+        if a.get("version") is None:
+            continue
+        at = f"{where}.ekka_backend"
+        if not VERSION.fullmatch(str(a["version"])):
+            errors.append(f"{at}.version is not MAJOR.MINOR.PATCH")
+        if a.get("release") != f"{BACKEND}/releases/download":
+            errors.append(f"{at}.release is not ekka-backend's download URL")
+        if a.get("release_asset") != f"ekka-backend-{target}.tar.gz":
+            errors.append(f"{at}.release_asset is not ekka-backend's {target} archive")
+        if a.get("release_checksums") != BACKEND_SUMS:
+            errors.append(f"{at}.release_checksums is not {BACKEND_SUMS}")
+        if a.get("binary") != BACKEND_BINARY:
+            errors.append(f"{at}.binary is not {BACKEND_BINARY}")
+        for key in ("archive_sha256", "binary_sha256"):
+            if not HEX64.fullmatch(str(a.get(key))):
+                errors.append(f"{at}.{key} is not 64 lowercase hex")
+    return errors
+
+
+def adapter_signer(doc, version):
+    """The one identity that may sign an adapter archive of `version`: ekka-backend's release workflow, as
+    ekka_backend.release_workflow names it, run for exactly the tag v<version>. An exact identity, not a pattern:
+    a signature from the same workflow for another tag is refused."""
+    return f"{BACKEND}/{doc['ekka_backend']['release_workflow']}@refs/tags/v{version}"
+
+
+def cosign_verify_blob(cosign_image, folder, blob, bundle, identity, run=subprocess.run):
+    """None when the pinned cosign finds `bundle` a valid keyless signature of `blob` (both files in `folder`) by
+    exactly `identity`, certified by GitHub Actions; otherwise cosign's last line of complaint. The folder is
+    mounted read-only; cosign runs as its image's own user."""
+    r = run(["docker", "run", "--rm", "--mount", f"type=bind,source={folder},target=/blobs,readonly", cosign_image,
+             "verify-blob", "--bundle", f"/blobs/{bundle}",
+             "--certificate-identity", identity, "--certificate-oidc-issuer", ISSUER, f"/blobs/{blob}"],
+            capture_output=True, text=True)
+    if r.returncode == 0:
+        return None
+    said = [" ".join(line.split()) for line in (r.stderr or "").splitlines() if line.strip()]
+    return (said[-1] if said else f"cosign exited {r.returncode}")[:300]
+
+
+def program_sha256(path, name):
+    """The sha256 of the one regular file called `name` at the top of the gzip tarball at `path`, read in memory
+    (nothing is written out, nothing is run); None when there is not exactly one."""
+    with tarfile.open(path, mode="r:gz") as t:
+        found = [m for m in t.getmembers() if m.name == name]
+        if len(found) != 1 or not found[0].isreg():
+            return None
+        h, f = hashlib.sha256(), t.extractfile(found[0])
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+        return h.hexdigest()
+
+
+def adapter_archive_error(doc, where, fetch=fetch, run=subprocess.run):
+    """Why the adapter archive pinned in `where` is not the one ekka-backend's release workflow built and signed
+    for the pinned version; None when it is. One line, naming what did not match."""
+    a = adapter_pin(doc, where)
+    version, asset, sums = a["version"], a["release_asset"], a["release_checksums"]
+    identity = adapter_signer(doc, version)
+    with tempfile.TemporaryDirectory() as folder:
+        # A fresh folder per pin, local names fixed here (never taken from the release). The pinned cosign runs as
+        # its image's own user and reads the folder through a read-only mount, so it must be able to read it.
+        os.chmod(folder, 0o755)
+        got = {}
+        for local, remote in (("archive.tar.gz", asset), ("archive.tar.gz.cosign.bundle", f"{asset}.cosign.bundle"),
+                              ("checksums.txt", sums)):
+            url = f"{a['release']}/v{version}/{remote}"
+            try:
+                got[local] = fetch(url)
+            except (OSError, ValueError) as e:   # urllib's network and HTTP errors are OSErrors
+                return f"cannot download {remote} from the v{version} release: {' '.join(str(e).split())}"
+            with open(os.path.join(folder, local), "xb") as f:
+                f.write(got[local])
+            os.chmod(os.path.join(folder, local), 0o644)
+        archive_sha = hashlib.sha256(got["archive.tar.gz"]).hexdigest()
+        if archive_sha != a["archive_sha256"]:
+            return f"{asset} has sha256 {archive_sha}, not the pinned archive_sha256 {a['archive_sha256']}"
+        listed = [m.group(1) for m in (SUM_LINE.fullmatch(line) for line in
+                                       got["checksums.txt"].decode("utf-8", errors="replace").splitlines())
+                  if m and m.group(2) == asset]
+        if len(listed) != 1:
+            return f"{sums} lists {asset} {len(listed)} times, not once"
+        if listed[0] != archive_sha:
+            return f"{sums} lists {asset} as {listed[0]}, not its sha256 {archive_sha}"
+        complaint = cosign_verify_blob(doc["ekka_backend"]["cosign_image"], folder, "archive.tar.gz",
+                                       "archive.tar.gz.cosign.bundle", identity, run=run)
+        if complaint is not None:
+            return f"{asset} is not signed by {identity}: {complaint}"
+        try:
+            program = program_sha256(os.path.join(folder, "archive.tar.gz"), a["binary"])
+        except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
+            return f"{asset} is not a gzip tarball: {' '.join(str(e).split())}"
+        if program is None:
+            return f"{asset} holds no single regular file named {a['binary']}"
+        if program != a["binary_sha256"]:
+            return (f"the {a['binary']} in {asset} has sha256 {program}, "
+                    f"not the pinned binary_sha256 {a['binary_sha256']}")
+    return None
+
+
 def main(argv):
-    pins = load()
-    errors = shape_errors(pins)
+    doc = load_all()
+    pins = doc["openshell"]
+    errors = shape_errors(pins) + adapter_shape_errors(doc)
     if errors:
         print("\n".join(f"pins: {e}" for e in errors))
         return 1
@@ -173,6 +324,16 @@ def main(argv):
                 ok = got == want
                 failed |= not ok
                 print(f"pins: {name} {m} binary in {where}: {'matches' if ok else 'DIFFERS: ' + got}")
+    adapters = [f"linux.{m}" for m in machines] if "--machine" in argv else list(ADAPTERS)
+    for where in adapters if "--online" in argv else []:
+        version = adapter_pin(doc, where).get("version")
+        if version is None:
+            print(f"pins: {where}.ekka_backend: no adapter version pinned, its release check is skipped")
+            continue
+        why = adapter_archive_error(doc, where)
+        failed |= why is not None
+        print(f"pins: {where}.ekka_backend v{version}: " + (why or "the pinned archive, listed in its release's "
+              f"checksum file, signed by {adapter_signer(doc, version)}, and its program is the pinned binary"))
     return 1 if failed else 0
 
 

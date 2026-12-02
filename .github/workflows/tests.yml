@@ -144,13 +144,16 @@ jobs:
     # NVIDIA signs neither the gateway nor the supervisor image, so this setup pins the binary: the committed
     # sha256 in deploy/pins.json must equal the binary in NVIDIA's checksummed release tarball AND the
     # binary inside the pinned image. Online on purpose; setup itself compares only against committed values.
+    # Each backend adapter archive pinned with a version must also be the one ekka-backend's release workflow
+    # (ekka_backend.release_workflow) built and signed for exactly v<version>, checked with the pinned cosign
+    # (ekka_backend.cosign_image): its sha256, its checksum line, its signature and the program inside it.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: The committed pins match NVIDIA's release and the pinned images
+      - name: The committed pins match NVIDIA's release, the pinned images and the signed adapter releases
         run: python3 tools/verify_pins.py --online --images
       - name: Is a desk image pinned for the native Mac host
         # ekka-desk-host pulls macos.desk_image by digest and checks only what Docker reports; the signature is

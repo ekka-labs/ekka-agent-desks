@@ -22,7 +22,8 @@ profiles in `providers/`.
   release build that `release-host.yml` ships.
 - `host-deny`: licenses, sources and advisories for `host/Cargo.lock`.
 - `pins`: `python3 tools/verify_pins.py --online --images` reads NVIDIA's releases and the pinned images over the
-  network, and each pinned desk image is checked as a signed kit release with cosign.
+  network, checks each pinned backend adapter archive is ekka-backend's signed release for exactly its version,
+  and each pinned desk image is checked as a signed kit release with cosign.
 - `public-check`: this repository is public. Commit messages and PR text carry no private links, no session links and
   no co-author trailers.
 
