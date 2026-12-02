@@ -898,8 +898,9 @@ pub fn root_apply(
         ctx.file(run.as_ref(), &l.run_dir(), registration::RESTART_PENDING, &marker.bytes(), 0o644, root)?;
     }
     // The adapter's also takes two values from the plan: the enrolled Enclave's node id and Govern's gate-token
-    // keys, which install reads and fetches. Root checks their form only (`RootPlan::check`). On a Mac they come
-    // from the developer's side, and the adapter runs as that developer, with the developer's own key.
+    // keys, which install reads and fetches. Root checks their form only (the keys in `RootPlan::check`, the node
+    // id in `adapter::config_bytes`). On a Mac they come from the developer's side, and the adapter runs as that
+    // developer, with the developer's own key.
     if let Some(inputs) = &plan.adapter {
         let issuer = identity::issuer(&binding.env, &binding.org)?;
         // The desk-pass sign-in only when this installation's registration names this key and the pinned adapter
@@ -2221,6 +2222,16 @@ pub(crate) mod tests {
         let dir = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut r = rig();
+        // What install stages on a Mac is the developer's own file, which is all root reads (`open_staged`): the
+        // gateway, staged as the developer in a folder of theirs, not in root's temporary folder.
+        let stage = dir.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let staged = stage.join("openshell-gateway");
+        std::fs::write(&staged, fake_program()).unwrap();
+        for p in [&stage, &staged] {
+            std::os::unix::fs::chown(p, Some(dev.uid), Some(dev.gid)).unwrap();
+        }
+        r.plan.gateway_staged = staged;
         let top = dir.path().join("root");
         std::fs::create_dir(&top).unwrap();
         std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o755)).unwrap();
