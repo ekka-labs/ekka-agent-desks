@@ -22,7 +22,7 @@ tag. Then it installs the program from those same bytes, atomically.
 
 ```sh
 /usr/bin/sudo /usr/bin/env -i PATH=/usr/bin:/bin HOME=/var/root /bin/sh -euc '
-v=0.2.0
+v=0.2.1
 L=/usr/local/libexec/ekka-desk-host
 for p in /usr /usr/local /usr/local/libexec "$L"; do
   [ -e "$p" ] || /bin/mkdir -m 0755 "$p"
@@ -56,7 +56,7 @@ cosign for it, and needs `curl`.
 
 ```sh
 /usr/bin/sudo /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root /bin/sh -euc '
-v=0.2.0
+v=0.2.1
 case "$(/usr/bin/uname -m)" in
   x86_64) t=x86_64-unknown-linux-musl; c=cosign-linux-amd64; s=c3b4f5410e608af03a5eb0aaac84a4313d8da131248e08ff1759ac70c79d1644 ;;
   aarch64) t=aarch64-unknown-linux-musl; c=cosign-linux-arm64; s=426193b4c5da4d4d643e822f48fe0cc8a476ca1782a272704831f5a0cef716d7 ;;
