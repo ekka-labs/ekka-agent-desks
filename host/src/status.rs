@@ -611,7 +611,8 @@ fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server
     }
     // An adapter with a configuration runs as a service, on a server and on a Mac alike: current only on its files
     // as they are now. Install's start records are root's on a server and the developer's on a Mac.
-    if (server || pins.adapter.is_some()) && std::fs::symlink_metadata(l.adapter_config()).is_ok() {
+    // Whether or not this release pins one: a local build's adapter left behind still runs on its configuration.
+    if std::fs::symlink_metadata(l.adapter_config()).is_ok() {
         let owner = if server { owners.root.uid } else { owners.dev.uid };
         checks.push(from("adapter_current", adapter_current(l, key.kid(), owner)));
     }
@@ -923,6 +924,10 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&release, &link).unwrap();
         assert_eq!(current(&kid), Ok(()));
+        // A configured adapter is checked even when this release pins none (a local build's, left behind).
+        r.pins.adapter = None;
+        let s = status_for(l, &r.pins, None, owners, false);
+        assert!(s.checks.iter().any(|c| c.id == "adapter_current"), "{:?}", s.checks);
     }
 
     #[test]

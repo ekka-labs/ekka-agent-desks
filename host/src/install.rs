@@ -93,8 +93,10 @@ impl Launchd for GatewayLaunchd {
     fn restart(&self) -> Result<()> {
         os::kickstart(self.uid, LABEL_GATEWAY)
     }
+    /// Only a pending restart calls this (`registration::finish`), so it is a restart too: a state query that failed
+    /// reads as "not loaded", and a plain start would leave a running gateway on its old trust.
     fn start(&self) -> Result<()> {
-        os::bootstrap(self.uid, LABEL_GATEWAY, &self.plist, false)
+        os::bootstrap(self.uid, LABEL_GATEWAY, &self.plist, true)
     }
     fn stop(&self) -> Result<()> {
         os::bootout(self.uid, LABEL_GATEWAY)
@@ -632,6 +634,19 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
     #[cfg(target_os = "macos")]
     let gateway = dev;
     let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway };
+    // Who writes the start records (`read_digest_record`): root on a server, the developer on a Mac.
+    let record_owner = if cfg!(target_os = "linux") { owners.root.uid } else { owners.dev.uid };
+    // What the adapter last started on, read now and removed before anything it reads can change. Only a new process
+    // writes it again (below), so an install stopped in between, or a reboot that starts the adapter on files this
+    // install changed, leaves no record, and the next install restarts the adapter.
+    let adapter_record = l.adapter_started_record();
+    let adapter_started_on = read_digest_record(&adapter_record, record_owner);
+    match std::fs::remove_file(&adapter_record) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(failed(format!("removing {} before anything changes: {e}", adapter_record.display())))
+        }
+        _ => {}
+    }
     // A Linux server's `ekka` is installed with the release, for every person and the Enclave alike.
     let ekka_program = cfg!(target_os = "linux").then(|| apply::EkkaProgram {
         path: ekka.clone(),
@@ -720,8 +735,6 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
         gateway_key_b64: &key_b64,
         installation_id: &binding.installation_id,
     };
-    // Who writes the start records (`read_digest_record`): root on a server, the developer on a Mac.
-    let record_owner = if cfg!(target_os = "linux") { owners.root.uid } else { owners.dev.uid };
     // A restart (or stop) the root step asked for, now or in an earlier install that did not finish it.
     let marker = l.run_dir().join(crate::registration::RESTART_PENDING);
     let mut pending: Option<RestartPending> = read_pending(&marker, user.uid)?;
@@ -852,29 +865,17 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
                 if plan.adapter.is_some() {
                     // The adapter reads its service file, configuration, release, CA, trust bundle and signing key
                     // only when it starts. One running on others is restarted, whether they changed now or in an
-                    // install that stopped before it restarted the adapter. The record of what it started on is
-                    // removed before a restart and written only once a new process runs, so an install stopped in
-                    // between leaves none, and the next install restarts the adapter again.
-                    let record = l.adapter_started_record();
+                    // install that stopped before it restarted the adapter. The record of what it started on was
+                    // removed before anything changed, and is written again once a new process runs, or as it was
+                    // when nothing it reads changed.
+                    let record = &adapter_record;
                     let now = adapter::started_digest(&l, key.state.kid());
-                    let started_on = read_digest_record(&record, record_owner);
                     let before = os::service_state(user.uid, LABEL_BACKEND);
                     let again = adapter_again(
                         changed[LABEL_BACKEND] || adapter_config_changed,
-                        started_on.as_deref(),
+                        adapter_started_on.as_deref(),
                         now.as_deref(),
                     );
-                    if again {
-                        match std::fs::remove_file(&record) {
-                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                                return Err(failed(format!(
-                                    "removing {} before the adapter restarts: {e}",
-                                    record.display()
-                                )))
-                            }
-                            _ => {}
-                        }
-                    }
                     os::bootstrap(user.uid, LABEL_BACKEND, &l.plist(LABEL_BACKEND), again)?;
                     let started = !again
                         || wait_for("the backend adapter's new process", Duration::from_secs(30), |_| {
@@ -893,7 +894,7 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
                         )),
                         // Readable by the Enclave's user, whose status compares it (`adapter_current`): a digest only.
                         (true, Some(now)) => {
-                            if let Err(e) = write_digest_record(&record, &now, 0o644) {
+                            if let Err(e) = write_digest_record(record, &now, 0o644) {
                                 out.pending.push(format!(
                                     "the adapter's start record: writing {}: {e}; the next install restarts the \
                                      adapter again",
@@ -1207,16 +1208,31 @@ mod tests {
         assert_eq!(read_digest_record(&fifo, me), None);
     }
 
-    /// The adapter's record is 0644 whatever the umask, so the Enclave's user can read it for status.
+    /// The adapter's record is 0644 whatever the umask, so the Enclave's user can read it for status. The umask is
+    /// the whole process's, so the restrictive one is set in a child run of this one test, never beside other tests.
     #[test]
     fn a_record_has_its_mode_whatever_the_umask() {
-        let t = tempfile::tempdir().unwrap();
-        let p = t.path().join("adapter-started.sha256");
-        let old = rustix::process::umask(rustix::fs::Mode::from(0o077));
-        let written = write_digest_record(&p, &"e".repeat(64), 0o644);
-        rustix::process::umask(old);
-        written.unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o644);
+        const CHILD: &str = "EKKA_DESK_HOST_UMASK_CHILD";
+        let Some(dir) = std::env::var_os(CHILD) else {
+            let t = tempfile::tempdir().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "install::tests::a_record_has_its_mode_whatever_the_umask", "--test-threads=1"])
+                .env(CHILD, t.path())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let p = t.path().join("adapter-started.sha256");
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o644);
+            return;
+        };
+        rustix::process::umask(rustix::fs::Mode::from(0o077));
+        write_digest_record(&std::path::Path::new(&dir).join("adapter-started.sha256"), &"e".repeat(64), 0o644)
+            .unwrap();
     }
 
     #[test]

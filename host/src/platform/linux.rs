@@ -121,8 +121,10 @@ impl Layout {
         self.run_dir().join("enclave-executor.sha256")
     }
     /// The digest of what the backend adapter was last started on (`adapter::started_digest`), recorded by install.
+    /// In D, which only root may write and everyone may read: not in `ekka`'s run folder, where the adapter's own user
+    /// could put back an old one.
     pub fn adapter_started_record(&self) -> PathBuf {
-        self.run_dir().join("adapter-started.sha256")
+        self.d().join("adapter-started.sha256")
     }
     pub fn backend_socket_dir(&self) -> PathBuf {
         self.run_dir().join("backend")
