@@ -774,6 +774,8 @@ pub struct Agent {
     pub writes: Vec<PathBuf>,
     /// Units it needs running first.
     pub after: Vec<&'static str>,
+    /// Exit codes after which systemd must not restart it: the program saying a restart cannot fix this.
+    pub stop_on_exit: Vec<u8>,
 }
 
 /// What the services are given.
@@ -819,6 +821,9 @@ pub fn enclave_agent(l: &Layout, i: &ServiceInputs) -> Agent {
         groups: vec![GATEWAY_USER],
         writes: vec![l.enclave_home(), l.run_dir(), l.interceptor_dir(), l.permits_dir()],
         after: vec!["network-online.target"],
+        // 72: Govern presented a valid certificate this Enclave does not pin. Restarting cannot change that and
+        // only loops; the Enclave stays stopped until it is re-pinned (`ekka enclave repin`).
+        stop_on_exit: vec![72],
     }
 }
 
@@ -845,6 +850,7 @@ pub fn gateway_agent(l: &Layout) -> Agent {
         groups: vec!["docker"],
         writes: vec![g],
         after: vec!["docker.service", "ekka-enclave.service"],
+        stop_on_exit: vec![],
     }
 }
 
@@ -860,6 +866,7 @@ pub fn backend_agent(l: &Layout) -> Agent {
         groups: vec![],
         writes: vec![l.backend_dir(), l.backend_socket_dir()],
         after: vec!["ekka-gateway.service"],
+        stop_on_exit: vec![],
     }
 }
 
@@ -893,6 +900,10 @@ pub fn render_plist(a: &Agent) -> String {
         u.push_str(&format!("Environment={}\n", quote(&format!("{k}={v}"))));
     }
     u.push_str("UMask=0077\nRestart=always\nRestartSec=5\n");
+    if !a.stop_on_exit.is_empty() {
+        let codes: Vec<String> = a.stop_on_exit.iter().map(u8::to_string).collect();
+        u.push_str(&format!("RestartPreventExitStatus={}\n", codes.join(" ")));
+    }
     u.push_str(&format!("StandardOutput=append:{}\nStandardError=inherit\n", s(&a.log)));
     u.push_str(
         "NoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nProtectKernelTunables=yes\n\
@@ -1259,6 +1270,10 @@ mod tests {
         assert!(u.contains("Requires=docker.service"), "{u}");
         let e = render_plist(&enclave_agent(&l, &inputs()));
         assert!(!e.contains("Requires=docker.service") && !e.contains("docker"), "{e}");
+        // The Enclave alone stops on 72 (a Govern certificate it does not pin); the others always restart.
+        assert!(e.contains("Restart=always\nRestartSec=5\nRestartPreventExitStatus=72\n"), "{e}");
+        assert!(!u.contains("RestartPreventExitStatus"), "{u}");
+        assert!(!render_plist(&backend_agent(&l)).contains("RestartPreventExitStatus"));
         // An environment value is one quoted word: a `$` or `%` in it is never expanded by systemd.
         assert_eq!(quote("a$b%c\"d"), "\"a$$b%%c\\\"d\"");
     }
