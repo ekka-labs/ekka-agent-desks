@@ -222,7 +222,7 @@ do yet as **Next steps**, after the desk is made.
 | `project` | yes | a name: 1 to 41 lowercase letters, digits and hyphens, starting with a letter | records it with the desk |
 | `[image]` `ref` | yes, unless every kind has its own `image` | `"ekka:desk"`, the desk image this server's install pulled, or an image by digest, `<name>@sha256:<64 hex>` | uses it |
 | `[image]` `signed_by` | yes | `"ekka:publisher"` with `ekka:desk`; for your own image, an `https://` address of the workflow that built it | records it, does not verify it |
-| `[image]` `registry_credential` | no | a `vault:` reference | does not use it: a private image must already be on the server |
+| `[image]` `registry_credential` | no | `vault:services/<name>` | does not use it yet: a private image must already be on the server |
 | `[policy]` `base` | yes | `"ekka:baseline"` | sends the server's baseline policy |
 | `[policy]` `read`, `write` | no | leave them empty, `[]` | refuses the file if either has a path |
 | `[resources]` `cpus` | yes, unless every kind has its own `resources` | a whole number, 1 to 256 | sets the desk's CPU limit |
@@ -231,8 +231,8 @@ do yet as **Next steps**, after the desk is made.
 | `[grant]` `scope` | yes | `"this-desk"` | the desks agent may run jobs on this desk only |
 | `[grant]` `job_agents` | yes | must include `"desks"` | lets the `desks` agent run jobs on the desk; any other agent is not granted |
 | `[providers.<name>]` `profile` | yes, for each provider | `"ekka:<name>"` for a profile EKKA ships (`claude-code`, `codex`, `github`, `bitbucket`, `npm-registries`), or `"repo:rules/<name>.yaml"` for your organization's own profile (below) | attaches the provider; checks a `repo:rules/` file against the server's |
-| `[providers.<name>]` `credentials` | yes, for each provider | a table of `<credential> = "vault:<path>"`, or `{}` for a provider that takes no key | does not read the `vault:` references: the desk uses the key you connect with `ekka desk connect`. Only empty or not empty matters: `{}` means the provider needs no key |
-| `[providers.<name>]` `missing` | no | `"prompt"` | accepts it, does not act on it |
+| `[providers.<name>]` `credentials` | yes, for each provider | a table of `<credential> = "vault:services/<name>"` (lowercase letters, digits and `-`), or `{}` for a provider that takes no key | names the key kept in the Enclave's vault (step 4 of section 9); a create reuses a kept key and refuses one the vault does not hold unless `missing = "prompt"` |
+| `[providers.<name>]` `missing` | no | `"prompt"` | at a terminal, a create asks once for a key the vault does not hold, and keeps it |
 | `[desks.<kind>]` | at least one kind | the kind's name: 1 to 41 lowercase letters, digits and hyphens, starting with a letter | you choose the kind when you create a desk |
 | `creators` | yes | EKKA sign-in emails | does not check it: anyone who may run the create can make this kind |
 | `users` | yes | EKKA sign-in emails | records them, and prints one `ekka desk access add` line for each. It gives nobody access by itself |
@@ -416,31 +416,31 @@ server's own certificate authority for the gateway.
 
    `update` shows the differences and asks you to confirm.
 
-4. **Connect each provider the desk kind uses.** One command per provider, named as in the desk file. `ekka` asks for
-   the key with hidden input. It never takes a key as a command argument. It also reads one line from standard input,
-   when you pipe it in.
+4. **Keep each key in the Enclave's vault and connect its provider.** One command per provider, named as in the
+   desk file, with the vault name that the desk file's `credentials` line uses. `ekka` asks for the key with hidden
+   input, keeps it in the Enclave's vault under that name, and then sends the desk backend its working copy through a
+   governed write. It never takes a key as a command argument.
 
    ```sh
-   enclave_ekka desk connect                    # the kinds of connection the gateway knows
-   enclave_ekka desk connect claude-code        # asks for the Anthropic API key
-   enclave_ekka desk connect github-push        # asks for the Git host token
-   enclave_ekka desk connect npm-registries     # takes no key, asks for nothing
+   enclave_ekka desk connect                                                    # the kinds of connection it knows
+   enclave_ekka desk connect claude-code --vault services/anthropic             # asks once for the Anthropic key
+   enclave_ekka desk connect github-push --vault services/github-push           # asks once for the Git host token
+   enclave_ekka desk connect npm-registries                                     # takes no key, asks for nothing
    enclave_ekka desk connections
    ```
 
-   A profile that takes more than one credential needs one command per credential:
-   `enclave_ekka desk connect <provider> <credential>`. Connecting a provider again replaces its key for every desk
-   that uses it. A key must be one line of printable characters, at most 8 KB.
+   It says `Key kept in the Enclave vault as vault:services/<name>; the desk backend holds its working copy`. The
+   kept key stays in the vault: another desk, or the same provider again after a restart, uses it without asking.
+   Sending a kept key again needs no typing: run the same `connect ... --vault` line. To replace a kept key, run
+   `enclave_ekka desk key set services/<name>`; it names each provider that still holds the old one.
 
-   **Where the key is kept in this release.** `connect` hands the key to the Enclave, which keeps it for one
-   governed send (at most 10 minutes, used once) and then sends it to the gateway. The gateway keeps the working
-   copy, because it adds the key to every call a desk makes; the desk itself only ever sees a placeholder. A lasting
-   copy in the Enclave's vault, which a desk file's `vault:` line names, comes in a later release. Until then, the
-   `vault:` lines in a desk file are checked but not read.
+   You can also skip this step: `ekka desk create -f` (step 6) asks once, at a terminal, for each key the vault does
+   not hold yet when the provider says `missing = "prompt"` in the desk file, keeps it, and sends it. Without
+   `missing = "prompt"`, or with nobody at the terminal, a missing key refuses the create before anything is written
+   (`DESK_KEYS_MISSING`), naming every missing key.
 
-   `--as <name>` gives a provider a name other than its profile's (`ekka desk connect claude-code --as claude-code-2`).
-   In this release the desks grant accepts a first key only under the profile's own name, so name providers after
-   their profiles (section 7).
+   A provider must be named after its profile (section 7). A key must be one line of printable characters, at most
+   8 KB.
 
 5. **Check the grant again.** If `show` says the grant needs an update, run `update`:
 
@@ -631,7 +631,7 @@ Plainly, these are not part of this release on a Linux server:
   Enclave's home ([section 9](#9-make-desks-and-give-people-access)). A later release lets an owner or administrator
   run them as themselves.
 - **Parts of a desk file a create does not apply yet.** It does not clone `repos`, run `ready` commands, check
-  `creators`, use `registry_credential`, read `vault:` references, or add to the policy (`policy.read` and
+  `creators`, use `registry_credential`, or add to the policy (`policy.read` and
   `policy.write` must be empty). Only the `desks` agent may run jobs on a desk. The create prints these as next steps.
 - **The example setup and ask plans** for a desk (`ekka.example.desk.setup.<desk>.v1` and
   `ekka.example.desk.ask.<desk>.v1`). Install makes the desk administration plans only.
