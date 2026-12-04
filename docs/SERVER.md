@@ -389,6 +389,10 @@ server's own certificate authority for the gateway.
    A new profile is something for install to set up, so install asks you to sign in once more and mails the link
    to `--admin-email`. Open it once and wait.
 
+   Install then loads the profiles and **stops on purpose**: it says `Host setup keeps existing grants`, and `status`
+   says `not ready` (`server_setup`). A new profile widens what desks may use, and setup never widens the desks grant
+   by itself. You review and approve that change in step 3, and the last step finishes setup.
+
    `status` lists `organization profile: github-push (sha256 ...): loaded`. The rules for these files are in
    [Your organization's own connection profiles](#your-organizations-own-connection-profiles).
 
@@ -427,6 +431,12 @@ server's own certificate authority for the gateway.
    A profile that takes more than one credential needs one command per credential:
    `enclave_ekka desk connect <provider> <credential>`. Connecting a provider again replaces its key for every desk
    that uses it. A key must be one line of printable characters, at most 8 KB.
+
+   **Where the key is kept in this release.** `connect` hands the key to the Enclave, which keeps it for one
+   governed send (at most 10 minutes, used once) and then sends it to the gateway. The gateway keeps the working
+   copy, because it adds the key to every call a desk makes; the desk itself only ever sees a placeholder. A lasting
+   copy in the Enclave's vault, which a desk file's `vault:` line names, comes in a later release. Until then, the
+   `vault:` lines in a desk file are checked but not read.
 
    `--as <name>` gives a provider a name other than its profile's (`ekka desk connect claude-code --as claude-code-2`).
    In this release the desks grant accepts a first key only under the profile's own name, so name providers after
@@ -479,19 +489,33 @@ server's own certificate authority for the gateway.
    The `--desk` list decides where a person may run jobs. Reading desks (`ekka desk list`, `ekka desk logs`) covers
    every desk on this server.
 
-9. **Sign out of the Enclave's home.** Do this even if a step above failed:
+   **Let another agent run jobs on a desk.** A create lets only the `desks` agent run jobs on the new desk
+   (`job_agents = ["desks"]`). A plan owned by any other agent is refused with `desk_not_granted`, and the refusal
+   names the gate. Grant that agent `job.run` on that one desk, for as long as it needs it:
 
    ```sh
-   enclave_ekka logout
+   ekka gate grant add --agent <agent code> --type job --instance <the Enclave's Job gate> \
+       --resource desks/acme-dev-1 --capability job.run --ttl 604800 --no-fingerprint
    ```
 
-10. **Apply access on the server.** The gateway takes its members on the next install:
+   `ekka gate list` names the Enclave's Job gate (it ends in `Job`). The command prints how to revoke the grant.
+
+9. **Finish on the server, while you are still signed in.** Run install with the same options. It uses your sign-in
+   in the Enclave's home, so it sends no new email. It finishes setup with the grant you approved, makes the gateway's
+   members the people you granted, and signs you out of the Enclave's home at its end, whatever happens:
+
+   ```sh
+   sudo ekka-desk-host install --env prod --org <organization id> --admin-email <your address>   # as in section 5
+   sudo ekka-desk-host status
+   ```
+
+   `status` says `ready`.
+
+10. **If you stop before step 9,** sign out of the Enclave's home yourself, so the Enclave's user stops acting as you:
 
     ```sh
-    sudo ekka-desk-host install --env prod --org <organization id> --admin-email <your address>   # as in section 5
+    enclave_ekka logout
     ```
-
-    If install has something to set up, it asks you to sign in once more, as in step 1.
 
 From now on, each person uses the desks as themselves (section 10).
 
@@ -530,6 +554,9 @@ desk change is a plan run on the server's Enclave, so EKKA checks it, records it
 
 Someone granted in EKKA but not yet applied on the server is told so: "not a member of this desk backend's workspace",
 with the grant and the server's install as the way in.
+
+When you are done on a shared server, sign out: `ekka logout`. A session left in your home on the server stays
+signed in until it expires.
 
 ## 11. Remove it
 
