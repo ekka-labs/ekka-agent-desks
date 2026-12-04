@@ -265,7 +265,7 @@ in a comment. Keys go into the gateway with `ekka desk connect` (section 9), nev
    of `/etc/ekka-desk-host/profiles/<name>.yaml` on the server. One changed byte, such as a different line ending, is
    refused. The easy way is to install the server's file from the same checkout (section 9, step 1).
 3. **The server must have loaded it.** Put the file in `/etc/ekka-desk-host/profiles/` and run
-   `sudo ekka-desk-host install` first. `<name>` may not be a name EKKA ships, such as `github`.
+   `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 5) first. `<name>` may not be a name EKKA ships, such as `github`.
 
 `rules/<name>.yaml` must be a plain file in plain folders (a link is refused), at most 64 KiB.
 
@@ -296,7 +296,7 @@ The refusals you will meet most:
 | `DESK_POLICY_ADDITIONS_UNSUPPORTED` | Leave `policy.read` and `policy.write` empty |
 | `DESK_JOB_AGENTS_UNSUPPORTED` | Put `"desks"` in `grant.job_agents` |
 | `DESK_RULE_UNREADABLE` | The desk file is in no Git checkout, or `rules/<name>.yaml` is missing, a link, or too large |
-| `DESK_PROFILE_NOT_LOADED` | Copy the profile to `/etc/ekka-desk-host/profiles/<name>.yaml` and run `sudo ekka-desk-host install` |
+| `DESK_PROFILE_NOT_LOADED` | Copy the profile to `/etc/ekka-desk-host/profiles/<name>.yaml` and run `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 5) |
 | `DESK_PROFILE_DIFFERS` | The repository's file and the server's file are not the same bytes. The message gives both SHA-256 values |
 | `DESK_PROFILE_SHIPPED` | Your rule file has the name of a profile EKKA ships. Use `ekka:<name>`, or rename your file |
 | `DESK_PROVIDER_NOT_FROM_PROFILE` | A provider of that name exists but was made from another profile. Name the provider after its profile |
@@ -323,16 +323,21 @@ read. This example uses `/var/lib/acme-desks`. Run these commands from a folder 
 2. In your Git host's settings for that one repository, add the public key as a deploy key (also called an access
    key). Give it **read access only**.
 
-3. Clone the repository as `ekka`, with that key:
+3. Trust the Git host's key, then clone the repository as `ekka`, with the deploy key:
+
+   ```sh
+   sudo -u ekka sh -c 'ssh-keyscan -t ed25519 git.example.com > /var/lib/acme-desks/known_hosts'
+   sudo -u ekka ssh-keygen -lf /var/lib/acme-desks/known_hosts
+   ```
+
+   Compare the `SHA256:` fingerprint it prints with the one your Git host publishes (GitHub, Bitbucket and GitLab each
+   list theirs in their documentation). Go on only if they are the same. Then:
 
    ```sh
    sudo -u ekka git clone \
-       --config core.sshCommand='ssh -i /var/lib/acme-desks/deploy-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/var/lib/acme-desks/known_hosts' \
+       --config core.sshCommand='ssh -i /var/lib/acme-desks/deploy-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/var/lib/acme-desks/known_hosts -o StrictHostKeyChecking=yes' \
        git@git.example.com:acme/desks.git /var/lib/acme-desks/repo
    ```
-
-   The first time, `ssh` asks you to accept the Git host's key. Compare it with the fingerprint your Git host
-   publishes before you type `yes`.
 
 4. To take a newer version of the file later:
 
@@ -375,10 +380,14 @@ server's own certificate authority for the gateway.
    install the server's copy from the same checkout, so the bytes are the same. Then run install again:
 
    ```sh
+   sudo install -d -m 0755 /etc/ekka-desk-host/profiles
    sudo install -m 0644 /var/lib/acme-desks/repo/rules/github-push.yaml /etc/ekka-desk-host/profiles/
-   sudo ekka-desk-host install
+   sudo ekka-desk-host install --env prod --org <organization id> --admin-email <your address>   # as in section 5
    sudo ekka-desk-host status
    ```
+
+   A new profile is something for install to set up, so install asks you to sign in once more and mails the link
+   to `--admin-email`. Open it once and wait.
 
    `status` lists `organization profile: github-push (sha256 ...): loaded`. The rules for these files are in
    [Your organization's own connection profiles](#your-organizations-own-connection-profiles).
@@ -479,9 +488,10 @@ server's own certificate authority for the gateway.
 10. **Apply access on the server.** The gateway takes its members on the next install:
 
     ```sh
-    sudo ekka-desk-host install
+    sudo ekka-desk-host install --env prod --org <organization id> --admin-email <your address>   # as in section 5
     ```
 
+    If install has something to set up, it asks you to sign in once more, as in step 1.
 
 From now on, each person uses the desks as themselves (section 10).
 
@@ -501,7 +511,7 @@ ekka desk access remove colleague@example.com                                   
 The `--desk` list replaces the person's earlier list, so name the desks they already have too. Granting the same list
 again changes nothing. The list decides where the person may run jobs; reading desks covers every desk on this server.
 
-The server follows on its next `sudo ekka-desk-host install`: the gateway's members become exactly the Enclave, the
+The server follows on its next `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 5): the gateway's members become exactly the Enclave, the
 backend adapter and the people granted. A person removed in EKKA gets no new desk pass from EKKA at once, before the
 server runs again. The person who runs the install is granted each time it runs.
 
@@ -547,7 +557,7 @@ a rule that may push to your Git host.
    sudo install -m 0644 acme-push.yaml /etc/ekka-desk-host/profiles/
    ```
 
-2. Run `sudo ekka-desk-host install` again. It reads and checks every file before it changes anything. If one is not
+2. Run `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 5) again. It reads and checks every file before it changes anything. If one is not
    right, it names the file and why, and changes nothing. Otherwise it lists each profile in the desks' limits beside
    the shipped ones, and its setup step (`ekka desk setup`, which install runs) imports each into the gateway. Setup
    imports only what install listed: a file added later waits, and setup says to run install.
