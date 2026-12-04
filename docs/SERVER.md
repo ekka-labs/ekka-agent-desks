@@ -49,6 +49,9 @@ release's sha256 and its signature by this repository's release workflow before 
 `/usr/local/libexec/ekka-desk-host/ekka-desk-host`. Run from anywhere else, the program refuses to act as root and
 prints the command.
 
+If `cosign` says it could not reach `tuf-repo-cdn.sigstore.dev` (for example `HTTP 403`), nothing was installed. Run
+the same command again; Sigstore's servers sometimes refuse one request.
+
 ## 4. `ekka` comes with the install
 
 **Why:** the server's Enclave is EKKA's own program, and every person on the server uses the same one.
@@ -114,17 +117,389 @@ Run `status` and `doctor` as root: the server's keys and the Enclave's files are
 alone, so another user is told to use `sudo` instead of seeing checks it cannot read. Add `--json` for a
 machine-readable answer.
 
-## 7. Use the desks as yourself
+**If `status` warns "other logins can control Docker on this server, including desks".** On this server only the
+gateway's user, `ekka-gateway`, should be in the `docker` group. A login in that group can control Docker directly. That
+means it can reach every desk around EKKA: no grant, no record and no receipt. It is also as strong as root on the
+server. The warning counts a login whose primary group is `docker` too, and a group given by a directory service, not
+only the names in `/etc/group`.
+
+See who is in the group, and check one login:
+
+```sh
+getent group docker
+id <login>
+```
+
+Take a login out of the group. Leave `ekka-gateway` in it.
+
+```sh
+sudo gpasswd -d <login> docker
+```
+
+A session that is already open keeps the group until that person signs out of the server. Run `sudo ekka-desk-host
+status` again after they do.
+
+## 7. Write a desk file
+
+**Why:** a desk is made from a file your organization keeps in Git. The file says, for each kind of desk, which image
+it runs, how big it is, which keys it may use and which repositories it works on.
+
+One file describes one project and any number of desk kinds. It is TOML, with `schema = "ekka.desk/v2"`. Keep it in a
+private Git repository of your organization, for example as `desks.toml` at the top of the repository.
+
+```toml
+# The desks of the acme project. One file, two kinds of desk.
+schema = "ekka.desk/v2"
+project = "acme"
+
+[image]
+ref = "ekka:desk"
+signed_by = "ekka:publisher"
+
+[policy]
+base = "ekka:baseline"
+read = []
+write = []
+
+[resources]
+cpus = 2
+memory_mib = 4096
+max_sessions = 1
+
+[grant]
+scope = "this-desk"
+job_agents = ["desks"]
+
+[providers.claude-code]
+profile = "ekka:claude-code"
+credentials = { api_key = "vault:services/anthropic" }
+
+[providers.github]
+profile = "ekka:github"
+credentials = { api_token = "vault:services/github" }
+
+[providers.github-push]
+profile = "repo:rules/github-push.yaml"
+credentials = { api_token = "vault:services/github-push" }
+
+[providers.npm-registries]
+profile = "ekka:npm-registries"
+credentials = {}
+
+[desks.developer]
+creators = ["admin@example.com"]
+users = ["admin@example.com", "dev@example.com"]
+providers = ["claude-code", "github-push", "npm-registries"]
+repos = [
+  { name = "api", url = "https://github.com/acme/api.git", branch = "main", provider = "github-push" }
+]
+
+[desks.review]
+creators = ["admin@example.com"]
+users = ["admin@example.com", "reviewer@example.com"]
+providers = ["claude-code", "github", "npm-registries"]
+repos = [
+  { name = "api", url = "https://github.com/acme/api.git", branch = "main", provider = "github" }
+]
+
+[desks.review.resources]
+cpus = 1
+memory_mib = 2048
+max_sessions = 1
+```
+
+Here `developer` may push to GitHub through your own profile `github-push`. `review` may only read, through EKKA's
+`github` profile, and is smaller.
+
+### The tables
+
+The last column says what `ekka desk create` does with each field in this release. A create prints what it does not
+do yet as **Next steps**, after the desk is made.
+
+| Field | Required | What to write | What a create does with it today |
+|---|---|---|---|
+| `schema` | yes | `"ekka.desk/v2"` | reads the file as this format |
+| `project` | yes | a name: 1 to 41 lowercase letters, digits and hyphens, starting with a letter | records it with the desk |
+| `[image]` `ref` | yes, unless every kind has its own `image` | `"ekka:desk"`, the desk image this server's install pulled, or an image by digest, `<name>@sha256:<64 hex>` | uses it |
+| `[image]` `signed_by` | yes | `"ekka:publisher"` with `ekka:desk`; for your own image, an `https://` address of the workflow that built it | records it, does not verify it |
+| `[image]` `registry_credential` | no | a `vault:` reference | does not use it: a private image must already be on the server |
+| `[policy]` `base` | yes | `"ekka:baseline"` | sends the server's baseline policy |
+| `[policy]` `read`, `write` | no | leave them empty, `[]` | refuses the file if either has a path |
+| `[resources]` `cpus` | yes, unless every kind has its own `resources` | a whole number, 1 to 256 | sets the desk's CPU limit |
+| `[resources]` `memory_mib` | as above | 256 to 4194304 | sets the desk's memory limit |
+| `[resources]` `max_sessions` | as above | 1 to 32: how many jobs may run on the desk at once | sets it |
+| `[grant]` `scope` | yes | `"this-desk"` | the desks agent may run jobs on this desk only |
+| `[grant]` `job_agents` | yes | must include `"desks"` | lets the `desks` agent run jobs on the desk; any other agent is not granted |
+| `[providers.<name>]` `profile` | yes, for each provider | `"ekka:<name>"` for a profile EKKA ships (`claude-code`, `codex`, `github`, `bitbucket`, `npm-registries`), or `"repo:rules/<name>.yaml"` for your organization's own profile (below) | attaches the provider; checks a `repo:rules/` file against the server's |
+| `[providers.<name>]` `credentials` | yes, for each provider | a table of `<credential> = "vault:<path>"`, or `{}` for a provider that takes no key | does not read the `vault:` references: the desk uses the key you connect with `ekka desk connect`. Only empty or not empty matters: `{}` means the provider needs no key |
+| `[providers.<name>]` `missing` | no | `"prompt"` | accepts it, does not act on it |
+| `[desks.<kind>]` | at least one kind | the kind's name: 1 to 41 lowercase letters, digits and hyphens, starting with a letter | you choose the kind when you create a desk |
+| `creators` | yes | EKKA sign-in emails | does not check it: anyone who may run the create can make this kind |
+| `users` | yes | EKKA sign-in emails | records them, and prints one `ekka desk access add` line for each. It gives nobody access by itself |
+| `providers` | yes | names from `[providers]` | attaches them to the desk |
+| `image`, `resources` | no | the kind's own tables, written as the project's | used instead of the project's table, the whole table, never field by field |
+| `repos` | no | a list of `{ name, url, branch, provider }`. `url` is HTTPS with no user or password in it. `provider` must be in this kind's `providers` | does not clone: prints one `git clone` line for each |
+| `ready` | no | a list of `{ command, cwd, timeout_seconds }`. `command` is a list of words, `cwd` an absolute path | does not run them |
+| `services` | no | up to 8 of `{ name, command, restart, start_after }`. `command` starts with an absolute path; there is no shell. `restart` is `always`, `on-failure` or `never`. `start_after` is `initialize` | starts them when the desk starts, before any repository is cloned. The image must carry EKKA's desk init (`ekka:desk` does) |
+
+**Name each provider after its profile.** Write `[providers.claude-code]` for `ekka:claude-code`, and
+`[providers.github-push]` for `repo:rules/github-push.yaml`. The desks grant lets a provider take its first key only
+under its profile's own name. A provider with another name cannot get its first key in this release.
+
+**One Git connection per host in a kind.** A kind may not attach two providers that reach the same Git host. For
+example, `developer` above cannot have both `github` and `github-push`.
+
+**The file must not hold a key.** Anything shaped like a key, or a URL with a user or password in it, is refused, also
+in a comment. Keys go into the gateway with `ekka desk connect` (section 9), never into the file.
+
+### Your organization's own profiles: `repo:rules/<name>.yaml`
+
+`profile = "repo:rules/github-push.yaml"` names the organization profile `github-push` that this server installed (see
+[Your organization's own connection profiles](#your-organizations-own-connection-profiles)). Three rules:
+
+1. **The path is from the root of the Git repository, not from the desk file's folder.** `ekka` finds the repository
+   that holds the desk file: the nearest folder, at or above the desk file's folder, that has `.git`. It then reads
+   `rules/github-push.yaml` in that folder. So the file must be at `<repository>/rules/<name>.yaml`, directly in
+   `rules/`, even when the desk file is in a subfolder. The desk file must be in a Git checkout for this to work.
+2. **It must be the server's file, byte for byte.** `ekka` compares the SHA-256 of `rules/<name>.yaml` with the SHA-256
+   of `/etc/ekka-desk-host/profiles/<name>.yaml` on the server. One changed byte, such as a different line ending, is
+   refused. The easy way is to install the server's file from the same checkout (section 9, step 1).
+3. **The server must have loaded it.** Put the file in `/etc/ekka-desk-host/profiles/` and run
+   `sudo ekka-desk-host install` first. `<name>` may not be a name EKKA ships, such as `github`.
+
+`rules/<name>.yaml` must be a plain file in plain folders (a link is refused), at most 64 KiB.
+
+### Check the file before you commit it
+
+`--check` reads the whole file, says every problem with the field it is in, and shows what a create would send. It
+records nothing, sends nothing and needs no sign-in, so you can run it on your own computer or in your pull request's
+checks:
+
+```sh
+ekka desk create -f desks.toml developer --name acme-dev-1 --check
+```
+
+On a computer that is not the desk server, a `repo:rules/` profile is checked by its name only. The byte check runs on
+the server.
+
+The refusals you will meet most:
+
+| You see | What to do |
+|---|---|
+| `DESK_FILE_INVALID: ... is not valid:` then one line per problem, such as `grant is required`, `desks.review.cpus is an unknown field` or `resources.max_sessions must be from 1 to 32` | Fix each field it names. An unknown field is often a typo or a field in the wrong table |
+| `desks.<kind>.providers[N] overlaps another Git connection for <host>` | Attach only one provider for that Git host to the kind |
+| `desks.<kind>.repos[N].provider must be attached to this kind` | Add that provider to the kind's `providers` |
+| `... must be a credential-free HTTPS Git URL`, or `contains an SSH address` | Use the `https://` address of the repository, with no user or password |
+| `... holds something shaped like a key or a URL with credentials` | Take the key out of the file, comments included |
+| `DESK_TYPE_UNKNOWN` | The kind is not in the file. The message lists the kinds it has |
+| `DESK_NAME_INVALID` | Use 1 to 63 lowercase letters, digits or hyphens for `--name`, starting and ending with a letter or digit |
+| `DESK_POLICY_ADDITIONS_UNSUPPORTED` | Leave `policy.read` and `policy.write` empty |
+| `DESK_JOB_AGENTS_UNSUPPORTED` | Put `"desks"` in `grant.job_agents` |
+| `DESK_RULE_UNREADABLE` | The desk file is in no Git checkout, or `rules/<name>.yaml` is missing, a link, or too large |
+| `DESK_PROFILE_NOT_LOADED` | Copy the profile to `/etc/ekka-desk-host/profiles/<name>.yaml` and run `sudo ekka-desk-host install` |
+| `DESK_PROFILE_DIFFERS` | The repository's file and the server's file are not the same bytes. The message gives both SHA-256 values |
+| `DESK_PROFILE_SHIPPED` | Your rule file has the name of a profile EKKA ships. Use `ekka:<name>`, or rename your file |
+| `DESK_PROVIDER_NOT_FROM_PROFILE` | A provider of that name exists but was made from another profile. Name the provider after its profile |
+| `DESK_IMAGE_UNRESOLVED` | `ekka:desk` means this server's installed image. Create on the server |
+| `DESK_FILE_UNREADABLE` | The file is a link or a folder, or the user running `ekka` cannot read it (section 8) |
+
+## 8. Put the desk file on the server
+
+**Why:** the desk file is read on the server, by the Enclave's service user `ekka`. That user cannot read your home
+folder, and it should not hold a key that can change your repository.
+
+Keep a read-only clone of the repository in a folder of its own that `ekka` owns, with a deploy key only `ekka` can
+read. This example uses `/var/lib/acme-desks`. Run these commands from a folder `ekka` can enter, such as `/`.
+
+1. Make the folder and a key for it:
+
+   ```sh
+   cd /
+   sudo install -d -o ekka -g ekka -m 0700 /var/lib/acme-desks
+   sudo -u ekka ssh-keygen -t ed25519 -N '' -C 'acme desks, read only' -f /var/lib/acme-desks/deploy-key
+   sudo cat /var/lib/acme-desks/deploy-key.pub
+   ```
+
+2. In your Git host's settings for that one repository, add the public key as a deploy key (also called an access
+   key). Give it **read access only**.
+
+3. Clone the repository as `ekka`, with that key:
+
+   ```sh
+   sudo -u ekka git clone \
+       --config core.sshCommand='ssh -i /var/lib/acme-desks/deploy-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/var/lib/acme-desks/known_hosts' \
+       git@git.example.com:acme/desks.git /var/lib/acme-desks/repo
+   ```
+
+   The first time, `ssh` asks you to accept the Git host's key. Compare it with the fingerprint your Git host
+   publishes before you type `yes`.
+
+4. To take a newer version of the file later:
+
+   ```sh
+   sudo -u ekka git -C /var/lib/acme-desks/repo pull --ff-only
+   ```
+
+The desk file is now `/var/lib/acme-desks/repo/desks.toml`, and its `rules/` folder is
+`/var/lib/acme-desks/repo/rules/`. Always give `ekka desk create -f` this absolute path.
+
+## 9. Make desks and give people access
+
+**Why:** connecting keys and making desks change what the server's desks can do, so EKKA runs each one as a governed
+plan on the server's Enclave, checked and recorded.
+
+**Who runs these commands today.** In this release, `ekka desk connect` and `ekka desk create` work only as the
+server's Enclave user, `ekka`, in the Enclave's own EKKA home. Run as yourself, `ekka desk connect` says
+`CONNECT_NEEDS_ENCLAVE`, and `ekka desk create` says "this machine is not set up as an Enclave yet". Making desks and
+connecting keys as yourself comes in a later release.
+
+So you sign in once in the Enclave's home, as an owner or administrator of the organization, do the steps below, and
+sign out. Install signed you out of that home at its end (section 5, step 8), so you sign in again here. Do not stay
+signed in: while you are, the Enclave's user acts as you.
+
+Define this short helper in your shell. Use the same value for `EKKA_ENV` that you gave install's `--env`:
+
+```sh
+cd /
+enclave_ekka() {
+    sudo -u ekka env EKKA_HOME=/var/lib/ekka-desk-host/enclave EKKA_ENV=prod \
+        SSL_CERT_FILE=/var/lib/ekka-desk-host/tls/ca-bundle.crt \
+        /opt/ekka-desk-host/current/bin/ekka "$@"
+}
+```
+
+It runs this server's `ekka` as the `ekka` user, in the Enclave's home, for your EKKA environment, and trusts the
+server's own certificate authority for the gateway.
+
+1. **Install your own profiles first, if the file names any.** For each `repo:rules/<name>.yaml` in the desk file,
+   install the server's copy from the same checkout, so the bytes are the same. Then run install again:
+
+   ```sh
+   sudo install -m 0644 /var/lib/acme-desks/repo/rules/github-push.yaml /etc/ekka-desk-host/profiles/
+   sudo ekka-desk-host install
+   sudo ekka-desk-host status
+   ```
+
+   `status` lists `organization profile: github-push (sha256 ...): loaded`. The rules for these files are in
+   [Your organization's own connection profiles](#your-organizations-own-connection-profiles).
+
+2. **Sign in, in the Enclave's home.** With `--email` EKKA mails a sign-in link to that address; open it once and
+   confirm the code it prints. Start only one sign-in and wait for it: each address gets a few sign-in emails an hour.
+
+   ```sh
+   enclave_ekka login --email <your address>
+   enclave_ekka org list
+   ```
+
+   If your organization is not the active one, switch to it with `enclave_ekka org switch <slug>`.
+
+3. **Update the desks grant.** The desks grant says which providers, images and limits the server's desks may use. It
+   must name each profile before that profile's first key is accepted:
+
+   ```sh
+   enclave_ekka desk grant show
+   enclave_ekka desk grant update
+   ```
+
+   `update` shows the differences and asks you to confirm.
+
+4. **Connect each provider the desk kind uses.** One command per provider, named as in the desk file. `ekka` asks for
+   the key with hidden input. It never takes a key as a command argument. It also reads one line from standard input,
+   when you pipe it in.
+
+   ```sh
+   enclave_ekka desk connect                    # the kinds of connection the gateway knows
+   enclave_ekka desk connect claude-code        # asks for the Anthropic API key
+   enclave_ekka desk connect github-push        # asks for the Git host token
+   enclave_ekka desk connect npm-registries     # takes no key, asks for nothing
+   enclave_ekka desk connections
+   ```
+
+   A profile that takes more than one credential needs one command per credential:
+   `enclave_ekka desk connect <provider> <credential>`. Connecting a provider again replaces its key for every desk
+   that uses it. A key must be one line of printable characters, at most 8 KB.
+
+   `--as <name>` gives a provider a name other than its profile's (`ekka desk connect claude-code --as claude-code-2`).
+   In this release the desks grant accepts a first key only under the profile's own name, so name providers after
+   their profiles (section 7).
+
+5. **Check the grant again.** If `show` says the grant needs an update, run `update`:
+
+   ```sh
+   enclave_ekka desk grant show
+   ```
+
+6. **Check, then create the desk.** Choose the kind from the file and a name for the desk:
+
+   ```sh
+   enclave_ekka desk create -f /var/lib/acme-desks/repo/desks.toml developer --name acme-dev-1 --check
+   enclave_ekka desk create -f /var/lib/acme-desks/repo/desks.toml developer --name acme-dev-1
+   ```
+
+   The create checks the file again, then runs one governed plan that makes the desk with the kind's image, limits,
+   providers and services. Then it lets the `desks` agent run jobs on the new desk (`Jobs: this desk may run work`).
+
+   After that it prints **Next steps**: what the file declares and this release does not do yet. Read them. They
+   include a `git clone` line for each repository, an `ekka desk access add` line for each of the kind's `users`, and
+   a list of what was not applied.
+
+   If the create is refused because the desks grant does not allow a provider, the message says what to do: update
+   the grant, connect the provider if it is missing, and create again.
+
+   A desk name is used once. To change a desk's kind or file, create it under a new name.
+
+7. **See the desk:**
+
+   ```sh
+   enclave_ekka desk list
+   enclave_ekka desk status acme-dev-1
+   ```
+
+8. **Give people access to named desks.** Each person must already be a member of your organization. Name every desk
+   the person may run jobs on, with one `--desk` for each:
+
+   ```sh
+   enclave_ekka desk access add dev@example.com --desk acme-dev-1
+   enclave_ekka desk access add reviewer@example.com --desk acme-review-1 --desk acme-dev-1
+   enclave_ekka desk access list
+   ```
+
+   **The list replaces the person's earlier list.** If a person already runs jobs on `acme-dev-1` and you now give
+   them `acme-review-1`, name both. `ekka desk access remove <email>` takes away all of their access.
+
+   The `--desk` list decides where a person may run jobs. Reading desks (`ekka desk list`, `ekka desk logs`) covers
+   every desk on this server.
+
+9. **Sign out of the Enclave's home.** Do this even if a step above failed:
+
+   ```sh
+   enclave_ekka logout
+   ```
+
+10. **Apply access on the server.** The gateway takes its members on the next install:
+
+    ```sh
+    sudo ekka-desk-host install
+    ```
+
+
+From now on, each person uses the desks as themselves (section 10).
+
+## 10. Use the desks as yourself
 
 **Why:** each person signs in with their own EKKA account. Nobody needs `sudo` or the Enclave's files to read desks.
 
-Who may read the server's desks is decided in EKKA, not on the server. An owner or administrator of the organization
-grants a member, from any computer signed in to EKKA whose desk backend is this server's:
+Who may use the server's desks is decided in EKKA, not on the server. An owner or administrator of the organization
+grants a member, from any computer signed in to EKKA whose desk backend is this server's. Name every desk the person
+may run jobs on, with one `--desk` for each:
 
 ```sh
-ekka desk access add colleague@example.com      # a member of your organization
-ekka desk access remove colleague@example.com   # takes it away
+ekka desk access add colleague@example.com --desk acme-dev-1 --desk acme-review-1   # a member of your organization
+ekka desk access remove colleague@example.com                                       # takes it all away
 ```
+
+The `--desk` list replaces the person's earlier list, so name the desks they already have too. Granting the same list
+again changes nothing. The list decides where the person may run jobs; reading desks covers every desk on this server.
 
 The server follows on its next `sudo ekka-desk-host install`: the gateway's members become exactly the Enclave, the
 backend adapter and the people granted. A person removed in EKKA gets no new desk pass from EKKA at once, before the
@@ -146,7 +521,7 @@ desk change is a plan run on the server's Enclave, so EKKA checks it, records it
 Someone granted in EKKA but not yet applied on the server is told so: "not a member of this desk backend's workspace",
 with the grant and the server's install as the way in.
 
-## 8. Remove it
+## 11. Remove it
 
 ```sh
 sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host uninstall            # stops and removes services and programs
@@ -214,8 +589,13 @@ again.
 
 Plainly, these are not part of this release on a Linux server:
 
-- **Connecting a model or Git key** (Anthropic, GitHub, Bitbucket). The provider profiles are loaded into the gateway,
-  but there is no command yet that puts a key in it. A desk can run, but not Claude Code against a model.
+- **Connecting keys and making desks as yourself.** `ekka desk connect` puts a key in the gateway, and `ekka desk
+  create -f` makes a desk from a desk file. In this release both run only as the server's Enclave user, in the
+  Enclave's home ([section 9](#9-make-desks-and-give-people-access)). A later release lets an owner or administrator
+  run them as themselves.
+- **Parts of a desk file a create does not apply yet.** It does not clone `repos`, run `ready` commands, check
+  `creators`, use `registry_credential`, read `vault:` references, or add to the policy (`policy.read` and
+  `policy.write` must be empty). Only the `desks` agent may run jobs on a desk. The create prints these as next steps.
 - **The example setup and ask plans** for a desk (`ekka.example.desk.setup.<desk>.v1` and
   `ekka.example.desk.ask.<desk>.v1`). Install makes the desk administration plans only.
 - **Reading a run's answer as a person.** An answer stays in the Enclave's own store on the server, which only its
