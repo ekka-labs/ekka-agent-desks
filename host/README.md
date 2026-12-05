@@ -52,7 +52,9 @@ cd /; /bin/rm -rf "$d"'
 ### On a Linux server
 
 The same checks, with Linux's own programs. It picks the build for this machine (`x86_64` or `aarch64`) and the
-cosign for it, and needs `curl`.
+cosign for it, and needs `curl`. It also links `/usr/local/sbin/ekka-desk-host` (on sudo's path) to the placed
+program, after checking that folder the same way, so `sudo ekka-desk-host` works by its short name. Anything else
+already at that name stops it.
 
 A release candidate is placed with the same block: set `v` to its version, for example `v=0.2.5-rc.1`. It is
 published as a pre-release, never as the latest, and the signature is checked against that candidate's own tag.
@@ -65,8 +67,8 @@ case "$(/usr/bin/uname -m)" in
   aarch64) t=aarch64-unknown-linux-musl; c=cosign-linux-arm64; s=426193b4c5da4d4d643e822f48fe0cc8a476ca1782a272704831f5a0cef716d7 ;;
   *) echo "there is no ekka-desk-host for $(/usr/bin/uname -m)" >&2; exit 1 ;;
 esac
-L=/usr/local/libexec/ekka-desk-host
-for p in /usr /usr/local /usr/local/libexec "$L"; do
+L=/usr/local/libexec/ekka-desk-host; S=/usr/local/sbin
+for p in /usr /usr/local /usr/local/libexec "$L" "$S"; do
   [ -e "$p" ] || /usr/bin/mkdir -m 0755 "$p"
   if [ -L "$p" ] || [ ! -d "$p" ]; then echo "$p is a link or not a folder; make it a real folder" >&2; exit 1; fi
   m=$(/usr/bin/stat -c %a "$p")
@@ -88,6 +90,12 @@ echo "$s  cosign" | /usr/bin/sha256sum -c -
 /usr/bin/tar -xzf "$f" ekka-desk-host
 /usr/bin/install -o root -g root -m 0755 ekka-desk-host "$L/.ekka-desk-host.new"
 /usr/bin/mv -f "$L/.ekka-desk-host.new" "$L/ekka-desk-host"
+# short name: a link on the sudo PATH, made only where nothing else is
+k="$S/ekka-desk-host"
+if [ -L "$k" ] && [ "$(/usr/bin/readlink "$k")" = "$L/ekka-desk-host" ]; then :
+elif [ -e "$k" ] || [ -L "$k" ]; then echo "$k is not a link to this installer; move it aside" >&2; exit 1
+else /usr/bin/ln -s "$L/ekka-desk-host" "$k"; fi
+# end short name
 cd /; /usr/bin/rm -rf "$d"'
 ```
 
@@ -99,6 +107,8 @@ On a Linux server, [the server guide](../docs/SERVER.md) has the whole install. 
 sudo ekka-desk-host install
 sudo ekka-desk-host status --json
 ```
+
+Releases up to 0.2.4 also need `--env <dev|staging|prod> --org <organization id>` on install.
 
 On a Mac:
 

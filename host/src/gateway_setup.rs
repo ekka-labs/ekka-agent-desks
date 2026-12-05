@@ -56,6 +56,10 @@ const MAX_STDIN: u64 = 64 * 1024;
 pub struct Authorization(Zeroizing<String>);
 
 impl Authorization {
+    /// Only after `is_authorization` held: the caller has checked its shape.
+    pub(crate) fn checked(s: &str) -> Self {
+        Authorization(Zeroizing::new(s.to_string()))
+    }
     fn secret(&self) -> &str {
         &self.0
     }
@@ -67,22 +71,28 @@ impl std::fmt::Debug for Authorization {
     }
 }
 
-fn is_authorization(s: &str) -> bool {
+pub(crate) fn is_authorization(s: &str) -> bool {
     s.strip_prefix(PREFIX).is_some_and(|rest| {
         rest.len() == 43 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
 }
 
-/// `gateway-setup` takes only `--json`. An argument is never echoed back: it may be an authorization.
-pub fn parse_args(args: &[String]) -> Result<bool> {
+/// The server can name the registered Enclave. Arguments may contain an authorization and are never echoed.
+fn parse_args(args: &[String], server: bool) -> Result<(bool, Option<&str>)> {
     match args {
-        [] => Ok(false),
-        [j] if j == "--json" => Ok(true),
+        [] => Ok((false, None)),
+        [j] if j == "--json" => Ok((true, None)),
+        [j, flag, node] if server && j == "--json" && flag == "--enclave-id" && crate::util::is_uuid(node) => {
+            Ok((true, Some(node)))
+        }
         _ if args.iter().any(|a| a.contains(PREFIX)) => Err(refused(format!(
             "the setup authorization is read from stdin only, never from the command line, where every process on \
              this {} can read it; nothing was sent. Open a new one, it may have been seen",
             os::MACHINE
         ))),
+        _ if server => {
+            Err(usage("Use gateway-setup --json with an optional --enclave-id <id>. Send the authorization on stdin."))
+        }
         _ => Err(usage("gateway-setup takes only --json; the setup authorization comes on stdin")),
     }
 }
@@ -174,11 +184,19 @@ fn d_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
 }
 
 impl Context {
+    pub fn load_access(l: &Layout, owners: Owners) -> Result<Self> {
+        Self::load_for(l, owners, false, None)
+    }
+
     pub fn load(l: &Layout, owners: Owners) -> Result<Self> {
+        Self::load_for(l, owners, true, None)
+    }
+
+    fn load_for(l: &Layout, owners: Owners, include_profiles: bool, public_node: Option<&str>) -> Result<Self> {
         let binding = Binding::read(&l.binding())?.ok_or_else(|| {
             refused(format!("this {}'s desk host is not installed: run ekka-desk-host install", os::MACHINE))
         })?;
-        if binding.uid != owners.dev.uid {
+        if public_node.is_none() && binding.uid != owners.dev.uid {
             return Err(refused(format!(
                 "this {}'s desk host is installed for uid {}, not you",
                 os::MACHINE,
@@ -200,35 +218,47 @@ impl Context {
             return Err(not_registered());
         }
         crate::identity::gateway_class(&record.gateway_id)?;
-        let enclave = adapter::read_enclave_values(&adapter::enclave_env_path(l, &binding.env))?.ok_or_else(|| {
-            refused(format!(
-                "the Enclave is not enrolled yet: enroll it ({}), then run install again",
-                os::SETUP_COMMAND
-            ))
-        })?;
-        if enclave.tenant_id != binding.org {
-            return Err(refused("the Enclave is enrolled in another organization than this host is bound to"));
-        }
+        let node = if let Some(node) = public_node {
+            let machine = fsx::open_trusted_dir(&l.ekka_dev(), &l.top, owners.root.uid, None)?;
+            let settings = crate::service_setup::json_at(&machine, crate::service_setup::SETTINGS)?
+                .ok_or_else(|| refused("The host has not applied the Enclave settings yet."))?;
+            crate::service_setup::settings_match(&settings, &binding, node, &record.gateway_id)?;
+            node.to_owned()
+        } else {
+            let enclave =
+                adapter::read_enclave_values(&adapter::enclave_env_path(l, &binding.env))?.ok_or_else(|| {
+                    refused(format!(
+                        "the Enclave is not enrolled yet: enroll it ({}), then run install again",
+                        os::SETUP_COMMAND
+                    ))
+                })?;
+            if enclave.tenant_id != binding.org {
+                return Err(refused("the Enclave is enrolled in another organization than this host is bound to"));
+            }
+            enclave.node_id
+        };
         // The organization's own profiles, read and checked as install read them; one that is not right refuses
         // setup before the authorization is read. Only those install listed in the ceiling record, with the same
-        // hosts, are imported; the others wait for install.
-        let org = crate::profiles::read_org(&l.top, &l.org_profiles(), owners.root.uid)?;
-        let ceiling = crate::records::read_ceiling(&l.top, &l.records(), owners.root.uid)?;
-        let (listed, waiting) = crate::records::listed(&org, ceiling.as_ref());
-        let want = Desired::for_subjects(
-            &format!("enclave/{}", enclave.node_id),
-            &format!("adapter/{}", binding.installation_id),
-            &listed,
-        )
-        .map_err(|s| failed(format!("{s:?}")))?
-        .waiting(waiting)
-        .after(&found_before(l, owners, &record.gateway_id, &binding.installation_id));
+        // hosts, are imported; the others wait for install. An access apply reads no profiles.
+        let (listed, waiting) = if include_profiles {
+            let org = crate::profiles::read_org(&l.top, &l.org_profiles(), owners.root.uid)?;
+            let ceiling = crate::records::read_ceiling(&l.top, &l.records(), owners.root.uid)?;
+            crate::records::listed(&org, ceiling.as_ref())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut want =
+            Desired::for_subjects(&format!("enclave/{node}"), &format!("adapter/{}", binding.installation_id), &listed)
+                .map_err(|s| failed(format!("{s:?}")))?;
+        if include_profiles {
+            want = want.waiting(waiting).after(&found_before(l, owners, &record.gateway_id, &binding.installation_id));
+        }
         Ok(Context { token_endpoint: format!("{issuer}/token"), gateway_id: record.gateway_id, binding, want })
     }
 }
 
 /// The last setup's record, whatever it came to, if there is one that can be read.
-fn last_record(l: &Layout, owners: Owners) -> Option<SetupRecord> {
+pub(crate) fn last_record(l: &Layout, owners: Owners) -> Option<SetupRecord> {
     gateway_dir(l, owners)
         .ok()
         .and_then(|d| fsx::read_at(&d, RECORD, 256 * 1024).ok().flatten())
@@ -271,6 +301,16 @@ pub struct GovernExchange<'a> {
     pub sent: bool,
     /// A pass was issued, so the gateway may have been called.
     pub issued: bool,
+    /// What Govern's pass says the members are, when it is a member reconcile's.
+    pub granted: Option<Grant>,
+}
+
+/// A member reconcile's pass names the people and the access revision they are the members of
+/// (`ekka_people`, `ekka_access_revision`). Only these people are ever applied by `gateway-access`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub people: Vec<String>,
+    pub revision: u64,
 }
 
 impl<'a> GovernExchange<'a> {
@@ -280,7 +320,15 @@ impl<'a> GovernExchange<'a> {
         authorization: Authorization,
         now: &'a dyn Fn() -> SystemTime,
     ) -> Self {
-        GovernExchange { post, token_endpoint, authorization: Some(authorization), now, sent: false, issued: false }
+        GovernExchange {
+            post,
+            token_endpoint,
+            authorization: Some(authorization),
+            now,
+            sent: false,
+            issued: false,
+            granted: None,
+        }
     }
 }
 
@@ -299,10 +347,17 @@ struct TokenAnswer {
     access_token: String,
     token_type: String,
     expires_in: u64,
+    #[serde(default)]
+    ekka_people: Option<Vec<String>>,
+    #[serde(default)]
+    ekka_access_revision: Option<u64>,
 }
 
 /// Govern's answer as a pass, or why there is none. The pass ends `expires_in` (at most 120 s) after `sent_at`.
-pub fn pass_from(status: u16, body: &[u8], sent_at: SystemTime) -> std::result::Result<Pass, Stop> {
+/// With it, for a member reconcile, the people and revision it names. Either both are there
+/// and well formed (each a person's subject, at most `bootstrap::MAX_PEOPLE`, a revision in Govern's range), or
+/// neither: an answer naming only one, or a malformed one, is not a token answer.
+pub fn answer_from(status: u16, body: &[u8], sent_at: SystemTime) -> std::result::Result<(Pass, Option<Grant>), Stop> {
     // Only a refusal's body is read for its code: an answer holding a pass is read once, into the pass.
     let code = if status == 200 { String::new() } else { code_of(body) };
     let fresh = format!("open a new setup authorization ({})", os::SETUP_COMMAND);
@@ -348,8 +403,19 @@ pub fn pass_from(status: u16, body: &[u8], sent_at: SystemTime) -> std::result::
     if !well_formed {
         return Err(bad());
     }
+    let grant = match (a.ekka_people, a.ekka_access_revision) {
+        (None, None) => None,
+        (Some(people), Some(revision))
+            if (1..=crate::gateway_access::MAX_REVISION).contains(&revision)
+                && people.len() <= bootstrap::MAX_PEOPLE
+                && people.iter().all(|p| bootstrap::is_person_subject(p)) =>
+        {
+            Some(Grant { people, revision })
+        }
+        _ => return Err(bad()),
+    };
     let lifetime = a.expires_in.min(PASS_SECONDS);
-    Ok(Pass::new(a.access_token, sent_at + Duration::from_secs(lifetime)))
+    Ok((Pass::new(a.access_token, sent_at + Duration::from_secs(lifetime)), grant))
 }
 
 impl SetupPass for GovernExchange<'_> {
@@ -374,8 +440,9 @@ impl SetupPass for GovernExchange<'_> {
                 os::SETUP_COMMAND
             ))
         })?;
-        let pass = pass_from(status, &body, sent_at)?;
+        let (pass, granted) = answer_from(status, &body, sent_at)?;
         self.issued = true;
+        self.granted = granted;
         Ok(pass)
     }
 }
@@ -428,7 +495,8 @@ pub struct SetupRecord {
     pub desired_sha256: String,
     /// The gateway read back exactly what was wanted.
     pub ready: bool,
-    /// The people this setup made members (`person/{user}`, sorted): Govern's grants when it ran.
+    /// The people the gateway last read back as members (`person/{user}`, sorted): Govern's grants when setup ran,
+    /// or when an access apply (`gateway-access`) last read them back.
     #[serde(default)]
     pub people: Vec<String>,
     /// Every organization profile at the gateway after this setup: by name, the SHA-256 of its file, and whether
@@ -590,18 +658,29 @@ pub fn setup(
 
 /// The folder the setup record is kept in, the developer's own (`Layout::gateway_setup_dir`): `D/gateway` on a Mac,
 /// `D/run` on a Linux server, where the gateway's own folder is another user's.
-fn gateway_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
+pub(crate) fn gateway_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
     let dir = l.gateway_setup_dir();
     let name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| failed("the setup folder has no name"))?;
     fsx::private_dir(&d_dir(l, owners)?, name, &dir, owners.dev.uid)?
         .ok_or_else(|| refused(format!("{} is not there: run ekka-desk-host install", dir.display())))
 }
 
+pub(crate) fn lock_gateway(l: &Layout, owners: Owners) -> Result<OwnedFd> {
+    let dir = gateway_dir(l, owners)?;
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| failed(format!("locking the gateway folder: {e}")))?;
+    Ok(dir)
+}
+
 /// Saves the record in `D/gateway/setup.json`, the developer's, 0600, atomically.
 pub fn keep_record(l: &Layout, owners: Owners, r: &SetupRecord) -> Result<()> {
+    write_record(&gateway_dir(l, owners)?, owners.dev, r)
+}
+
+fn write_record(dir: &OwnedFd, owner: Owner, r: &SetupRecord) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(r).map_err(|e| failed(e.to_string()))?;
     bytes.push(b'\n');
-    fsx::write_at(&gateway_dir(l, owners)?, RECORD, &bytes, 0o600, owners.dev).map(|_| ())
+    fsx::write_at(dir, RECORD, &bytes, 0o600, owner).map(|_| ())
 }
 
 /// Whether the gateway was set up for this installation, its Enclave, this release's profiles and the
@@ -629,9 +708,9 @@ pub fn check(l: &Layout, owners: Owners) -> std::result::Result<SetupRecord, Str
 
 /// The command: as the developer, never root.
 pub fn command(args: &[String]) -> Result<ExitCode> {
-    let json = parse_args(args)?;
+    let (json, node) = parse_args(args, cfg!(target_os = "linux"))?;
     let uid = rustix::process::getuid().as_raw();
-    if uid == 0 || rustix::process::geteuid().as_raw() == 0 {
+    if node.is_none() && (uid == 0 || rustix::process::geteuid().as_raw() == 0) {
         return Err(usage("run gateway-setup as yourself, not as root"));
     }
     let user = os::user_by_uid(uid)?;
@@ -639,9 +718,20 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     let dev = Owner { uid, gid: user.gid };
     // The gateway's own folder and keys are never read here: only the developer's (`ekka`'s) and root's.
     let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway: dev };
+    let _lock = lock_gateway(&l, owners)?;
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     // Everything about this installation is checked before the authorization is read.
-    let ctx = Context::load(&l, owners)?;
+    let ctx = Context::load_for(&l, owners, true, node)?;
+    let output_dir = if node.is_some() {
+        let machine = fsx::open_trusted_dir(&l.ekka_dev(), &l.top, owners.root.uid, None)?;
+        let name = crate::service_setup::workspace(uid);
+        Some(
+            fsx::private_dir(&machine, &name, &l.ekka_dev().join(&name), uid)?
+                .ok_or_else(|| refused("The installer has not prepared the admin setup folder."))?,
+        )
+    } else {
+        None
+    };
     let input = read_input(std::env::vars_os(), &mut std::io::stdin().lock(), terminal)?;
     let want = ctx.want.clone().with_people(input.people).map_err(|s| match s {
         Stop::Failed(why) | Stop::Pending(why) | Stop::Refused(why) => refused(why),
@@ -656,13 +746,18 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
             Ok(g) => Box::new(g),
             Err(e) => Box::new(Unavailable(format!("the gateway's admin client: {}", e.reason))),
         };
+    // Before any member changes: Govern's access revision recorded may no longer be what the gateway holds.
+    crate::gateway_access::mark_needs_apply(&l, owners)?;
     let result = setup(
         &ctx,
         input.authorization,
         &mut crate::net::Https,
         gateway.as_mut(),
         &mut || crate::tls::probe(addr, crate::tls::GATEWAY_DNS, &ca).map_err(|e| e.reason),
-        &mut |r| keep_record(&l, owners, r),
+        &mut |r| match &output_dir {
+            Some(dir) => write_record(dir, dev, r),
+            None => keep_record(&l, owners, r),
+        },
         &SystemTime::now,
     );
     if json {
@@ -683,7 +778,7 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::apply::tests::{owners, registered, rig, Rig};
     use crate::bootstrap::tests::FakeGateway;
@@ -696,18 +791,18 @@ mod tests {
     }
 
     /// Govern's token endpoint: the answers it gives, in order, and every form it was sent.
-    struct FakeGovern {
-        answers: Vec<(u16, String)>,
-        forms: Vec<Vec<(String, String)>>,
-        urls: Vec<String>,
+    pub(crate) struct FakeGovern {
+        pub(crate) answers: Vec<(u16, String)>,
+        pub(crate) forms: Vec<Vec<(String, String)>>,
+        pub(crate) urls: Vec<String>,
     }
 
     impl FakeGovern {
-        fn passes(n: usize) -> Self {
+        pub(crate) fn passes(n: usize) -> Self {
             let ok = r#"{"access_token":"the-setup-pass-NEVER-SHOWN","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":120,"scope":"workspace:read workspace:write provider:read provider:write"}"#;
             FakeGovern { answers: vec![(200, ok.into()); n], forms: Vec::new(), urls: Vec::new() }
         }
-        fn answering(status: u16, body: &str) -> Self {
+        pub(crate) fn answering(status: u16, body: &str) -> Self {
             FakeGovern { answers: vec![(status, body.into())], forms: Vec::new(), urls: Vec::new() }
         }
     }
@@ -724,7 +819,7 @@ mod tests {
     const NODE: &str = "2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19";
 
     /// An installed, registered tree with an enrolled Enclave, as setup finds one.
-    fn installed() -> (Rig, Context) {
+    pub(crate) fn installed() -> (Rig, Context) {
         let mut r = rig();
         let b = registered(&mut r, owners());
         std::fs::write(
@@ -740,6 +835,8 @@ mod tests {
     }
 
     fn run(r: &Rig, ctx: &Context, govern: &mut FakeGovern, gw: &mut dyn GatewayAdmin) -> SetupResult {
+        let _lock = lock_gateway(&r.layout, owners()).unwrap();
+        crate::gateway_access::mark_needs_apply(&r.layout, owners()).unwrap();
         setup(
             ctx,
             auth(),
@@ -753,13 +850,13 @@ mod tests {
 
     #[test]
     fn the_authorization_comes_on_stdin_only_and_is_never_echoed() {
-        let e = parse_args(&[AUTH.to_string()]).unwrap_err();
+        let e = parse_args(&[AUTH.to_string()], true).unwrap_err();
         assert_eq!(e.kind, crate::error::Kind::Refused);
         assert!(e.reason.contains("stdin only") && !e.reason.contains(AUTH), "{e}");
-        let e = parse_args(&["--authorization".into(), AUTH.into()]).unwrap_err();
+        let e = parse_args(&["--authorization".into(), AUTH.into()], true).unwrap_err();
         assert!(!e.reason.contains(AUTH));
-        assert_eq!(parse_args(&["--yes".into()]).unwrap_err().kind, crate::error::Kind::Usage);
-        assert!(parse_args(&["--json".into()]).unwrap());
+        assert_eq!(parse_args(&["--yes".into()], true).unwrap_err().kind, crate::error::Kind::Usage);
+        assert_eq!(parse_args(&["--json".into()], false).unwrap(), (true, None));
         let env =
             vec![(OsString::from("PATH"), OsString::from("/usr/bin")), (OsString::from("EKDS"), OsString::from(AUTH))];
         let e = read_input(env.into_iter(), &mut format!("{AUTH}\n").as_bytes(), false).unwrap_err();
@@ -872,6 +969,23 @@ mod tests {
         assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![PERSON.to_string(), PERSON_2.to_string()]));
         assert_eq!(gw.members, both.want.all_members());
 
+        let access = crate::gateway_access::Record {
+            schema: crate::gateway_access::RECORD_SCHEMA.into(),
+            gateway_id: ctx.gateway_id.clone(),
+            installation_id: ctx.binding.installation_id.clone(),
+            revision: 9,
+            people: both.want.people.clone(),
+            applied_at_unix: 1,
+            needs_apply: false,
+        };
+        let path = r.layout.gateway_setup_dir().join(crate::gateway_access::RECORD);
+        std::fs::write(&path, serde_json::to_vec(&access).unwrap()).unwrap();
+        // A setup, even one that changes no member, may change them: the revision is kept, so a stale read is still
+        // refused, and status shows none, so the Enclave applies Govern's access again.
+        assert!(run(&r, &both, &mut FakeGovern::passes(1), &mut gw).ok);
+        let kept = crate::gateway_access::applied(&r.layout, owners()).unwrap().unwrap();
+        assert_eq!((kept.revision, kept.needs_apply), (9, true));
+        assert_eq!(crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision, None);
         let one = Context { want: ctx.want.clone().with_people(vec![PERSON.into()]).unwrap(), ..ctx.clone() };
         let second = run(&r, &one, &mut FakeGovern::passes(1), &mut gw);
         assert_eq!(
@@ -879,6 +993,8 @@ mod tests {
             (State::Done, vec![format!("removed {PERSON_2} from desks")])
         );
         assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![PERSON.to_string()]));
+        assert_eq!(crate::gateway_access::applied(&r.layout, owners()).unwrap().unwrap().revision, 9);
+        assert_eq!(crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision, None);
         assert!(!gw.members.iter().any(|m| m.subject == PERSON_2), "the revoked person left the workspace");
     }
 
@@ -950,6 +1066,31 @@ mod tests {
             (200, r#"{"access_token":"","token_type":"Bearer","expires_in":120}"#, State::Failed, "not a token answer"),
             (200, r#"{"access_token":"x","token_type":"DPoP","expires_in":120}"#, State::Failed, "not a token answer"),
             (200, r#"{"access_token":"x","token_type":"Bearer"}"#, State::Failed, "not a token answer"),
+            // A member reconcile's people and revision come together, well formed, or not at all.
+            (
+                200,
+                r#"{"access_token":"x","token_type":"Bearer","expires_in":120,"ekka_people":[]}"#,
+                State::Failed,
+                "not a token answer",
+            ),
+            (
+                200,
+                r#"{"access_token":"x","token_type":"Bearer","expires_in":120,"ekka_access_revision":3}"#,
+                State::Failed,
+                "not a token answer",
+            ),
+            (
+                200,
+                r#"{"access_token":"x","token_type":"Bearer","expires_in":120,"ekka_people":["node/x"],"ekka_access_revision":3}"#,
+                State::Failed,
+                "not a token answer",
+            ),
+            (
+                200,
+                r#"{"access_token":"x","token_type":"Bearer","expires_in":120,"ekka_people":[],"ekka_access_revision":0}"#,
+                State::Failed,
+                "not a token answer",
+            ),
         ] {
             let mut gw = FakeGateway::default();
             let res = run(&r, &ctx, &mut FakeGovern::answering(status, body), &mut gw);
@@ -960,9 +1101,13 @@ mod tests {
             assert!(check(&r.layout, owners()).unwrap_err().starts_with("not done"), "no record: nothing was set up");
         }
         // A pass longer than Govern's 120 s is not believed.
-        let p =
-            pass_from(200, br#"{"access_token":"t","token_type":"bearer","expires_in":3600}"#, SystemTime::UNIX_EPOCH)
-                .unwrap();
+        let (p, grant) = answer_from(
+            200,
+            br#"{"access_token":"t","token_type":"bearer","expires_in":3600}"#,
+            SystemTime::UNIX_EPOCH,
+        )
+        .unwrap();
+        assert_eq!(grant, None, "a setup pass names no people");
         assert!(p.expired(SystemTime::UNIX_EPOCH + Duration::from_secs(111)));
         assert!(!p.expired(SystemTime::UNIX_EPOCH + Duration::from_secs(100)));
     }
@@ -1043,6 +1188,57 @@ mod tests {
         }
         let st = served.fake.0.lock().unwrap();
         assert_eq!((st.workspaces.len(), st.members.len(), st.profiles.len()), (1, 2, 5));
+    }
+
+    #[test]
+    fn public_setup_uses_the_bound_node_without_opening_the_service_home() {
+        use crate::service_setup as service;
+        let (r, legacy) = installed();
+        let l = &r.layout;
+        let own = owners();
+        let dir = fsx::open_trusted_dir(&l.ekka_dev(), &l.top, own.root.uid, None).unwrap();
+        let node = adapter::read_enclave_values(&adapter::enclave_env_path(l, "prod")).unwrap().unwrap().node_id;
+        let gateway = &legacy.gateway_id;
+        let b = &legacy.binding;
+        let settings = serde_json::json!({"installation_id":b.installation_id,"node_id":node,"tenant_id":b.org,"tier":b.env,"gateway_id":gateway});
+        service::write_json(&dir, service::SETTINGS, &settings, 0o644, own.root).unwrap();
+        let work = service::Workspace::open(&dir, l, own.dev).unwrap();
+        let answer = setup(
+            &legacy,
+            auth(),
+            &mut FakeGovern::passes(1),
+            &mut FakeGateway::default(),
+            &mut || Ok(()),
+            &mut |record| write_record(&work.dir, own.dev, record),
+            &SystemTime::now,
+        );
+        assert!(answer.ok);
+        work.collect_receipt(l, own).unwrap();
+        assert!(!work.path.join(RECORD).exists());
+        let people = check(l, own).unwrap().people;
+        let key = crate::adapter_key::ensure(l, own, false, None).unwrap().state;
+        service::publish_status(&dir, own.root, b, &key, Some(people)).unwrap();
+        std::fs::rename(l.enclave_home(), l.d().join("offline")).unwrap();
+        std::fs::write(l.enclave_home(), b"this is not a directory").unwrap();
+        let from_public = Context::load_for(l, own, true, Some(&node)).unwrap();
+        assert_eq!(from_public.want.digest(), legacy.want.digest());
+        assert!(Context::load(l, own).is_err());
+        assert!(Context::load_for(l, own, true, Some("00000000-0000-4000-8000-000000000099")).is_err());
+        let public = service::public_status(l, own.root).unwrap();
+        assert_eq!(public["binding"]["installation_id"], b.installation_id);
+        assert_eq!(public["gateway_endpoint"], crate::registration::gateway_endpoint());
+        assert_eq!(public["gateway_tls_domain"], crate::registration::GATEWAY_TLS_DOMAIN);
+        assert_eq!(public["bootstrap"]["ok"], true);
+        assert_eq!(public["adapter_public_jwk"], serde_json::to_value(key.jwk().unwrap()).unwrap());
+        assert_eq!(public["adapter_kid"], key.kid().unwrap());
+        assert!(!public.to_string().contains("PRIVATE KEY"));
+        let args = vec!["--json".into(), "--enclave-id".into(), node.clone()];
+        assert_eq!(parse_args(&args, true).unwrap(), (true, Some(node.as_str())));
+        assert!(parse_args(&args, false).is_err());
+        assert!(parse_args(&["--json".into(), "--enclave-id".into(), "invalid".into()], true).is_err());
+        let status_args = vec!["--json".into(), "--public".into()];
+        assert!(crate::public_status_args(&status_args, true));
+        assert!(!crate::public_status_args(&status_args, false));
     }
 
     #[test]
