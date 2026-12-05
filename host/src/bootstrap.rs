@@ -311,30 +311,7 @@ pub fn reconcile(
         gateway.create_workspace(live(&pass, now)?, &want.workspace)?;
         r.changed.push(format!("created the {} workspace", want.workspace));
     }
-    // The members: exactly the wanted ones, each with its role. Read once, then add, correct, and remove.
-    let wanted = want.all_members();
-    let have = gateway.members(live(&pass, now)?, &want.workspace)?;
-    for m in &wanted {
-        match have.iter().find(|h| h.subject == m.subject) {
-            Some(h) if h.role == m.role => {}
-            Some(h) => {
-                gateway.remove_member(live(&pass, now)?, &want.workspace, &m.subject)?;
-                gateway.add_member(live(&pass, now)?, &want.workspace, m)?;
-                r.changed
-                    .push(format!("made {} a {} member of {} (it was {})", m.subject, m.role, want.workspace, h.role));
-            }
-            None => {
-                gateway.add_member(live(&pass, now)?, &want.workspace, m)?;
-                r.changed.push(format!("added {} to {}", m.subject, want.workspace));
-            }
-        }
-    }
-    for h in &have {
-        if !wanted.iter().any(|m| m.subject == h.subject) {
-            gateway.remove_member(live(&pass, now)?, &want.workspace, &h.subject)?;
-            r.changed.push(format!("removed {} from {}", h.subject, want.workspace));
-        }
-    }
+    apply_members(gateway, &pass, want, now, &mut r)?;
     let have = gateway.profiles(live(&pass, now)?)?;
     let missing: Vec<ProviderProfile> =
         want.profiles.iter().filter(|p| !have.iter().any(|h| h.name == p.name)).cloned().collect();
@@ -397,17 +374,7 @@ pub fn reconcile(
     if !gateway.workspace_exists(live(&pass, now)?, &want.workspace)? {
         r.problems.push(format!("the {} workspace is not there on reading back", want.workspace));
     }
-    let members = gateway.members(live(&pass, now)?, &want.workspace)?;
-    for m in &wanted {
-        if !members.contains(m) {
-            r.problems.push(format!("{} is not a {} member on reading back", m.subject, m.role));
-        }
-    }
-    for h in &members {
-        if !wanted.iter().any(|m| m.subject == h.subject) {
-            r.problems.push(format!("{} is still a member of {} on reading back", h.subject, want.workspace));
-        }
-    }
+    read_back_members(gateway, &pass, want, now, &mut r)?;
     let profiles = gateway.profiles(live(&pass, now)?)?;
     let exact = |p: &ProviderProfile| {
         profiles
@@ -459,6 +426,87 @@ pub fn reconcile(
     }
     r.organization = found.into_iter().map(|(o, _)| o).collect();
     r.problems.dedup();
+    r.ready = r.problems.is_empty();
+    Ok(r)
+}
+
+/// The workspace's members: exactly the wanted ones, each with its role. Read once, then add, correct, and remove.
+fn apply_members(
+    gateway: &mut dyn GatewayAdmin,
+    pass: &Pass,
+    want: &Desired,
+    now: &dyn Fn() -> SystemTime,
+    r: &mut Report,
+) -> Result<(), Stop> {
+    let wanted = want.all_members();
+    let have = gateway.members(live(pass, now)?, &want.workspace)?;
+    for m in &wanted {
+        match have.iter().find(|h| h.subject == m.subject) {
+            Some(h) if h.role == m.role => {}
+            Some(h) => {
+                gateway.remove_member(live(pass, now)?, &want.workspace, &m.subject)?;
+                gateway.add_member(live(pass, now)?, &want.workspace, m)?;
+                r.changed
+                    .push(format!("made {} a {} member of {} (it was {})", m.subject, m.role, want.workspace, h.role));
+            }
+            None => {
+                gateway.add_member(live(pass, now)?, &want.workspace, m)?;
+                r.changed.push(format!("added {} to {}", m.subject, want.workspace));
+            }
+        }
+    }
+    for h in &have {
+        if !wanted.iter().any(|m| m.subject == h.subject) {
+            gateway.remove_member(live(pass, now)?, &want.workspace, &h.subject)?;
+            r.changed.push(format!("removed {} from {}", h.subject, want.workspace));
+        }
+    }
+    Ok(())
+}
+
+/// Reads the members back: each wanted one with its role, and nobody else. A difference is a problem.
+fn read_back_members(
+    gateway: &mut dyn GatewayAdmin,
+    pass: &Pass,
+    want: &Desired,
+    now: &dyn Fn() -> SystemTime,
+    r: &mut Report,
+) -> Result<(), Stop> {
+    let wanted = want.all_members();
+    let members = gateway.members(live(pass, now)?, &want.workspace)?;
+    for m in &wanted {
+        if !members.contains(m) {
+            r.problems.push(format!("{} is not a {} member on reading back", m.subject, m.role));
+        }
+    }
+    for h in &members {
+        if !wanted.iter().any(|m| m.subject == h.subject) {
+            r.problems.push(format!("{} is still a member of {} on reading back", h.subject, want.workspace));
+        }
+    }
+    Ok(())
+}
+
+/// The members alone, as Govern's access feed says them: exactly this machine's two and `want.people`, each read
+/// back. The workspace must be there (setup makes it), and no provider profile is read or changed, so a profile that
+/// waits for install never holds back an access change.
+pub fn reconcile_members(
+    passes: &mut dyn SetupPass,
+    gateway: &mut dyn GatewayAdmin,
+    audience: &str,
+    want: &Desired,
+    now: &dyn Fn() -> SystemTime,
+) -> Result<Report, Stop> {
+    let pass = passes.obtain(audience)?;
+    let mut r = Report::default();
+    if !gateway.workspace_exists(live(&pass, now)?, &want.workspace)? {
+        return Err(Stop::Failed(format!(
+            "the {} workspace is not there: the gateway's setup makes it (sudo ekka-desk-host install)",
+            want.workspace
+        )));
+    }
+    apply_members(gateway, &pass, want, now, &mut r)?;
+    read_back_members(gateway, &pass, want, now, &mut r)?;
     r.ready = r.problems.is_empty();
     Ok(r)
 }

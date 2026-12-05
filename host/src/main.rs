@@ -14,6 +14,7 @@ mod docker_install;
 mod ekka;
 mod error;
 mod fsx;
+mod gateway_access;
 mod gateway_config;
 mod gateway_grpc;
 mod gateway_setup;
@@ -71,6 +72,11 @@ programs an EKKA server runs: no shell script, no Python, no Compose.
   Who may read the desks is Govern's: an owner or admin runs `ekka desk access add <email>` (or `remove`), on
   any machine, and the next `sudo ekka-desk-host install` makes the gateway's members exactly the Enclave, the
   adapter and the people granted. A revoked person gets no new desk pass from Govern even before that.
+
+  <one-time setup authorization and Govern's access> | ekka-desk-host gateway-access [--json]
+      Run by the Enclave's user, not by a person: makes the gateway's members Govern's access for this server,
+      reads them back, and only then answers the revision the Enclave may confirm to Govern. No install needed.
+      Exit 0 applied, 4 waiting, 3 refused, 1 failed.
 
   sudo ekka-desk-host status [--json]   what this server observes, with a reason for each failure
   sudo ekka-desk-host doctor [--json]   status, and live probes that change nothing
@@ -403,6 +409,7 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
             Ok(check_exit(d.ok))
         }
         "gateway-setup" => gateway_setup::command(rest),
+        "gateway-access" => gateway_access::command(rest),
         "recover" => Err(refused("recover comes with the next release")),
         "__apply-root" => apply_root().map(|_| ExitCode::SUCCESS),
         "version" | "--version" => {
@@ -517,6 +524,17 @@ mod tests {
         assert_eq!(e.kind, error::Kind::Refused);
         assert!(e.reason.contains("stdin only") && !e.reason.contains(secret), "{e}");
         assert_eq!(run(s(&["gateway-setup", "--json", "--force"])).unwrap_err().kind, error::Kind::Usage);
+    }
+
+    /// The gateway follows Govern's access through its own command, which never takes the authorization from the
+    /// command line nor echoes it.
+    #[test]
+    fn gateway_access_is_a_command_that_takes_the_authorization_on_stdin_only() {
+        let secret = "ekds_Q2xhdWRlIGRvZXMgbm90IGtub3cgdGhpcyBvbmUuIEd";
+        let e = run(s(&["gateway-access", secret])).unwrap_err();
+        assert_eq!(e.kind, error::Kind::Refused, "{e}");
+        assert!(e.reason.contains("stdin only") && !e.reason.contains(secret), "{e}");
+        assert_eq!(run(s(&["gateway-access", "--json", "--force"])).unwrap_err().kind, error::Kind::Usage);
     }
 
     #[test]

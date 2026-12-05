@@ -56,6 +56,10 @@ const MAX_STDIN: u64 = 64 * 1024;
 pub struct Authorization(Zeroizing<String>);
 
 impl Authorization {
+    /// Only after `is_authorization` held: the caller has checked its shape.
+    pub(crate) fn checked(s: &str) -> Self {
+        Authorization(Zeroizing::new(s.to_string()))
+    }
     fn secret(&self) -> &str {
         &self.0
     }
@@ -67,7 +71,7 @@ impl std::fmt::Debug for Authorization {
     }
 }
 
-fn is_authorization(s: &str) -> bool {
+pub(crate) fn is_authorization(s: &str) -> bool {
     s.strip_prefix(PREFIX).is_some_and(|rest| {
         rest.len() == 43 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
@@ -228,7 +232,7 @@ impl Context {
 }
 
 /// The last setup's record, whatever it came to, if there is one that can be read.
-fn last_record(l: &Layout, owners: Owners) -> Option<SetupRecord> {
+pub(crate) fn last_record(l: &Layout, owners: Owners) -> Option<SetupRecord> {
     gateway_dir(l, owners)
         .ok()
         .and_then(|d| fsx::read_at(&d, RECORD, 256 * 1024).ok().flatten())
@@ -428,7 +432,8 @@ pub struct SetupRecord {
     pub desired_sha256: String,
     /// The gateway read back exactly what was wanted.
     pub ready: bool,
-    /// The people this setup made members (`person/{user}`, sorted): Govern's grants when it ran.
+    /// The people the gateway last read back as members (`person/{user}`, sorted): Govern's grants when setup ran,
+    /// or when an access apply (`gateway-access`) last read them back.
     #[serde(default)]
     pub people: Vec<String>,
     /// Every organization profile at the gateway after this setup: by name, the SHA-256 of its file, and whether
@@ -590,7 +595,7 @@ pub fn setup(
 
 /// The folder the setup record is kept in, the developer's own (`Layout::gateway_setup_dir`): `D/gateway` on a Mac,
 /// `D/run` on a Linux server, where the gateway's own folder is another user's.
-fn gateway_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
+pub(crate) fn gateway_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
     let dir = l.gateway_setup_dir();
     let name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| failed("the setup folder has no name"))?;
     fsx::private_dir(&d_dir(l, owners)?, name, &dir, owners.dev.uid)?
@@ -683,7 +688,7 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::apply::tests::{owners, registered, rig, Rig};
     use crate::bootstrap::tests::FakeGateway;
@@ -696,18 +701,18 @@ mod tests {
     }
 
     /// Govern's token endpoint: the answers it gives, in order, and every form it was sent.
-    struct FakeGovern {
-        answers: Vec<(u16, String)>,
-        forms: Vec<Vec<(String, String)>>,
-        urls: Vec<String>,
+    pub(crate) struct FakeGovern {
+        pub(crate) answers: Vec<(u16, String)>,
+        pub(crate) forms: Vec<Vec<(String, String)>>,
+        pub(crate) urls: Vec<String>,
     }
 
     impl FakeGovern {
-        fn passes(n: usize) -> Self {
+        pub(crate) fn passes(n: usize) -> Self {
             let ok = r#"{"access_token":"the-setup-pass-NEVER-SHOWN","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":120,"scope":"workspace:read workspace:write provider:read provider:write"}"#;
             FakeGovern { answers: vec![(200, ok.into()); n], forms: Vec::new(), urls: Vec::new() }
         }
-        fn answering(status: u16, body: &str) -> Self {
+        pub(crate) fn answering(status: u16, body: &str) -> Self {
             FakeGovern { answers: vec![(status, body.into())], forms: Vec::new(), urls: Vec::new() }
         }
     }
@@ -724,7 +729,7 @@ mod tests {
     const NODE: &str = "2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19";
 
     /// An installed, registered tree with an enrolled Enclave, as setup finds one.
-    fn installed() -> (Rig, Context) {
+    pub(crate) fn installed() -> (Rig, Context) {
         let mut r = rig();
         let b = registered(&mut r, owners());
         std::fs::write(
