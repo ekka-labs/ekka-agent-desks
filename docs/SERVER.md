@@ -14,10 +14,11 @@ Two programs do it:
 
 | Program | Who runs it | What it does |
 |---|---|---|
-| `ekka-desk-host` | the server's administrator, with `sudo`, for placing and installing only | installs, checks, upgrades and removes what runs on the server |
+| `ekka-desk-host` | the server's administrator, with `sudo` | installs, checks, upgrades and removes what runs on the server |
 | `ekka` | every person, as themselves, never with `sudo`; and the server's Enclave | every EKKA command: sign in, make desks, read desks, run plans, read records |
 
-Nothing else is installed. There is no shell script, no Python, no Compose file, no sign-in server and no web front on
+Install adds what these two need to run desks (Docker Engine, NVIDIA's gateway and the desk image) and nothing
+else. There is no shell script, no Python, no Compose file, no sign-in server and no web front on
 the server.
 
 **Who follows this guide:** an administrator with SSH and sudo access to the server, who is an owner or administrator
@@ -57,6 +58,10 @@ Run the one placement command in [host/README.md](../host/README.md#place-it-onc
 and its signature by this repository's release workflow before it installs the program. Run from anywhere else, the
 program refuses to act as root and prints the command.
 
+The same command links `/usr/local/sbin/ekka-desk-host` to the placed program. That folder is on sudo's path, so
+every later command is the short `sudo ekka-desk-host ...`. If something else already has that name, the placement
+stops and says so; move it aside and run the command again.
+
 If `cosign` says it could not reach `tuf-repo-cdn.sigstore.dev` (for example `HTTP 403`), nothing was installed. Run
 the same command again; Sigstore's servers sometimes refuse one request.
 
@@ -68,9 +73,17 @@ the same command again; Sigstore's servers sometimes refuse one request.
 sudo ekka-desk-host install
 ```
 
-It asks you to sign in to EKKA once, as an owner or administrator of your organization. A server has no browser, so
-it prints a link and a code to open on any computer. When you belong to more than one organization, it asks which
-one; otherwise it asks nothing else. It remembers the organization, so a later install asks for neither.
+It takes no options. A server is a production install, and the organization comes from your sign-in.
+
+**It signs you in first, before it changes anything on the server.** You sign in once, as the person who ran `sudo`,
+and you must be an owner or administrator of your organization. A server has no browser, so it prints a link and a
+code to open on any computer. The sign-in is kept in your own home on the server, so your own `ekka` commands work
+afterwards with no second sign-in (section 7).
+
+- **One organization where you are an owner or administrator:** install uses it and asks nothing.
+- **Several:** it lists each one by name, slug and id, and asks for one: `Enter an organization slug or ID:`.
+- **Run again while you are still signed in:** it prints `already signed in to EKKA: no sign-in needed` and asks
+  nothing.
 
 It then does this, in order:
 
@@ -84,10 +97,17 @@ It then does this, in order:
 5. Makes the installation's own certificate authority and the gateway's certificate, for `127.0.0.1` only.
 6. Enrolls the Enclave in your organization, registers the gateway with EKKA and sets it up, and makes the `desks`
    agent and its desk administration plans. It makes no desk: desks come from your desk file (section 7).
-7. Starts three systemd services, `ekka-enclave`, `ekka-gateway` and `ekka-backend`, and signs you out of the
-   Enclave's home. The Enclave keeps only its own identity.
+7. Starts three systemd services, `ekka-enclave`, `ekka-gateway` and `ekka-backend`. The Enclave keeps only its own
+   identity; your sign-in stays yours, in your home.
 
-If a step must wait, install says so. Run the same command again: it carries on from where it stopped.
+When the server is ready for desks, the last line it prints is:
+
+```
+ready
+```
+
+If a step must wait, install says so and does not print `ready`. Run the same command again: it carries on from
+where it stopped.
 
 A server's Enclave, gateway and `desks` agent are production class. EKKA sends production work only to production
 Enclaves, and development work only to development ones.
@@ -144,14 +164,17 @@ job_agents = ["desks"]
 [providers.claude-code]
 profile = "ekka:claude-code"
 credentials = { api_key = "vault:services/anthropic" }
+missing = "prompt"
 
 [providers.github]
 profile = "ekka:github"
 credentials = { api_token = "vault:services/github" }
+missing = "prompt"
 
 [providers.github-push]
 profile = "repo:rules/github-push.yaml"
 credentials = { api_token = "vault:services/github-push" }
+missing = "prompt"
 
 [providers.npm-registries]
 profile = "ekka:npm-registries"
@@ -197,6 +220,7 @@ through EKKA's `github` rule, and is smaller.
 | `[grant]` `job_agents` | yes | must include `"desks"` |
 | `[providers.<name>]` `profile` | yes, for each provider | `"ekka:<name>"` for a rule EKKA ships (`claude-code`, `codex`, `github`, `bitbucket`, `npm-registries`), or `"repo:rules/<name>.yaml"` for your organization's own rule (below) |
 | `[providers.<name>]` `credentials` | yes, for each provider | a table of `<credential> = "vault:services/<name>"`, or `{}` for a provider that takes no key. One key per service: providers that share a service share its key |
+| `[providers.<name>]` `missing` | no | `"prompt"`: when the vault holds no key for this provider's service, the create asks for it once, at a hidden prompt (section 7). Without it, a missing key stops the create, which names the key |
 | `[desks.<kind>]` | at least one kind | the kind's name: 1 to 41 lowercase letters, digits and hyphens, starting with a letter |
 | `creators` | yes | EKKA sign-in emails of the people who may make this kind |
 | `users` | yes | EKKA sign-in emails of the people who may use desks of this kind |
@@ -226,34 +250,48 @@ ekka desk create -f team.toml --all --check
 
 **Why:** one command, as yourself, makes every desk the file describes, ready to use.
 
-From your clone of the repository, signed in to EKKA as yourself:
+From your clone of the repository, as yourself, with no `sudo`:
 
 ```sh
-ekka login
 ekka desk create -f team.toml --all
 ```
 
-For each kind in the file, it makes a desk, clones that kind's repositories into it (clone only, never a reset), and
-gives the kind's `users` access. EKKA checks at the moment of the create that you are an owner or administrator, or a
-`creator` of that kind, and refuses before anything is made if you are not.
+You are already signed in: install kept your sign-in in your home (section 4). If you signed out since, run
+`ekka login` first.
+
+For each kind in the file, it makes a desk named after the kind, clones that kind's repositories into it (clone only,
+never a reset), and gives the kind's `users` access. Everything in the file is checked first, and every refusal is
+named in one answer before anything is written.
 
 It asks only for what it does not have yet:
 
-- **One hidden prompt for each key the file needs and the vault does not hold.** Each key is asked for once, per
-  service, and kept in the Enclave's vault. It is never shown, never in the desk, and never sent to EKKA's servers.
-  A key the vault already holds is not asked for again.
-- **One yes.** Before anything is made, it shows what the desks may do (the images, the keys they may use and the
-  hosts those keys reach) and asks you to confirm.
+- **One preview and one yes.** Before anything is made, it shows one list: each desk with `add`, `keep: already
+  there as the file says` or `refused: <why>`, and for each desk the image, the keys it may use and the hosts those
+  keys reach. Then it asks once: make these desks? Answer no and nothing is written. In a script, `--yes` answers it.
+- **For an owner or administrator, the same yes also allows what the file needs.** The server starts with a desks
+  grant that allows no provider. When the file needs more than the grant allows, the preview lists each missing
+  permission line by line, and your yes raises the grant to exactly that before any desk is made: the images, the
+  providers and the desk size the file names, never more.
+- **A member is refused by name.** A person who may not issue grants gets `DESK_GRANT_NEEDS_ADMIN` with each missing
+  permission listed, and nothing is written. An owner or administrator runs the same command once; after that the
+  member's own create fits the grant.
+- **One hidden prompt for each key the file needs and the vault does not hold,** where the provider says
+  `missing = "prompt"`. Each key is asked for once, per service, and written to the Enclave's vault once. It is never
+  shown, never in the desk, and never sent to EKKA's servers. A key the vault already holds is not asked for again.
+
+It ends with one line naming what it made, for example `Made 2 desk(s): developer, review.` If one desk fails, it
+stops there, says which desks were made and which were not tried, and the same command again makes the rest and
+keeps what was made.
 
 Running the same command again changes only what differs in the file. With nothing changed, it changes nothing and
-asks nothing. To make one desk of one kind:
+asks nothing. To make one more desk of one kind:
 
 ```sh
 ekka desk create -f team.toml developer --name acme-dev-2
 ```
 
 **Changing who may use a desk.** Edit `users` in the file, merge the change, and run the same `--all` again. A person
-taken out of `users` loses access to that kind's desks. Nothing on the server needs to run again.
+taken out of `users` loses access to that kind's desks. No install and no service restart is needed.
 
 ## 8. Use the desks as yourself
 
@@ -264,13 +302,21 @@ On the server, as yourself:
 ```sh
 ekka login
 ekka desk list
-ekka desk logs <desk>
 ekka desk chat <desk>
+ekka desk logs <desk>
+ekka desk connect
 ```
 
-`ekka desk chat` talks with the desk's AI: type a message and press Enter; `/end` ends the conversation, and
-`/detach` leaves while the agent keeps working. You see the desks you are a user of, and nothing else. A desk change, and every job on a desk, is a plan run on the
-server's Enclave, so EKKA checks it at the moment it is asked for, records it and signs its receipts.
+| Command | What it does |
+|---|---|
+| `ekka login` | signs you in; the administrator who installed is already signed in |
+| `ekka desk list` | the desks you are a user of, and nothing else |
+| `ekka desk chat <desk>` | talks with the desk's AI: type a message and press Enter. `/end` ends the conversation; `/detach` leaves while the agent keeps working |
+| `ekka desk logs <desk>` | the desk's recent log lines, 200 unless you say `--lines` |
+| `ekka desk connect` | lists the kinds of connection the server knows |
+
+A desk change, and every job on a desk, is a plan run on the server's Enclave, so EKKA checks it at the moment it is
+asked for, records it and signs its receipts.
 
 When you are done on a shared server, sign out: `ekka logout`.
 
@@ -283,6 +329,19 @@ sudo ekka-desk-host uninstall --purge    # also every desk, the data and the ser
 
 Without `--purge`, the Enclave, its keys, the gateway's state and every desk stay in `/var/lib/ekka-desk-host`, so a
 later install picks them up again.
+
+## A server that had an older install
+
+**Why:** an older install leaves one systemd entry behind after it is removed, and a monitor that counts failed
+units then reports a healthy server as broken.
+
+After the older install is removed by its own instructions and this guide's install says `ready`, clear that entry:
+
+```sh
+sudo systemctl reset-failed ekka-desks-loopback-repair.service
+```
+
+It changes only systemd's list of failed units. `systemctl --failed` should then show nothing of EKKA's.
 
 ## Your organization's own connection profiles
 
@@ -310,4 +369,5 @@ Plainly, these are not part of this release on a Linux server:
 - **Remote desk reads from a laptop.** The gateway listens on `127.0.0.1` only.
 - **Backup and restore.**
 - **Project desks, private registries and the discovery window.** A private desk image must already be on the server.
-- **Moving a server installed with an older installer** to this one. Existing servers move later, one at a time.
+- **Carrying desks and data over from an older install.** An older install is removed first, and its desks are made
+  again from the desk file.
