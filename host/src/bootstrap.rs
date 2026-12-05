@@ -520,6 +520,8 @@ fn read_back_members(
     for h in &members {
         if !wanted.iter().any(|m| m.subject == h.subject) {
             r.problems.push(format!("{} is still a member of {} on reading back", h.subject, want.workspace));
+        } else if !wanted.contains(h) || members.iter().filter(|m| m.subject == h.subject).count() > 1 {
+            r.problems.push(format!("{} is also a {} member on reading back", h.subject, h.role));
         }
     }
     Ok(())

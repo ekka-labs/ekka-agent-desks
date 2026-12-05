@@ -624,18 +624,24 @@ mod tests {
     #[test]
     fn the_answer_names_the_members_read_back() {
         let (r, ctx) = installed();
+        // B is there already, so the gateway lists B before A, unlike the sorted people wanted.
         let mut gw = set_up(&ctx);
-        let a = apply(&r, &ctx, &mut gw, &mut FakeGovern::passes(1), input(&ctx, 1, &[B, A]));
+        gw.members.push(Member { subject: B.into(), role: "user".into() });
+        let a = apply(&r, &ctx, &mut gw, &mut FakeGovern::passes(1), input(&ctx, 1, &[A, B]));
         assert_eq!(a.acknowledge, Some(1), "{a:?}");
-        assert_eq!(a.members, gw.members, "{a:?}");
-        let mut people: Vec<_> = a.members.iter().filter(|m| m.subject.starts_with("person/")).collect();
-        people.sort_by(|x, y| x.subject.cmp(&y.subject));
-        assert_eq!(
-            people,
-            [&Member { subject: A.into(), role: "user".into() }, &Member { subject: B.into(), role: "user".into() }]
-        );
-        let json: serde_json::Value = serde_json::to_value(&a).unwrap();
-        assert!(json["members"].as_array().unwrap().iter().all(|m| m.as_object().unwrap().len() == 2), "{json}");
+        let mut listed: Vec<serde_json::Value> =
+            ctx.want.members.iter().map(|m| serde_json::json!({"subject": m.subject, "role": m.role})).collect();
+        listed.push(serde_json::json!({"subject": B, "role": "user"}));
+        listed.push(serde_json::json!({"subject": A, "role": "user"}));
+        assert_eq!(serde_json::to_value(&a).unwrap()["members"], serde_json::Value::Array(listed), "{a:?}");
+        // A person read back in a second role is not the access: no revision, and both rows named.
+        let mut doubled = set_up(&ctx);
+        doubled.members.push(Member { subject: A.into(), role: "user".into() });
+        doubled.members.push(Member { subject: A.into(), role: "admin".into() });
+        let a = apply(&r, &ctx, &mut doubled, &mut FakeGovern::passes(1), input(&ctx, 2, &[A]));
+        assert_eq!(a.acknowledge, None, "{a:?}");
+        assert_eq!(a.members.iter().filter(|m| m.subject == A).count(), 2, "{a:?}");
+        assert!(a.problems.iter().any(|p| p.contains(A) && p.contains("admin")), "{a:?}");
         // A removal the gateway says yes to and does not do: the read back names A still, and no revision.
         let mut stubborn = set_up(&ctx);
         stubborn.members.push(Member { subject: A.into(), role: "user".into() });
