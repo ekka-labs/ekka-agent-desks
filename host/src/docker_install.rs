@@ -174,7 +174,41 @@ fn other_group_holders(
     Ok(found)
 }
 
-fn before_packages(group: Option<DockerGroup>, default_acl: Option<&[u8]>) -> Result<()> {
+fn before_packages(
+    read_nsswitch: impl FnOnce() -> std::io::Result<String>,
+    group: Option<DockerGroup>,
+    default_acl: Option<&[u8]>,
+) -> Result<()> {
+    const REMEDY: &str = "Provision Docker Engine yourself, then install with --no-docker-install.";
+    let config = read_nsswitch().map_err(|e| refused(format!("Cannot read /etc/nsswitch.conf: {e}. {REMEDY}")))?;
+    let config = config.replace("\\\n", " ");
+    let mut nonlocal = std::collections::BTreeSet::new();
+    for line in config.lines() {
+        let Some((database, sources)) = line.split('#').next().unwrap_or_default().split_once(':') else { continue };
+        if !["passwd", "group"].iter().any(|name| database.trim().eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        let mut rest = sources.trim_start();
+        while !rest.is_empty() {
+            if let Some(action) = rest.strip_prefix('[') {
+                let (_, tail) = action.split_once(']').ok_or_else(|| {
+                    refused(format!("Cannot read the {database} rules in /etc/nsswitch.conf. {REMEDY}"))
+                })?;
+                rest = tail.trim_start();
+            } else {
+                let end = rest.find(|c: char| c.is_whitespace() || c == '[').unwrap_or(rest.len());
+                let source = &rest[..end];
+                if !matches!(source, "files" | "systemd" | "compat" | "altfiles") {
+                    nonlocal.insert(source);
+                }
+                rest = rest[end..].trim_start();
+            }
+        }
+    }
+    if !nonlocal.is_empty() {
+        let names = nonlocal.into_iter().collect::<Vec<_>>().join(", ");
+        return Err(refused(format!("Cannot verify everyone in the docker group because these account or group sources may omit members: {names}. {REMEDY}")));
+    }
     if let Some(g) = group.as_ref().filter(|g| g.other_members()) {
         return Err(refused(group_refusal(&g.others)));
     }
@@ -458,7 +492,7 @@ fn install(arch: &str, socket: &Path) -> Result<()> {
     check_socket_units(top)?;
     let parent = socket.parent().ok_or_else(|| refused("Cannot locate the Docker socket's parent directory."))?;
     let default_acl = SocketAcl::ParentDefault.read(parent)?;
-    before_packages(audit_group()?, default_acl.as_deref())?;
+    before_packages(|| std::fs::read_to_string("/etc/nsswitch.conf"), audit_group()?, default_acl.as_deref())?;
     apt::preflight(top, root.uid)?;
     let stage = apt::stage(top, root.uid)?;
     let key = crate::net::get("https://download.docker.com/linux/ubuntu/gpg", 128 * 1024)?;
@@ -626,6 +660,23 @@ mod tests {
         }
     }
 
+    fn local_sources() -> std::io::Result<String> {
+        Ok("passwd: files systemd # ldap\ngroup: compat [NOTFOUND=return SUCCESS=merge] altfiles\nhosts: dns".into())
+    }
+
+    #[test]
+    fn directory_sources_block_install_even_when_no_other_members_are_listed() {
+        for (database, source) in [("passwd", "sss"), ("group", "winbind")] {
+            let config = "passwd: files\ngroup: files"
+                .replace(&format!("{database}: files"), &format!("{database}: files {source} ldap"));
+            let group = Some(DockerGroup { gid: 88, others: Vec::new() });
+            let reason = before_packages(|| Ok(config), group, None).unwrap_err().reason;
+            for expected in [source, "ldap", "--no-docker-install"] {
+                assert!(reason.contains(expected), "{reason}");
+            }
+        }
+    }
+
     #[test]
     fn only_blank_supported_hosts_install() {
         for (cpu, arch) in [("x86_64", "amd64"), ("aarch64", "arm64")] {
@@ -717,7 +768,7 @@ mod tests {
             assert_eq!(found, ["example"]);
             let group = || Some(DockerGroup { gid: 88, others: found.clone() });
             assert_eq!(
-                before_packages(group(), None).unwrap_err().reason,
+                before_packages(local_sources, group(), None).unwrap_err().reason,
                 "These accounts can control Docker on this server: example. Remove them from the docker group, or \
                  install with --no-docker-install"
             );
@@ -732,7 +783,7 @@ mod tests {
     #[test]
     fn the_docker_group_refusal_names_every_listed_account() {
         let g = docker_group(Some(0), b"docker:x:88:ekka-gateway,alice,bob", "ekka-gateway").unwrap();
-        let why = before_packages(g, None).unwrap_err().reason;
+        let why = before_packages(local_sources, g, None).unwrap_err().reason;
         assert!(why.contains("alice") && why.contains("bob"), "{why}");
         assert!(!why.contains("ekka-gateway"), "the gateway's own user is not an offender: {why}");
     }
@@ -757,11 +808,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(g.others, ["alice", "bob", "dave"], "listed, primary and supplementary, each once");
-        let why = before_packages(Some(g), None).unwrap_err().reason;
+        let why = before_packages(local_sources, Some(g), None).unwrap_err().reason;
         assert!(why.contains("alice, bob, dave"), "{why}");
         assert!(!why.contains("carol") && !why.contains("ekka-gateway"), "{why}");
         let odd = DockerGroup { gid: 88, others: vec!["x\u{1b}[2J".into(), "zed".into()] };
-        let why = before_packages(Some(odd), None).unwrap_err().reason;
+        let why = before_packages(local_sources, Some(odd), None).unwrap_err().reason;
         assert!(!why.contains('\u{1b}') && why.contains("not plain text") && why.contains("zed"), "{why}");
     }
 
@@ -852,10 +903,14 @@ mod tests {
             (NAMED_USER, 0, 0, 0, 2, false),
         ] {
             let acl = acl_fixture(tag, id, perms, 6, mask, other);
-            assert_eq!(before_packages(group(), Some(&acl)).is_ok(), allowed, "tag {tag}, ID {id}, mask {mask}");
+            assert_eq!(
+                before_packages(local_sources, group(), Some(&acl)).is_ok(),
+                allowed,
+                "tag {tag}, ID {id}, mask {mask}"
+            );
         }
         let named_group = acl_fixture(NAMED_GROUP, 88, 6, 6, 6, 0);
-        assert!(before_packages(None, Some(&named_group)).is_err());
+        assert!(before_packages(local_sources, None, Some(&named_group)).is_err());
     }
 
     #[test]
@@ -895,7 +950,7 @@ mod tests {
         let acl = acl_fixture(NAMED_USER, 1001, 6, 6, 6, 0);
         setxattr(&run, "system.posix_acl_default", &acl, XattrFlags::empty()).unwrap();
         let inherited = SocketAcl::ParentDefault.read(&alias).unwrap();
-        assert!(before_packages(None, inherited.as_deref()).unwrap_err().reason.contains("default ACL"));
+        assert!(before_packages(local_sources, None, inherited.as_deref()).unwrap_err().reason.contains("default ACL"));
 
         let socket = alias.join("docker.sock");
         let _listener = UnixListener::bind(&socket).unwrap();
