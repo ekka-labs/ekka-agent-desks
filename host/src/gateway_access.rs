@@ -1,13 +1,19 @@
 //! `ekka-desk-host gateway-access [--json]`: the gateway follows Govern's access for this server, with no install.
 //!
 //! The Enclave reads its gateway's access as the enrolled node (Govern's `GET /desk-gateways/{id}/access`: the
-//! gateway, a revision, and the people who may use the desks). It hands this command, on stdin only, a one-time
-//! setup authorization for the gateway on the first line (`ekds_...`, as `gateway-setup` takes it), then that answer
-//! verbatim. This command makes the `desks` workspace's members exactly the Enclave, the adapter and those people
-//! (`bootstrap::reconcile_members`: no provider profile is read or changed), reads them back, and only then records
-//! the revision and answers `acknowledge: <revision>` with the `members` it read back. The Enclave confirms that
-//! revision, with those members, to Govern (`POST .../access/ack`) only on that answer: a refusal, a failure part way, or a read back that differs answers no
-//! revision, so Govern keeps the change pending and the next read applies it again.
+//! gateway, a revision, and the people who may use the desks). It opens a one-time member-reconcile authorization
+//! for that gateway and revision, and hands this command, on stdin only, the authorization on the first line
+//! (`ekds_...`), then Govern's answer verbatim.
+//!
+//! The people applied are Govern's pass's alone: redeeming the authorization answers `ekka_people` and
+//! `ekka_access_revision`. A pass that names no people (any other authorization), names another revision than the
+//! one on stdin, or names other people than stdin does is refused with nothing changed at the gateway: the two lists
+//! are never merged. Otherwise this command makes the `desks` workspace's members exactly the Enclave, the adapter
+//! and the pass's people (`bootstrap::reconcile_members`: no provider profile is read or changed), reads them back,
+//! and only then records the revision and answers `acknowledge: <revision>` with the `members` it read back. The
+//! Enclave confirms that revision, with those members, to Govern (`POST .../access/ack`) only on that answer: a
+//! refusal, a failure part way, or a read back that differs answers no revision, so Govern keeps the change pending
+//! and the next read applies it again.
 //!
 //! The host keeps no daemon. The Enclave applies access on every start. On each poll it applies access again
 //! when Govern's revision differs from the `gateway_access_revision` in host status. This reconciles access
@@ -24,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::apply::Owners;
-use crate::bootstrap::{self, GatewayAdmin, Member, Stop};
+use crate::bootstrap::{self, GatewayAdmin, Member, Pass, SetupPass, Stop};
 use crate::error::{failed, refused, usage, Result};
 use crate::fsx::{self, Owner};
 use crate::gateway_setup::{self, Authorization, Context, GovernExchange, State};
@@ -35,7 +41,7 @@ pub const RECORD: &str = "access.json";
 pub const RECORD_SCHEMA: &str = "ekka-desk-host.gateway-access/v1";
 pub const RESULT_SCHEMA: &str = "ekka-desk-host.gateway-access-result/v1";
 /// Govern's revisions are positive 32-bit integers.
-const MAX_REVISION: u64 = 2_147_483_647;
+pub(crate) const MAX_REVISION: u64 = 2_147_483_647;
 /// The authorization line and Govern's answer for at most `bootstrap::MAX_PEOPLE` people.
 const MAX_STDIN: u64 = 256 * 1024;
 
@@ -193,6 +199,15 @@ fn secs(t: SystemTime) -> u64 {
 
 /// Makes the gateway's members Govern's access of `input.revision`, reads them back, and keeps the record; answers
 /// the revision to acknowledge only once all three are done. `applied` is the record of the last apply.
+/// The pass already obtained, given once to the reconcile.
+struct Obtained(Option<Pass>);
+
+impl SetupPass for Obtained {
+    fn obtain(&mut self, _: &str) -> std::result::Result<Pass, Stop> {
+        self.0.take().ok_or(Stop::Expired)
+    }
+}
+
 pub fn follow(
     ctx: &Context,
     input: Input,
@@ -254,10 +269,37 @@ pub fn follow(
         return out;
     }
     let mut exchange = GovernExchange::new(govern, ctx.token_endpoint.clone(), input.authorization, now);
-    let result = bootstrap::reconcile_members(&mut exchange, gateway, &ctx.gateway_id, &want, now);
+    let obtained = exchange.obtain(&ctx.gateway_id);
     out.authorization_used = exchange.sent;
-    match result {
-        Ok(r) => {
+    let result = obtained.and_then(|pass| {
+        // Govern's pass says who the members are; stdin must say the same, or nothing is changed.
+        let nothing = "nothing was changed at the gateway; read the access again";
+        let grant = exchange.granted.take().ok_or_else(|| {
+            Stop::Refused(format!(
+                "Govern's pass names no access to apply: this is not a member-reconcile authorization; {nothing}"
+            ))
+        })?;
+        if grant.revision != input.revision {
+            return Err(Stop::Refused(format!(
+                "Govern's pass is for access revision {}, not revision {} on stdin; {nothing}",
+                grant.revision, input.revision
+            )));
+        }
+        let mut granted = grant.people.clone();
+        granted.sort();
+        granted.dedup();
+        if granted != want.people {
+            return Err(Stop::Refused(format!(
+                "the people on stdin are not the people Govern's pass names for revision {}; {nothing}",
+                grant.revision
+            )));
+        }
+        let want = ctx.want.clone().with_people(grant.people)?;
+        let r = bootstrap::reconcile_members(&mut Obtained(Some(pass)), gateway, &ctx.gateway_id, &want, now)?;
+        Ok((r, want))
+    });
+    let want = match result {
+        Ok((r, want)) => {
             out.members = r.members;
             out.changed = r.changed;
             out.problems = r.problems;
@@ -265,6 +307,7 @@ pub fn follow(
                 out.state = State::NotReady;
                 return out;
             }
+            want
         }
         Err(stop) => {
             let (state, why) = match stop {
@@ -278,7 +321,7 @@ pub fn follow(
             out.reason = Some(why);
             return out;
         }
-    }
+    };
     let record = Record {
         schema: RECORD_SCHEMA.into(),
         gateway_id: ctx.gateway_id.clone(),
@@ -412,6 +455,26 @@ mod tests {
         format!("{AUTH}\n{feed}\n")
     }
 
+    /// Govern redeeming member-reconcile authorizations, in turn: each pass names a revision and its people.
+    fn grants(each: &[(u64, &[&str])]) -> FakeGovern {
+        let answers = each
+            .iter()
+            .map(|(revision, people)| {
+                let body = serde_json::json!({
+                    "access_token": "the-reconcile-pass-NEVER-SHOWN",
+                    "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                    "token_type": "Bearer",
+                    "expires_in": 120,
+                    "scope": "workspace:read workspace:write",
+                    "ekka_people": people,
+                    "ekka_access_revision": revision,
+                });
+                (200, body.to_string())
+            })
+            .collect();
+        FakeGovern { answers, forms: Vec::new(), urls: Vec::new() }
+    }
+
     fn input(ctx: &Context, revision: u64, people: &[&str]) -> Input {
         read_input(std::iter::empty(), &mut stdin(ctx, revision, people).as_bytes(), false).unwrap()
     }
@@ -446,13 +509,13 @@ mod tests {
         let (r, ctx) = installed();
         let mut gw = set_up(&ctx);
         let revision = |r: &Rig| crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision;
-        assert_eq!(apply(&r, &ctx, &mut gw, &mut FakeGovern::passes(1), input(&ctx, 3, &[B])).acknowledge, Some(3));
+        assert_eq!(apply(&r, &ctx, &mut gw, &mut grants(&[(3, &[B])]), input(&ctx, 3, &[B])).acknowledge, Some(3));
         assert_eq!(revision(&r), Some(3));
         // Setup begins (and may stop part way, after adding someone): marked before anything changes.
         mark_needs_apply(&r.layout, owners()).unwrap();
         gw.members.push(Member { subject: A.into(), role: "user".into() });
         assert_eq!(revision(&r), None, "the Enclave sees no revision and applies again");
-        let mut govern = FakeGovern::passes(1);
+        let mut govern = grants(&[(3, &[B])]);
         let stale = apply(&r, &ctx, &mut gw, &mut govern, input(&ctx, 2, &[A, B]));
         assert_eq!((stale.state, stale.acknowledge, govern.forms.len()), (State::Refused, None, 0), "{stale:?}");
         let again = apply(&r, &ctx, &mut gw, &mut govern, input(&ctx, 3, &[B]));
@@ -474,7 +537,7 @@ mod tests {
         assert!(Context::load(l, owners()).is_err());
         let ctx = Context::load_access(l, owners()).unwrap();
         let mut gw = set_up(&ctx);
-        let a = apply(&r, &ctx, &mut gw, &mut FakeGovern::passes(1), input(&ctx, 1, &[A]));
+        let a = apply(&r, &ctx, &mut gw, &mut grants(&[(1, &[A])]), input(&ctx, 1, &[A]));
         assert_eq!(a.acknowledge, Some(1));
         assert_eq!(people(&gw), [A]);
     }
@@ -519,7 +582,7 @@ mod tests {
     fn grant_revoke_and_restart_follow_govern_with_no_install() {
         let (r, ctx) = installed();
         let mut gw = set_up(&ctx);
-        let mut govern = FakeGovern::passes(4);
+        let mut govern = grants(&[(1, &[A]), (2, &[A, B]), (3, &[B]), (3, &[B])]);
         // Setup finished before any access change, with nobody granted yet.
         let setup = gateway_setup::SetupRecord {
             schema: gateway_setup::RECORD_SCHEMA.into(),
@@ -572,19 +635,19 @@ mod tests {
     fn a_failed_apply_is_never_acknowledged() {
         let (r, ctx) = installed();
         let mut gw = set_up(&ctx);
-        let a = apply(&r, &ctx, &mut gw, &mut FakeGovern::passes(1), input(&ctx, 1, &[A]));
+        let a = apply(&r, &ctx, &mut gw, &mut grants(&[(1, &[A])]), input(&ctx, 1, &[A]));
         assert_eq!(a.acknowledge, Some(1));
         // The gateway goes away part way.
         let mut broken = set_up(&ctx);
         broken.fail_add_after = Some(0);
-        let a = apply(&r, &ctx, &mut broken, &mut FakeGovern::passes(1), input(&ctx, 2, &[A, B]));
+        let a = apply(&r, &ctx, &mut broken, &mut grants(&[(2, &[A, B])]), input(&ctx, 2, &[A, B]));
         assert_eq!((a.ok, a.state, a.acknowledge), (false, State::Failed, None), "{a:?}");
         assert_eq!(a.exit_code(), 1);
         // The gateway says yes to a removal and does not do it: the read back differs.
         let mut stubborn = set_up(&ctx);
         stubborn.members.push(Member { subject: A.into(), role: "user".into() });
         stubborn.keep_on_remove = vec![A.into()];
-        let a = apply(&r, &ctx, &mut stubborn, &mut FakeGovern::passes(1), input(&ctx, 2, &[B]));
+        let a = apply(&r, &ctx, &mut stubborn, &mut grants(&[(2, &[B])]), input(&ctx, 2, &[B]));
         assert_eq!((a.ok, a.state, a.acknowledge), (false, State::NotReady, None), "{a:?}");
         assert!(a.problems.iter().any(|p| p.contains(A) && p.contains("still a member")), "{a:?}");
         // Govern refuses the authorization.
@@ -596,14 +659,14 @@ mod tests {
             &ctx,
             input(&ctx, 2, &[B]),
             Ok(None),
-            &mut FakeGovern::passes(1),
+            &mut grants(&[(2, &[B])]),
             &mut set_up(&ctx),
             &mut |_| Err(failed("disk full")),
             &SystemTime::now,
         );
         assert_eq!((a.ok, a.state, a.acknowledge), (false, State::Failed, None), "{a:?}");
         // A gateway setup never made (no workspace): nothing applied, nothing acknowledged.
-        let a = apply(&r, &ctx, &mut FakeGateway::default(), &mut FakeGovern::passes(1), input(&ctx, 2, &[B]));
+        let a = apply(&r, &ctx, &mut FakeGateway::default(), &mut grants(&[(2, &[B])]), input(&ctx, 2, &[B]));
         assert_eq!((a.state, a.acknowledge), (State::Failed, None), "{a:?}");
         assert_eq!(
             applied(&r.layout, owners()).unwrap().unwrap().revision,
@@ -618,6 +681,38 @@ mod tests {
         assert_eq!((a.state, a.acknowledge, govern.forms.len()), (State::Refused, None, 0), "{a:?}");
     }
 
+    /// The people applied are Govern's pass's alone. A valid authorization with a doctored list on stdin, a pass for
+    /// another revision, and a pass that names no people (any other authorization) each change nothing at the gateway
+    /// and answer no revision; the lists are never merged. When they agree, the pass's people are applied.
+    #[test]
+    fn only_the_people_govern_s_pass_names_are_applied() {
+        let (r, ctx) = installed();
+        let untouched = |gw: &FakeGateway, ctx: &Context| {
+            gw.bearers_seen.is_empty() && gw.adds == 0 && gw.members == set_up(ctx).members
+        };
+        for (govern, stdin, says) in [
+            (grants(&[(2, &[A])]), input(&ctx, 2, &[A, B]), "not the people Govern's pass names"),
+            (grants(&[(2, &[A, B])]), input(&ctx, 2, &[A]), "not the people Govern's pass names"),
+            (grants(&[(2, &[B])]), input(&ctx, 2, &[A]), "not the people Govern's pass names"),
+            (grants(&[(3, &[A])]), input(&ctx, 2, &[A]), "revision 3, not revision 2"),
+            (FakeGovern::passes(1), input(&ctx, 2, &[A]), "not a member-reconcile authorization"),
+        ] {
+            let mut govern = govern;
+            let mut gw = set_up(&ctx);
+            let a = apply(&r, &ctx, &mut gw, &mut govern, stdin);
+            assert_eq!((a.ok, a.state, a.acknowledge), (false, State::Refused, None), "{a:?}");
+            assert!(a.reason.as_deref().unwrap().contains(says), "{a:?}");
+            assert!(a.authorization_used, "{a:?}");
+            assert!(untouched(&gw, &ctx), "the gateway was not called: {:?}", gw.members);
+            assert!(applied(&r.layout, owners()).unwrap().is_none(), "nothing recorded");
+        }
+        let mut gw = set_up(&ctx);
+        let a = apply(&r, &ctx, &mut gw, &mut grants(&[(2, &[B, A])]), input(&ctx, 2, &[A, B]));
+        assert_eq!((a.state, a.acknowledge), (State::Done, Some(2)), "{a:?}");
+        assert_eq!(people(&gw), [A, B]);
+        assert_eq!(applied(&r.layout, owners()).unwrap().unwrap().people, [A, B]);
+    }
+
     /// The answer names the members the gateway listed on reading back, beside the revision to acknowledge, so the
     /// Enclave confirms what the gateway holds rather than what it was sent; a read back that differs names them too,
     /// with no revision; nothing read back names none.
@@ -627,7 +722,7 @@ mod tests {
         // B is there already, so the gateway lists B before A, unlike the sorted people wanted.
         let mut gw = set_up(&ctx);
         gw.members.push(Member { subject: B.into(), role: "user".into() });
-        let a = apply(&r, &ctx, &mut gw, &mut FakeGovern::passes(1), input(&ctx, 1, &[A, B]));
+        let a = apply(&r, &ctx, &mut gw, &mut grants(&[(1, &[A, B])]), input(&ctx, 1, &[A, B]));
         assert_eq!(a.acknowledge, Some(1), "{a:?}");
         let mut listed: Vec<serde_json::Value> =
             ctx.want.members.iter().map(|m| serde_json::json!({"subject": m.subject, "role": m.role})).collect();
@@ -638,7 +733,7 @@ mod tests {
         let mut doubled = set_up(&ctx);
         doubled.members.push(Member { subject: A.into(), role: "user".into() });
         doubled.members.push(Member { subject: A.into(), role: "admin".into() });
-        let a = apply(&r, &ctx, &mut doubled, &mut FakeGovern::passes(1), input(&ctx, 2, &[A]));
+        let a = apply(&r, &ctx, &mut doubled, &mut grants(&[(2, &[A])]), input(&ctx, 2, &[A]));
         assert_eq!(a.acknowledge, None, "{a:?}");
         assert_eq!(a.members.iter().filter(|m| m.subject == A).count(), 2, "{a:?}");
         assert!(a.problems.iter().any(|p| p.contains(A) && p.contains("admin")), "{a:?}");
@@ -646,7 +741,7 @@ mod tests {
         let mut stubborn = set_up(&ctx);
         stubborn.members.push(Member { subject: A.into(), role: "user".into() });
         stubborn.keep_on_remove = vec![A.into()];
-        let a = apply(&r, &ctx, &mut stubborn, &mut FakeGovern::passes(1), input(&ctx, 2, &[B]));
+        let a = apply(&r, &ctx, &mut stubborn, &mut grants(&[(2, &[B])]), input(&ctx, 2, &[B]));
         assert_eq!(a.acknowledge, None, "{a:?}");
         assert!(a.members.iter().any(|m| m.subject == A), "{a:?}");
         // Refused before anything is read (another gateway's access): no members.

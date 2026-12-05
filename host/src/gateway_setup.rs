@@ -301,6 +301,16 @@ pub struct GovernExchange<'a> {
     pub sent: bool,
     /// A pass was issued, so the gateway may have been called.
     pub issued: bool,
+    /// What Govern's pass says the members are, when it is a member reconcile's.
+    pub granted: Option<Grant>,
+}
+
+/// A member reconcile's pass names the people and the access revision they are the members of
+/// (`ekka_people`, `ekka_access_revision`). Only these people are ever applied by `gateway-access`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub people: Vec<String>,
+    pub revision: u64,
 }
 
 impl<'a> GovernExchange<'a> {
@@ -310,7 +320,15 @@ impl<'a> GovernExchange<'a> {
         authorization: Authorization,
         now: &'a dyn Fn() -> SystemTime,
     ) -> Self {
-        GovernExchange { post, token_endpoint, authorization: Some(authorization), now, sent: false, issued: false }
+        GovernExchange {
+            post,
+            token_endpoint,
+            authorization: Some(authorization),
+            now,
+            sent: false,
+            issued: false,
+            granted: None,
+        }
     }
 }
 
@@ -329,10 +347,17 @@ struct TokenAnswer {
     access_token: String,
     token_type: String,
     expires_in: u64,
+    #[serde(default)]
+    ekka_people: Option<Vec<String>>,
+    #[serde(default)]
+    ekka_access_revision: Option<u64>,
 }
 
 /// Govern's answer as a pass, or why there is none. The pass ends `expires_in` (at most 120 s) after `sent_at`.
-pub fn pass_from(status: u16, body: &[u8], sent_at: SystemTime) -> std::result::Result<Pass, Stop> {
+/// With it, for a member reconcile, the people and revision it names. Either both are there
+/// and well formed (each a person's subject, at most `bootstrap::MAX_PEOPLE`, a revision in Govern's range), or
+/// neither: an answer naming only one, or a malformed one, is not a token answer.
+pub fn answer_from(status: u16, body: &[u8], sent_at: SystemTime) -> std::result::Result<(Pass, Option<Grant>), Stop> {
     // Only a refusal's body is read for its code: an answer holding a pass is read once, into the pass.
     let code = if status == 200 { String::new() } else { code_of(body) };
     let fresh = format!("open a new setup authorization ({})", os::SETUP_COMMAND);
@@ -378,8 +403,19 @@ pub fn pass_from(status: u16, body: &[u8], sent_at: SystemTime) -> std::result::
     if !well_formed {
         return Err(bad());
     }
+    let grant = match (a.ekka_people, a.ekka_access_revision) {
+        (None, None) => None,
+        (Some(people), Some(revision))
+            if (1..=crate::gateway_access::MAX_REVISION).contains(&revision)
+                && people.len() <= bootstrap::MAX_PEOPLE
+                && people.iter().all(|p| bootstrap::is_person_subject(p)) =>
+        {
+            Some(Grant { people, revision })
+        }
+        _ => return Err(bad()),
+    };
     let lifetime = a.expires_in.min(PASS_SECONDS);
-    Ok(Pass::new(a.access_token, sent_at + Duration::from_secs(lifetime)))
+    Ok((Pass::new(a.access_token, sent_at + Duration::from_secs(lifetime)), grant))
 }
 
 impl SetupPass for GovernExchange<'_> {
@@ -404,8 +440,9 @@ impl SetupPass for GovernExchange<'_> {
                 os::SETUP_COMMAND
             ))
         })?;
-        let pass = pass_from(status, &body, sent_at)?;
+        let (pass, granted) = answer_from(status, &body, sent_at)?;
         self.issued = true;
+        self.granted = granted;
         Ok(pass)
     }
 }
@@ -1029,6 +1066,31 @@ pub(crate) mod tests {
             (200, r#"{"access_token":"","token_type":"Bearer","expires_in":120}"#, State::Failed, "not a token answer"),
             (200, r#"{"access_token":"x","token_type":"DPoP","expires_in":120}"#, State::Failed, "not a token answer"),
             (200, r#"{"access_token":"x","token_type":"Bearer"}"#, State::Failed, "not a token answer"),
+            // A member reconcile's people and revision come together, well formed, or not at all.
+            (
+                200,
+                r#"{"access_token":"x","token_type":"Bearer","expires_in":120,"ekka_people":[]}"#,
+                State::Failed,
+                "not a token answer",
+            ),
+            (
+                200,
+                r#"{"access_token":"x","token_type":"Bearer","expires_in":120,"ekka_access_revision":3}"#,
+                State::Failed,
+                "not a token answer",
+            ),
+            (
+                200,
+                r#"{"access_token":"x","token_type":"Bearer","expires_in":120,"ekka_people":["node/x"],"ekka_access_revision":3}"#,
+                State::Failed,
+                "not a token answer",
+            ),
+            (
+                200,
+                r#"{"access_token":"x","token_type":"Bearer","expires_in":120,"ekka_people":[],"ekka_access_revision":0}"#,
+                State::Failed,
+                "not a token answer",
+            ),
         ] {
             let mut gw = FakeGateway::default();
             let res = run(&r, &ctx, &mut FakeGovern::answering(status, body), &mut gw);
@@ -1039,9 +1101,13 @@ pub(crate) mod tests {
             assert!(check(&r.layout, owners()).unwrap_err().starts_with("not done"), "no record: nothing was set up");
         }
         // A pass longer than Govern's 120 s is not believed.
-        let p =
-            pass_from(200, br#"{"access_token":"t","token_type":"bearer","expires_in":3600}"#, SystemTime::UNIX_EPOCH)
-                .unwrap();
+        let (p, grant) = answer_from(
+            200,
+            br#"{"access_token":"t","token_type":"bearer","expires_in":3600}"#,
+            SystemTime::UNIX_EPOCH,
+        )
+        .unwrap();
+        assert_eq!(grant, None, "a setup pass names no people");
         assert!(p.expired(SystemTime::UNIX_EPOCH + Duration::from_secs(111)));
         assert!(!p.expired(SystemTime::UNIX_EPOCH + Duration::from_secs(100)));
     }
