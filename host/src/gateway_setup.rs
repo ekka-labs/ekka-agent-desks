@@ -178,7 +178,15 @@ fn d_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
 }
 
 impl Context {
+    pub fn load_access(l: &Layout, owners: Owners) -> Result<Self> {
+        Self::load_for(l, owners, false)
+    }
+
     pub fn load(l: &Layout, owners: Owners) -> Result<Self> {
+        Self::load_for(l, owners, true)
+    }
+
+    fn load_for(l: &Layout, owners: Owners, include_profiles: bool) -> Result<Self> {
         let binding = Binding::read(&l.binding())?.ok_or_else(|| {
             refused(format!("this {}'s desk host is not installed: run ekka-desk-host install", os::MACHINE))
         })?;
@@ -213,20 +221,22 @@ impl Context {
         if enclave.tenant_id != binding.org {
             return Err(refused("the Enclave is enrolled in another organization than this host is bound to"));
         }
-        // The organization's own profiles, read and checked as install read them; one that is not right refuses
-        // setup before the authorization is read. Only those install listed in the ceiling record, with the same
-        // hosts, are imported; the others wait for install.
-        let org = crate::profiles::read_org(&l.top, &l.org_profiles(), owners.root.uid)?;
-        let ceiling = crate::records::read_ceiling(&l.top, &l.records(), owners.root.uid)?;
-        let (listed, waiting) = crate::records::listed(&org, ceiling.as_ref());
-        let want = Desired::for_subjects(
+        let (listed, waiting) = if include_profiles {
+            let org = crate::profiles::read_org(&l.top, &l.org_profiles(), owners.root.uid)?;
+            let ceiling = crate::records::read_ceiling(&l.top, &l.records(), owners.root.uid)?;
+            crate::records::listed(&org, ceiling.as_ref())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut want = Desired::for_subjects(
             &format!("enclave/{}", enclave.node_id),
             &format!("adapter/{}", binding.installation_id),
             &listed,
         )
-        .map_err(|s| failed(format!("{s:?}")))?
-        .waiting(waiting)
-        .after(&found_before(l, owners, &record.gateway_id, &binding.installation_id));
+        .map_err(|s| failed(format!("{s:?}")))?;
+        if include_profiles {
+            want = want.waiting(waiting).after(&found_before(l, owners, &record.gateway_id, &binding.installation_id));
+        }
         Ok(Context { token_endpoint: format!("{issuer}/token"), gateway_id: record.gateway_id, binding, want })
     }
 }
@@ -602,11 +612,26 @@ pub(crate) fn gateway_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
         .ok_or_else(|| refused(format!("{} is not there: run ekka-desk-host install", dir.display())))
 }
 
+pub(crate) fn lock_gateway(l: &Layout, owners: Owners) -> Result<OwnedFd> {
+    let dir = gateway_dir(l, owners)?;
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| failed(format!("locking the gateway folder: {e}")))?;
+    Ok(dir)
+}
+
 /// Saves the record in `D/gateway/setup.json`, the developer's, 0600, atomically.
 pub fn keep_record(l: &Layout, owners: Owners, r: &SetupRecord) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(r).map_err(|e| failed(e.to_string()))?;
     bytes.push(b'\n');
     fsx::write_at(&gateway_dir(l, owners)?, RECORD, &bytes, 0o600, owners.dev).map(|_| ())
+}
+
+fn finish_setup(l: &Layout, owners: Owners, lock: &OwnedFd, setup: &SetupRecord) -> Result<()> {
+    if crate::gateway_access::applied(l, owners)?.is_some_and(|access| access.invalidated_by_setup(setup)) {
+        rustix::fs::unlinkat(lock, crate::gateway_access::RECORD, rustix::fs::AtFlags::empty())
+            .map_err(|e| failed(format!("removing access.json: {e}")))?;
+    }
+    keep_record(l, owners, setup)
 }
 
 /// Whether the gateway was set up for this installation, its Enclave, this release's profiles and the
@@ -644,6 +669,7 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     let dev = Owner { uid, gid: user.gid };
     // The gateway's own folder and keys are never read here: only the developer's (`ekka`'s) and root's.
     let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway: dev };
+    let lock = lock_gateway(&l, owners)?;
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     // Everything about this installation is checked before the authorization is read.
     let ctx = Context::load(&l, owners)?;
@@ -667,7 +693,7 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
         &mut crate::net::Https,
         gateway.as_mut(),
         &mut || crate::tls::probe(addr, crate::tls::GATEWAY_DNS, &ca).map_err(|e| e.reason),
-        &mut |r| keep_record(&l, owners, r),
+        &mut |r| finish_setup(&l, owners, &lock, r),
         &SystemTime::now,
     );
     if json {
@@ -745,13 +771,14 @@ pub(crate) mod tests {
     }
 
     fn run(r: &Rig, ctx: &Context, govern: &mut FakeGovern, gw: &mut dyn GatewayAdmin) -> SetupResult {
+        let lock = lock_gateway(&r.layout, owners()).unwrap();
         setup(
             ctx,
             auth(),
             govern,
             gw,
             &mut || Ok(()),
-            &mut |rec| keep_record(&r.layout, owners(), rec),
+            &mut |rec| finish_setup(&r.layout, owners(), &lock, rec),
             &SystemTime::now,
         )
     }
@@ -877,6 +904,18 @@ pub(crate) mod tests {
         assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![PERSON.to_string(), PERSON_2.to_string()]));
         assert_eq!(gw.members, both.want.all_members());
 
+        let access = crate::gateway_access::Record {
+            schema: crate::gateway_access::RECORD_SCHEMA.into(),
+            gateway_id: ctx.gateway_id.clone(),
+            installation_id: ctx.binding.installation_id.clone(),
+            revision: 9,
+            people: both.want.people.clone(),
+            applied_at_unix: 1,
+        };
+        let path = r.layout.gateway_setup_dir().join(crate::gateway_access::RECORD);
+        std::fs::write(&path, serde_json::to_vec(&access).unwrap()).unwrap();
+        assert!(run(&r, &both, &mut FakeGovern::passes(1), &mut gw).ok);
+        assert_eq!(crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision, Some(9));
         let one = Context { want: ctx.want.clone().with_people(vec![PERSON.into()]).unwrap(), ..ctx.clone() };
         let second = run(&r, &one, &mut FakeGovern::passes(1), &mut gw);
         assert_eq!(
@@ -884,6 +923,8 @@ pub(crate) mod tests {
             (State::Done, vec![format!("removed {PERSON_2} from desks")])
         );
         assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![PERSON.to_string()]));
+        assert!(!path.exists());
+        assert_eq!(crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision, None);
         assert!(!gw.members.iter().any(|m| m.subject == PERSON_2), "the revoked person left the workspace");
     }
 

@@ -9,9 +9,9 @@
 //! (`POST .../access/ack`) only on that answer: a refusal, a failure part way, or a read back that differs answers no
 //! revision, so Govern keeps the change pending and the next read applies it again.
 //!
-//! The record (`access.json` beside the setup record) is what a restart starts from: `status` shows its revision
-//! (`gateway_access_revision`), so the Enclave can tell after a restart whether the gateway holds Govern's current
-//! revision. A revision older than the recorded one is refused before the authorization is sent: a stale read can
+//! The host keeps no daemon. The Enclave applies access on every start. On each poll it applies access again
+//! when Govern's revision differs from the `gateway_access_revision` in host status. This reconciles access
+//! after a restart. A revision older than the recorded one is refused before the authorization is sent: a stale read can
 //! never give back access that a later revision took away. The same revision again is applied again, which changes
 //! nothing when the gateway already agrees.
 
@@ -136,6 +136,14 @@ pub struct Record {
     pub applied_at_unix: u64,
 }
 
+impl Record {
+    pub(crate) fn invalidated_by_setup(&self, setup: &gateway_setup::SetupRecord) -> bool {
+        self.gateway_id == setup.gateway_id
+            && self.installation_id == setup.installation_id
+            && self.people != setup.people
+    }
+}
+
 /// What `gateway-access` prints: no secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Answer {
@@ -175,7 +183,7 @@ fn secs(t: SystemTime) -> u64 {
 pub fn follow(
     ctx: &Context,
     input: Input,
-    applied: Option<&Record>,
+    applied: Result<Option<Record>>,
     govern: &mut dyn FormPost,
     gateway: &mut dyn GatewayAdmin,
     keep: &mut dyn FnMut(&Record) -> Result<()>,
@@ -194,6 +202,14 @@ pub fn follow(
         authorization_used: false,
     };
     let unused = "the authorization was not used";
+    let applied = match applied {
+        Ok(record) => record,
+        Err(e) => {
+            out.state = State::Failed;
+            out.reason = Some(format!("could not read access.json: {}. Nothing was sent.", e.reason));
+            return out;
+        }
+    };
     if input.gateway_id != ctx.gateway_id {
         out.reason = Some(format!("Govern's access is for another gateway than this server's; {unused}"));
         return out;
@@ -267,11 +283,15 @@ pub fn follow(
     out
 }
 
-/// The last access apply's record, for this gateway and installation, if one can be read.
-pub fn applied(l: &Layout, owners: Owners) -> Option<Record> {
-    let d = gateway_setup::gateway_dir(l, owners).ok()?;
-    let bytes = fsx::read_at(&d, RECORD, 256 * 1024).ok().flatten()?;
-    serde_json::from_slice::<Record>(&bytes).ok().filter(|r| r.schema == RECORD_SCHEMA)
+/// Reads the access record. Only a missing file means there is no record.
+pub fn applied(l: &Layout, owners: Owners) -> Result<Option<Record>> {
+    let d = gateway_setup::gateway_dir(l, owners)?;
+    let Some(bytes) = fsx::read_at(&d, RECORD, 256 * 1024)? else { return Ok(None) };
+    let record: Record = serde_json::from_slice(&bytes).map_err(|_| failed("invalid access record"))?;
+    if record.schema != RECORD_SCHEMA {
+        return Err(failed("unknown access record schema"));
+    }
+    Ok(Some(record))
 }
 
 /// Keeps the record, the developer's, 0600, atomically; and the people in the setup record, so `status` names the
@@ -314,12 +334,10 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     let dev = Owner { uid, gid: user.gid };
     let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway: dev };
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let ctx = Context::load(&l, owners)?;
+    let ctx = Context::load_access(&l, owners)?;
     let input = read_input(std::env::vars_os(), &mut std::io::stdin().lock(), terminal)?;
     // One apply at a time: a second waits, then reads the record the first wrote.
-    let lock = gateway_setup::gateway_dir(&l, owners)?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
-        .map_err(|e| failed(format!("waiting for another access apply: {e}")))?;
+    let lock = gateway_setup::lock_gateway(&l, owners)?;
     let ca = std::fs::read(l.tls_dir().join(os::CA_CERT)).unwrap_or_default();
     let addr = std::net::SocketAddr::from((crate::tls::GATEWAY_IP, os::GATEWAY_PORT));
     let mut gateway: Box<dyn GatewayAdmin> =
@@ -331,7 +349,7 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     let answer = follow(
         &ctx,
         input,
-        last.as_ref(),
+        last,
         &mut crate::net::Https,
         gateway.as_mut(),
         &mut |r| keep(&l, owners, r),
@@ -401,7 +419,84 @@ mod tests {
     /// One apply, as the command makes it: the record read from disk first, kept on disk after.
     fn apply(r: &Rig, ctx: &Context, gw: &mut FakeGateway, govern: &mut FakeGovern, i: Input) -> Answer {
         let last = applied(&r.layout, owners());
-        follow(ctx, i, last.as_ref(), govern, gw, &mut |rec| keep(&r.layout, owners(), rec), &SystemTime::now)
+        follow(ctx, i, last, govern, gw, &mut |rec| keep(&r.layout, owners(), rec), &SystemTime::now)
+    }
+
+    #[test]
+    fn setup_invalidates_only_different_people_on_this_installation_and_gateway() {
+        let rec = Record {
+            schema: RECORD_SCHEMA.into(),
+            gateway_id: "gateway".into(),
+            installation_id: "installation".into(),
+            revision: 2,
+            people: vec![A.into()],
+            applied_at_unix: 1,
+        };
+        let mut setup = gateway_setup::SetupRecord {
+            schema: gateway_setup::RECORD_SCHEMA.into(),
+            gateway_id: rec.gateway_id.clone(),
+            installation_id: rec.installation_id.clone(),
+            desired_sha256: String::new(),
+            ready: true,
+            people: rec.people.clone(),
+            organization_profiles: vec![],
+            changed: vec![],
+            problems: vec![],
+            finished_at_unix: 1,
+        };
+        assert!(!rec.invalidated_by_setup(&setup));
+        setup.people.clear();
+        assert!(rec.invalidated_by_setup(&setup));
+        setup.gateway_id.push('x');
+        assert!(!rec.invalidated_by_setup(&setup));
+        setup.gateway_id = rec.gateway_id.clone();
+        setup.installation_id.push('x');
+        assert!(!rec.invalidated_by_setup(&setup));
+    }
+
+    #[test]
+    fn access_works_with_a_malformed_organization_profile() {
+        let (r, _) = installed();
+        let l = &r.layout;
+        crate::profiles::tests::plant(&l.top, &l.org_profiles(), &[("broken.yaml", "[")]);
+        assert!(Context::load(l, owners()).is_err());
+        let ctx = Context::load_access(l, owners()).unwrap();
+        let mut gw = set_up(&ctx);
+        let a = apply(&r, &ctx, &mut gw, &mut FakeGovern::passes(1), input(&ctx, 1, &[A]));
+        assert_eq!(a.acknowledge, Some(1));
+        assert_eq!(people(&gw), [A]);
+    }
+
+    #[test]
+    fn unusable_access_records_stop_apply_before_anything_is_sent() {
+        let (r, ctx) = installed();
+        let path = r.layout.gateway_setup_dir().join(RECORD);
+        let mut gw = set_up(&ctx);
+        let mut govern = FakeGovern::passes(1);
+        let wrong = Record {
+            schema: "other".into(),
+            gateway_id: ctx.gateway_id.clone(),
+            installation_id: ctx.binding.installation_id.clone(),
+            revision: 2,
+            people: vec![],
+            applied_at_unix: 1,
+        };
+        for contents in [Some(b"{".to_vec()), Some(serde_json::to_vec(&wrong).unwrap()), None] {
+            if let Some(bytes) = contents {
+                std::fs::write(&path, bytes).unwrap();
+            } else {
+                std::fs::create_dir(&path).unwrap();
+            }
+            assert_eq!(crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision, None);
+            let a = apply(&r, &ctx, &mut gw, &mut govern, input(&ctx, 1, &[A]));
+            assert_eq!((a.state, a.acknowledge, a.authorization_used), (State::Failed, None, false));
+            assert!(a.reason.unwrap().contains(RECORD));
+            assert!(govern.forms.is_empty());
+            assert!(people(&gw).is_empty());
+            if path.is_file() {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
     }
 
     /// A grant, a second grant and a revocation each take effect from Govern's access alone, with no install; after a
@@ -442,7 +537,7 @@ mod tests {
         }
         // Restart: everything read again from disk. The record says revision 3, and so does status.
         let ctx = Context::load(&r.layout, owners()).unwrap();
-        assert_eq!(applied(&r.layout, owners()).unwrap().revision, 3);
+        assert_eq!(applied(&r.layout, owners()).unwrap().unwrap().revision, 3);
         let s = crate::status::status_with(&r.layout, &r.pins, None, owners());
         assert_eq!(s.gateway_access_revision, Some(3));
         assert_eq!(s.gateway_people, [B], "status names the members the gateway holds now");
@@ -455,7 +550,7 @@ mod tests {
         assert!(a.reason.as_deref().unwrap().contains("older than revision 3"), "{a:?}");
         assert_eq!(govern.forms.len(), sent, "nothing was sent to Govern");
         assert_eq!(people(&gw), [B], "a revoked person never comes back from a stale read");
-        assert_eq!(applied(&r.layout, owners()).unwrap().revision, 3);
+        assert_eq!(applied(&r.layout, owners()).unwrap().unwrap().revision, 3);
     }
 
     /// An apply that fails part way, reads back something else, is refused by Govern or cannot keep its record
@@ -487,7 +582,7 @@ mod tests {
         let a = follow(
             &ctx,
             input(&ctx, 2, &[B]),
-            None,
+            Ok(None),
             &mut FakeGovern::passes(1),
             &mut set_up(&ctx),
             &mut |_| Err(failed("disk full")),
@@ -497,7 +592,11 @@ mod tests {
         // A gateway setup never made (no workspace): nothing applied, nothing acknowledged.
         let a = apply(&r, &ctx, &mut FakeGateway::default(), &mut FakeGovern::passes(1), input(&ctx, 2, &[B]));
         assert_eq!((a.state, a.acknowledge), (State::Failed, None), "{a:?}");
-        assert_eq!(applied(&r.layout, owners()).unwrap().revision, 1, "the record still says what the gateway held");
+        assert_eq!(
+            applied(&r.layout, owners()).unwrap().unwrap().revision,
+            1,
+            "the record still says what the gateway held"
+        );
         // Access for another gateway is refused before anything is sent.
         let mut other = input(&ctx, 2, &[B]);
         other.gateway_id = format!("{}x", ctx.gateway_id);

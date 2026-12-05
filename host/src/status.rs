@@ -623,6 +623,8 @@ fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server
     let bootstrap = from("bootstrap", setup.as_ref().map(|_| ()).map_err(Clone::clone));
     let gateway_people = setup.map(|r| r.people).unwrap_or_default();
     let gateway_access_revision = crate::gateway_access::applied(l, owners)
+        .ok()
+        .flatten()
         .filter(|r| binding.as_ref().is_some_and(|b| b.installation_id == r.installation_id))
         .map(|r| r.revision);
     let organization_profiles = crate::gateway_setup::organization(l, owners);
