@@ -779,7 +779,13 @@ pub struct Agent {
     pub writes: Vec<PathBuf>,
     /// Units it needs running first.
     pub after: Vec<&'static str>,
+    /// A folder under `/run` systemd makes for it, its own, mode 0755, gone when it stops: the Enclave serves the
+    /// people's create socket there (`/run/ekka-desk-host/create.sock`), which its confinement could not make.
+    pub runtime_dir: Option<&'static str>,
 }
+
+/// The Enclave's folder under `/run`: `/run/ekka-desk-host`, where people's `ekka` finds the create socket.
+pub const RUNTIME_DIR: &str = "ekka-desk-host";
 
 /// What the services are given.
 pub struct ServiceInputs<'a> {
@@ -824,6 +830,7 @@ pub fn enclave_agent(l: &Layout, i: &ServiceInputs) -> Agent {
         groups: vec![GATEWAY_USER],
         writes: vec![l.enclave_home(), l.run_dir(), l.interceptor_dir(), l.permits_dir()],
         after: vec!["network-online.target"],
+        runtime_dir: Some(RUNTIME_DIR),
     }
 }
 
@@ -850,6 +857,7 @@ pub fn gateway_agent(l: &Layout) -> Agent {
         groups: vec!["docker"],
         writes: vec![g],
         after: vec!["docker.service", "ekka-enclave.service"],
+        runtime_dir: None,
     }
 }
 
@@ -865,6 +873,7 @@ pub fn backend_agent(l: &Layout) -> Agent {
         groups: vec![],
         writes: vec![l.backend_dir(), l.backend_socket_dir()],
         after: vec!["ekka-gateway.service"],
+        runtime_dir: None,
     }
 }
 
@@ -907,6 +916,9 @@ pub fn render_plist(a: &Agent) -> String {
     );
     for w in &a.writes {
         u.push_str(&format!("ReadWritePaths={}\n", s(w)));
+    }
+    if let Some(dir) = a.runtime_dir {
+        u.push_str(&format!("RuntimeDirectory={dir}\nRuntimeDirectoryMode=0755\n"));
     }
     u.push_str("\n[Install]\nWantedBy=multi-user.target\n");
     u
@@ -1264,6 +1276,10 @@ mod tests {
         assert!(u.contains("Requires=docker.service"), "{u}");
         let e = render_plist(&enclave_agent(&l, &inputs()));
         assert!(!e.contains("Requires=docker.service") && !e.contains("docker"), "{e}");
+        // Only the Enclave gets a folder under /run, its own and readable by all: people's ekka reaches the create
+        // socket there. The gateway and the adapter get none.
+        assert!(e.contains("RuntimeDirectory=ekka-desk-host\nRuntimeDirectoryMode=0755\n"), "{e}");
+        assert!(!u.contains("RuntimeDirectory=") && !render_plist(&backend_agent(&l)).contains("RuntimeDirectory="));
         // An environment value is one quoted word: a `$` or `%` in it is never expanded by systemd.
         assert_eq!(quote("a$b%c\"d"), "\"a$$b%%c\\\"d\"");
     }
