@@ -94,7 +94,7 @@ pub trait SetupPass {
     fn obtain(&mut self, gateway_audience: &str) -> Result<Pass, Stop>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Member {
     pub subject: String,
     pub role: String,
@@ -302,6 +302,10 @@ pub struct Report {
     /// Every organization profile found at the gateway on reading back: as its file (`Loaded`), not as its file
     /// (`Differs`), or kept with its file gone because a provider is still made from it (`Leaving`).
     pub organization: Vec<OrgRecord>,
+    /// The workspace's members as read back by a members-only reconcile, exactly as the gateway listed them. Empty
+    /// when nothing was read back. Not part of setup's own report.
+    #[serde(skip)]
+    pub members: Vec<Member>,
 }
 
 fn live<'a>(pass: &'a Pass, now: &dyn Fn() -> SystemTime) -> Result<&'a Pass, Stop> {
@@ -507,6 +511,7 @@ fn read_back_members(
 ) -> Result<(), Stop> {
     let wanted = want.all_members();
     let members = gateway.members(live(pass, now)?, &want.workspace)?;
+    r.members.clone_from(&members);
     for m in &wanted {
         if !members.contains(m) {
             r.problems.push(format!("{} is not a {} member on reading back", m.subject, m.role));
@@ -515,6 +520,8 @@ fn read_back_members(
     for h in &members {
         if !wanted.iter().any(|m| m.subject == h.subject) {
             r.problems.push(format!("{} is still a member of {} on reading back", h.subject, want.workspace));
+        } else if !wanted.contains(h) || members.iter().filter(|m| m.subject == h.subject).count() > 1 {
+            r.problems.push(format!("{} is also a {} member on reading back", h.subject, h.role));
         }
     }
     Ok(())

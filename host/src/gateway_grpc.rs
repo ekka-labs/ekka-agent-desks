@@ -89,11 +89,13 @@ fn refused_by(rpc: &str, what: &str, s: &tonic::Status) -> Stop {
     Stop::Failed(format!("{what}: the gateway refused {rpc} ({:?}); its log says why", s.code()))
 }
 
-fn role_name(r: i32) -> &'static str {
+/// The role as the gateway sent it: a value this client does not know is named by its number, never as another role.
+fn role_name(r: i32) -> String {
     match api::WorkspaceRole::try_from(r) {
-        Ok(api::WorkspaceRole::User) => "user",
-        Ok(api::WorkspaceRole::Admin) => "admin",
-        _ => "unspecified",
+        Ok(api::WorkspaceRole::User) => "user".into(),
+        Ok(api::WorkspaceRole::Admin) => "admin".into(),
+        Ok(api::WorkspaceRole::Unspecified) => "unspecified".into(),
+        Err(_) => format!("unknown({r})"),
     }
 }
 
@@ -156,9 +158,7 @@ impl GatewayAdmin for GatewayGrpc {
                 .map_err(|s| refused_by("ListWorkspaceMembers", "listing the workspace's members", &s))?
                 .into_inner();
             out.extend(
-                page.members
-                    .iter()
-                    .map(|m| Member { subject: m.principal_subject.clone(), role: role_name(m.role).into() }),
+                page.members.iter().map(|m| Member { subject: m.principal_subject.clone(), role: role_name(m.role) }),
             );
             if page.next_page_token.is_empty() {
                 return Ok(out);
@@ -336,6 +336,15 @@ pub(crate) mod tests {
     use crate::bootstrap::{reconcile, Desired, SetupPass};
     use std::sync::{Arc, Mutex};
     use std::time::SystemTime;
+
+    /// A role is named as the gateway sent it; one this client does not know is never read as another.
+    #[test]
+    fn an_unknown_role_is_named_by_its_number() {
+        assert_eq!(role_name(api::WorkspaceRole::User as i32), "user");
+        assert_eq!(role_name(api::WorkspaceRole::Admin as i32), "admin");
+        assert_eq!(role_name(api::WorkspaceRole::Unspecified as i32), "unspecified");
+        assert_eq!(role_name(97), "unknown(97)");
+    }
 
     const BEARER: &str = "setup-pass-for-the-fake-gateway";
 
