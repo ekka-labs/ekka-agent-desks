@@ -253,11 +253,16 @@ ekka desk create -f team.toml --all --check
 From your clone of the repository, as yourself, with no `sudo`:
 
 ```sh
+ekka org members invite <their email>
 ekka desk create -f team.toml --all
 ```
 
 You are already signed in: install kept your sign-in in your home (section 4). If you signed out since, run
 `ekka login` first.
+
+**Invite each person the file names who is not in your organization yet,** by the EKKA sign-in email the file uses
+for them, for example `dev@example.com`. They get an email and join the first time they sign in with that address;
+there is no separate accept step. `ekka org members list` shows who is already a member or invited.
 
 For each kind in the file, it makes a desk named after the kind, clones that kind's repositories into it (clone only,
 never a reset), and gives the kind's `users` access. Everything in the file is checked first, and every refusal is
