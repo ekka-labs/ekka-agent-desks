@@ -5,8 +5,8 @@
 //! setup authorization for the gateway on the first line (`ekds_...`, as `gateway-setup` takes it), then that answer
 //! verbatim. This command makes the `desks` workspace's members exactly the Enclave, the adapter and those people
 //! (`bootstrap::reconcile_members`: no provider profile is read or changed), reads them back, and only then records
-//! the revision and answers `acknowledge: <revision>`. The Enclave confirms that revision to Govern
-//! (`POST .../access/ack`) only on that answer: a refusal, a failure part way, or a read back that differs answers no
+//! the revision and answers `acknowledge: <revision>` with the `members` it read back. The Enclave confirms that
+//! revision, with those members, to Govern (`POST .../access/ack`) only on that answer: a refusal, a failure part way, or a read back that differs answers no
 //! revision, so Govern keeps the change pending and the next read applies it again.
 //!
 //! The host keeps no daemon. The Enclave applies access on every start. On each poll it applies access again
@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::apply::Owners;
-use crate::bootstrap::{self, GatewayAdmin, Stop};
+use crate::bootstrap::{self, GatewayAdmin, Member, Stop};
 use crate::error::{failed, refused, usage, Result};
 use crate::fsx::{self, Owner};
 use crate::gateway_setup::{self, Authorization, Context, GovernExchange, State};
@@ -165,6 +165,9 @@ pub struct Answer {
     /// The revision the Enclave may confirm to Govern: only when the gateway read back exactly these members and
     /// the record says so. `None` on anything else.
     pub acknowledge: Option<u64>,
+    /// The workspace's members as the gateway listed them on reading back, each `subject` and `role`: the Enclave
+    /// confirms these to Govern with `acknowledge`. Empty when the gateway was not read back.
+    pub members: Vec<Member>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub changed: Vec<String>,
@@ -206,6 +209,7 @@ pub fn follow(
         gateway_id: ctx.gateway_id.clone(),
         revision: input.revision,
         acknowledge: None,
+        members: Vec::new(),
         reason: None,
         changed: Vec::new(),
         problems: Vec::new(),
@@ -254,6 +258,7 @@ pub fn follow(
     out.authorization_used = exchange.sent;
     match result {
         Ok(r) => {
+            out.members = r.members;
             out.changed = r.changed;
             out.problems = r.problems;
             if !r.ready {
@@ -611,6 +616,38 @@ mod tests {
         let mut govern = FakeGovern::passes(1);
         let a = apply(&r, &ctx, &mut set_up(&ctx), &mut govern, other);
         assert_eq!((a.state, a.acknowledge, govern.forms.len()), (State::Refused, None, 0), "{a:?}");
+    }
+
+    /// The answer names the members the gateway listed on reading back, beside the revision to acknowledge, so the
+    /// Enclave confirms what the gateway holds rather than what it was sent; a read back that differs names them too,
+    /// with no revision; nothing read back names none.
+    #[test]
+    fn the_answer_names_the_members_read_back() {
+        let (r, ctx) = installed();
+        let mut gw = set_up(&ctx);
+        let a = apply(&r, &ctx, &mut gw, &mut FakeGovern::passes(1), input(&ctx, 1, &[B, A]));
+        assert_eq!(a.acknowledge, Some(1), "{a:?}");
+        assert_eq!(a.members, gw.members, "{a:?}");
+        let mut people: Vec<_> = a.members.iter().filter(|m| m.subject.starts_with("person/")).collect();
+        people.sort_by(|x, y| x.subject.cmp(&y.subject));
+        assert_eq!(
+            people,
+            [&Member { subject: A.into(), role: "user".into() }, &Member { subject: B.into(), role: "user".into() }]
+        );
+        let json: serde_json::Value = serde_json::to_value(&a).unwrap();
+        assert!(json["members"].as_array().unwrap().iter().all(|m| m.as_object().unwrap().len() == 2), "{json}");
+        // A removal the gateway says yes to and does not do: the read back names A still, and no revision.
+        let mut stubborn = set_up(&ctx);
+        stubborn.members.push(Member { subject: A.into(), role: "user".into() });
+        stubborn.keep_on_remove = vec![A.into()];
+        let a = apply(&r, &ctx, &mut stubborn, &mut FakeGovern::passes(1), input(&ctx, 2, &[B]));
+        assert_eq!(a.acknowledge, None, "{a:?}");
+        assert!(a.members.iter().any(|m| m.subject == A), "{a:?}");
+        // Refused before anything is read (another gateway's access): no members.
+        let mut other = input(&ctx, 3, &[B]);
+        other.gateway_id = format!("{}x", ctx.gateway_id);
+        let a = apply(&r, &ctx, &mut set_up(&ctx), &mut FakeGovern::passes(1), other);
+        assert_eq!((a.state, a.members.len()), (State::Refused, 0), "{a:?}");
     }
 
     /// The input comes from a pipe only, never an argument, a terminal or the environment; only an ordinary member's
