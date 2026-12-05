@@ -120,9 +120,12 @@ pub struct Status {
     pub services: Vec<Service>,
     /// The gateway's one-time setup (`gateway-setup`): ok when the last setup read back what this installation needs.
     pub bootstrap: Check,
-    /// The people that setup made members of the gateway's workspace (`person/{user}`, sorted), as Govern granted
-    /// them when it ran; empty until it finished. `ekka desk setup` runs setup again when Govern's grants differ.
+    /// The people the gateway's workspace last read back as members (`person/{user}`, sorted): Govern's grants when
+    /// setup ran, or when `gateway-access` last applied them; empty until setup finished.
     pub gateway_people: Vec<String>,
+    /// The revision of Govern's access the gateway last read back exactly (`gateway-access`), for this installation;
+    /// none before the first. After a restart the Enclave compares it with Govern's current revision.
+    pub gateway_access_revision: Option<u64>,
     /// The organization's own provider profiles (from `profiles::ORG_DIR`), whatever the last setup came to: by name,
     /// the SHA-256 of each file, and where each stands at the gateway (loaded, differs, waiting, leaving).
     pub organization_profiles: Vec<crate::profiles::OrgRecord>,
@@ -619,6 +622,11 @@ fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server
     let setup = crate::gateway_setup::check(l, owners);
     let bootstrap = from("bootstrap", setup.as_ref().map(|_| ()).map_err(Clone::clone));
     let gateway_people = setup.map(|r| r.people).unwrap_or_default();
+    let gateway_access_revision = crate::gateway_access::applied(l, owners)
+        .ok()
+        .flatten()
+        .filter(|r| !r.needs_apply && binding.as_ref().is_some_and(|b| b.installation_id == r.installation_id))
+        .map(|r| r.revision);
     let organization_profiles = crate::gateway_setup::organization(l, owners);
     let ok = checks.iter().all(|c| c.ok) && bootstrap.ok;
     Status {
@@ -639,6 +647,7 @@ fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server
         services,
         bootstrap,
         gateway_people,
+        gateway_access_revision,
         organization_profiles,
         desk_limits: desk_limits_line(l, vm),
         checks,

@@ -56,6 +56,10 @@ const MAX_STDIN: u64 = 64 * 1024;
 pub struct Authorization(Zeroizing<String>);
 
 impl Authorization {
+    /// Only after `is_authorization` held: the caller has checked its shape.
+    pub(crate) fn checked(s: &str) -> Self {
+        Authorization(Zeroizing::new(s.to_string()))
+    }
     fn secret(&self) -> &str {
         &self.0
     }
@@ -67,7 +71,7 @@ impl std::fmt::Debug for Authorization {
     }
 }
 
-fn is_authorization(s: &str) -> bool {
+pub(crate) fn is_authorization(s: &str) -> bool {
     s.strip_prefix(PREFIX).is_some_and(|rest| {
         rest.len() == 43 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
@@ -174,7 +178,15 @@ fn d_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
 }
 
 impl Context {
+    pub fn load_access(l: &Layout, owners: Owners) -> Result<Self> {
+        Self::load_for(l, owners, false)
+    }
+
     pub fn load(l: &Layout, owners: Owners) -> Result<Self> {
+        Self::load_for(l, owners, true)
+    }
+
+    fn load_for(l: &Layout, owners: Owners, include_profiles: bool) -> Result<Self> {
         let binding = Binding::read(&l.binding())?.ok_or_else(|| {
             refused(format!("this {}'s desk host is not installed: run ekka-desk-host install", os::MACHINE))
         })?;
@@ -209,26 +221,28 @@ impl Context {
         if enclave.tenant_id != binding.org {
             return Err(refused("the Enclave is enrolled in another organization than this host is bound to"));
         }
-        // The organization's own profiles, read and checked as install read them; one that is not right refuses
-        // setup before the authorization is read. Only those install listed in the ceiling record, with the same
-        // hosts, are imported; the others wait for install.
-        let org = crate::profiles::read_org(&l.top, &l.org_profiles(), owners.root.uid)?;
-        let ceiling = crate::records::read_ceiling(&l.top, &l.records(), owners.root.uid)?;
-        let (listed, waiting) = crate::records::listed(&org, ceiling.as_ref());
-        let want = Desired::for_subjects(
+        let (listed, waiting) = if include_profiles {
+            let org = crate::profiles::read_org(&l.top, &l.org_profiles(), owners.root.uid)?;
+            let ceiling = crate::records::read_ceiling(&l.top, &l.records(), owners.root.uid)?;
+            crate::records::listed(&org, ceiling.as_ref())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut want = Desired::for_subjects(
             &format!("enclave/{}", enclave.node_id),
             &format!("adapter/{}", binding.installation_id),
             &listed,
         )
-        .map_err(|s| failed(format!("{s:?}")))?
-        .waiting(waiting)
-        .after(&found_before(l, owners, &record.gateway_id, &binding.installation_id));
+        .map_err(|s| failed(format!("{s:?}")))?;
+        if include_profiles {
+            want = want.waiting(waiting).after(&found_before(l, owners, &record.gateway_id, &binding.installation_id));
+        }
         Ok(Context { token_endpoint: format!("{issuer}/token"), gateway_id: record.gateway_id, binding, want })
     }
 }
 
 /// The last setup's record, whatever it came to, if there is one that can be read.
-fn last_record(l: &Layout, owners: Owners) -> Option<SetupRecord> {
+pub(crate) fn last_record(l: &Layout, owners: Owners) -> Option<SetupRecord> {
     gateway_dir(l, owners)
         .ok()
         .and_then(|d| fsx::read_at(&d, RECORD, 256 * 1024).ok().flatten())
@@ -428,7 +442,8 @@ pub struct SetupRecord {
     pub desired_sha256: String,
     /// The gateway read back exactly what was wanted.
     pub ready: bool,
-    /// The people this setup made members (`person/{user}`, sorted): Govern's grants when it ran.
+    /// The people the gateway last read back as members (`person/{user}`, sorted): Govern's grants when setup ran,
+    /// or when an access apply (`gateway-access`) last read them back.
     #[serde(default)]
     pub people: Vec<String>,
     /// Every organization profile at the gateway after this setup: by name, the SHA-256 of its file, and whether
@@ -590,11 +605,18 @@ pub fn setup(
 
 /// The folder the setup record is kept in, the developer's own (`Layout::gateway_setup_dir`): `D/gateway` on a Mac,
 /// `D/run` on a Linux server, where the gateway's own folder is another user's.
-fn gateway_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
+pub(crate) fn gateway_dir(l: &Layout, owners: Owners) -> Result<OwnedFd> {
     let dir = l.gateway_setup_dir();
     let name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| failed("the setup folder has no name"))?;
     fsx::private_dir(&d_dir(l, owners)?, name, &dir, owners.dev.uid)?
         .ok_or_else(|| refused(format!("{} is not there: run ekka-desk-host install", dir.display())))
+}
+
+pub(crate) fn lock_gateway(l: &Layout, owners: Owners) -> Result<OwnedFd> {
+    let dir = gateway_dir(l, owners)?;
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| failed(format!("locking the gateway folder: {e}")))?;
+    Ok(dir)
 }
 
 /// Saves the record in `D/gateway/setup.json`, the developer's, 0600, atomically.
@@ -639,6 +661,7 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     let dev = Owner { uid, gid: user.gid };
     // The gateway's own folder and keys are never read here: only the developer's (`ekka`'s) and root's.
     let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway: dev };
+    let _lock = lock_gateway(&l, owners)?;
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     // Everything about this installation is checked before the authorization is read.
     let ctx = Context::load(&l, owners)?;
@@ -656,6 +679,8 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
             Ok(g) => Box::new(g),
             Err(e) => Box::new(Unavailable(format!("the gateway's admin client: {}", e.reason))),
         };
+    // Before any member changes: Govern's access revision recorded may no longer be what the gateway holds.
+    crate::gateway_access::mark_needs_apply(&l, owners)?;
     let result = setup(
         &ctx,
         input.authorization,
@@ -683,7 +708,7 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::apply::tests::{owners, registered, rig, Rig};
     use crate::bootstrap::tests::FakeGateway;
@@ -696,18 +721,18 @@ mod tests {
     }
 
     /// Govern's token endpoint: the answers it gives, in order, and every form it was sent.
-    struct FakeGovern {
-        answers: Vec<(u16, String)>,
-        forms: Vec<Vec<(String, String)>>,
-        urls: Vec<String>,
+    pub(crate) struct FakeGovern {
+        pub(crate) answers: Vec<(u16, String)>,
+        pub(crate) forms: Vec<Vec<(String, String)>>,
+        pub(crate) urls: Vec<String>,
     }
 
     impl FakeGovern {
-        fn passes(n: usize) -> Self {
+        pub(crate) fn passes(n: usize) -> Self {
             let ok = r#"{"access_token":"the-setup-pass-NEVER-SHOWN","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":120,"scope":"workspace:read workspace:write provider:read provider:write"}"#;
             FakeGovern { answers: vec![(200, ok.into()); n], forms: Vec::new(), urls: Vec::new() }
         }
-        fn answering(status: u16, body: &str) -> Self {
+        pub(crate) fn answering(status: u16, body: &str) -> Self {
             FakeGovern { answers: vec![(status, body.into())], forms: Vec::new(), urls: Vec::new() }
         }
     }
@@ -724,7 +749,7 @@ mod tests {
     const NODE: &str = "2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19";
 
     /// An installed, registered tree with an enrolled Enclave, as setup finds one.
-    fn installed() -> (Rig, Context) {
+    pub(crate) fn installed() -> (Rig, Context) {
         let mut r = rig();
         let b = registered(&mut r, owners());
         std::fs::write(
@@ -740,6 +765,8 @@ mod tests {
     }
 
     fn run(r: &Rig, ctx: &Context, govern: &mut FakeGovern, gw: &mut dyn GatewayAdmin) -> SetupResult {
+        let _lock = lock_gateway(&r.layout, owners()).unwrap();
+        crate::gateway_access::mark_needs_apply(&r.layout, owners()).unwrap();
         setup(
             ctx,
             auth(),
@@ -872,6 +899,23 @@ mod tests {
         assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![PERSON.to_string(), PERSON_2.to_string()]));
         assert_eq!(gw.members, both.want.all_members());
 
+        let access = crate::gateway_access::Record {
+            schema: crate::gateway_access::RECORD_SCHEMA.into(),
+            gateway_id: ctx.gateway_id.clone(),
+            installation_id: ctx.binding.installation_id.clone(),
+            revision: 9,
+            people: both.want.people.clone(),
+            applied_at_unix: 1,
+            needs_apply: false,
+        };
+        let path = r.layout.gateway_setup_dir().join(crate::gateway_access::RECORD);
+        std::fs::write(&path, serde_json::to_vec(&access).unwrap()).unwrap();
+        // A setup, even one that changes no member, may change them: the revision is kept, so a stale read is still
+        // refused, and status shows none, so the Enclave applies Govern's access again.
+        assert!(run(&r, &both, &mut FakeGovern::passes(1), &mut gw).ok);
+        let kept = crate::gateway_access::applied(&r.layout, owners()).unwrap().unwrap();
+        assert_eq!((kept.revision, kept.needs_apply), (9, true));
+        assert_eq!(crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision, None);
         let one = Context { want: ctx.want.clone().with_people(vec![PERSON.into()]).unwrap(), ..ctx.clone() };
         let second = run(&r, &one, &mut FakeGovern::passes(1), &mut gw);
         assert_eq!(
@@ -879,6 +923,8 @@ mod tests {
             (State::Done, vec![format!("removed {PERSON_2} from desks")])
         );
         assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![PERSON.to_string()]));
+        assert_eq!(crate::gateway_access::applied(&r.layout, owners()).unwrap().unwrap().revision, 9);
+        assert_eq!(crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision, None);
         assert!(!gw.members.iter().any(|m| m.subject == PERSON_2), "the revoked person left the workspace");
     }
 
