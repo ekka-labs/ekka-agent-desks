@@ -226,9 +226,10 @@ impl Pins {
         let e = &plat["ekka"];
         let ekka = match (e["version"].as_str(), e["archive_sha256"].as_str()) {
             (Some(v), Some(_)) => {
-                if version_parts(v).is_none() {
+                // A release candidate host may pin a release candidate ekka (X.Y.Z-rc.N), signed like a release.
+                if !is_ekka_release_version(v) {
                     return Err(failed(format!(
-                        "deploy/pins.json: {} is not <major>.<minor>.<patch>",
+                        "deploy/pins.json: {} is not <major>.<minor>.<patch> or <major>.<minor>.<patch>-rc.<n>",
                         at("ekka.version")
                     )));
                 }
@@ -305,6 +306,18 @@ impl Pins {
 /// `SignInMode::DeskPass` (0.1.8 has no `signin`). An older adapter refuses a configuration that has it, so the
 /// host writes `signin` only for a pinned adapter at or after this version.
 pub const ADAPTER_SIGNIN_MIN_VERSION: Option<&str> = Some("0.1.9");
+
+/// An `ekka` release version: `major.minor.patch`, or a release candidate `major.minor.patch-rc.N`, numbers only.
+/// Nothing else (no other pre-release or build suffix): a candidate is published signed like a release, at its own
+/// version, and never as the latest (EKKA's release-candidate rule).
+pub fn is_ekka_release_version(v: &str) -> bool {
+    let (base, rc) = match v.split_once("-rc.") {
+        Some((base, n)) => (base, Some(n)),
+        None => (v, None),
+    };
+    let numeric = |p: &str| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit());
+    version_parts(base).is_some() && rc.is_none_or(numeric)
+}
 
 /// `major.minor.patch`, numbers only (a pre-release or build suffix is not a release this compares).
 fn version_parts(v: &str) -> Option<(u64, u64, u64)> {
@@ -1180,6 +1193,33 @@ pub(crate) mod tests {
         sec(&mut p)["ekka"] = serde_json::json!({"version": "1.2.3", "archive_sha256": "a".repeat(64)});
         let pins = Pins::parse(&p.to_string()).unwrap();
         assert_eq!(pins.ekka, Some(EkkaPin { version: "1.2.3".into(), archive_sha256: "a".repeat(64) }));
+    }
+
+    /// A release candidate host may pin a release candidate ekka: X.Y.Z-rc.N exactly, and nothing looser.
+    #[test]
+    fn a_release_candidate_ekka_may_be_pinned_and_a_malformed_one_is_refused() {
+        let mut p: Value = serde_json::from_str(kit::PINS_JSON).unwrap();
+        sec(&mut p)["ekka"] = serde_json::json!({"version": "0.6.33-rc.1", "archive_sha256": "a".repeat(64)});
+        let pins = Pins::parse(&p.to_string()).unwrap();
+        assert_eq!(pins.ekka.unwrap().version, "0.6.33-rc.1");
+        for bad in
+            ["0.6.33-rc1", "0.6.33-rc.", "0.6.33-rc.1-x", "0.6.33-beta.1", "0.6.33-rc.x", "0.6-rc.1", "v0.6.33-rc.1"]
+        {
+            sec(&mut p)["ekka"] = serde_json::json!({"version": bad, "archive_sha256": "a".repeat(64)});
+            assert!(Pins::parse(&p.to_string()).unwrap_err().reason.contains("ekka.version"), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn an_ekka_release_version_is_x_y_z_or_x_y_z_rc_n_and_nothing_else() {
+        for good in ["0.6.33", "1.0.0", "0.6.33-rc.1", "1.2.3-rc.12"] {
+            assert!(is_ekka_release_version(good), "{good}");
+        }
+        for bad in
+            ["", "1.2", "1.2.3.4", "1.2.3-rc", "1.2.3-rc.", "1.2.3-rc.1.2", "1.2.3-rc.1-rc.2", "1.2.3-RC.1", "1.2.3+b"]
+        {
+            assert!(!is_ekka_release_version(bad), "{bad}");
+        }
     }
 
     const INDEX: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
