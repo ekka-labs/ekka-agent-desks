@@ -198,7 +198,7 @@ fn before_packages(
             } else {
                 let end = rest.find(|c: char| c.is_whitespace() || c == '[').unwrap_or(rest.len());
                 let source = &rest[..end];
-                if !matches!(source, "files" | "systemd" | "compat" | "altfiles") {
+                if !matches!(source, "files" | "systemd" | "altfiles") {
                     nonlocal.insert(source);
                 }
                 rest = rest[end..].trim_start();
@@ -661,12 +661,13 @@ mod tests {
     }
 
     fn local_sources() -> std::io::Result<String> {
-        Ok("passwd: files systemd # ldap\ngroup: compat [NOTFOUND=return SUCCESS=merge] altfiles\nhosts: dns".into())
+        Ok("passwd: files systemd # ldap\ngroup: files [NOTFOUND=return SUCCESS=merge] altfiles\nhosts: dns".into())
     }
 
     #[test]
     fn directory_sources_block_install_even_when_no_other_members_are_listed() {
-        for (database, source) in [("passwd", "sss"), ("group", "winbind")] {
+        // compat can bring in directory accounts through + entries and passwd_compat, so it is not local either.
+        for (database, source) in [("passwd", "sss"), ("group", "winbind"), ("passwd", "compat")] {
             let config = "passwd: files\ngroup: files"
                 .replace(&format!("{database}: files"), &format!("{database}: files {source} ldap"));
             let group = Some(DockerGroup { gid: 88, others: Vec::new() });
