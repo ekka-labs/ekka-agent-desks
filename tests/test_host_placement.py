@@ -59,10 +59,23 @@ class ShortNameLink(unittest.TestCase):
                 before = os.readlink(self.link) if self.link.is_symlink() else self.link.read_text()
                 r = self.run_lines(self.sbin, self.libexec)
                 self.assertEqual(r.returncode, 1, what)
-                self.assertIn("is not this installer's link", r.stderr)
+                self.assertIn("is not a link to this installer", r.stderr)
                 after = os.readlink(self.link) if self.link.is_symlink() else self.link.read_text()
                 self.assertEqual(after, before, what)
                 self.link.unlink()
+
+
+class WholeBlock(unittest.TestCase):
+    def test_the_whole_fenced_command_is_valid_shell_and_its_quoted_script_too(self):
+        block = linux_block()
+        command = block.split("```sh\n", 1)[1].split("\n```", 1)[0]
+        r = subprocess.run(["/bin/sh", "-n", "-c", command], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        script = command.split("-euc '", 1)[1]
+        self.assertTrue(script.endswith("'"))
+        self.assertNotIn("'", script[:-1], "a quote inside the script ends the sh -euc argument early")
+        r = subprocess.run(["/bin/sh", "-n", "-c", script[:-1]], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class FolderChecks(unittest.TestCase):

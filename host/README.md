@@ -90,10 +90,10 @@ echo "$s  cosign" | /usr/bin/sha256sum -c -
 /usr/bin/tar -xzf "$f" ekka-desk-host
 /usr/bin/install -o root -g root -m 0755 ekka-desk-host "$L/.ekka-desk-host.new"
 /usr/bin/mv -f "$L/.ekka-desk-host.new" "$L/ekka-desk-host"
-# short name: root's own link on sudo's PATH, made only where nothing else is
+# short name: a link on the sudo PATH, made only where nothing else is
 k="$S/ekka-desk-host"
 if [ -L "$k" ] && [ "$(/usr/bin/readlink "$k")" = "$L/ekka-desk-host" ]; then :
-elif [ -e "$k" ] || [ -L "$k" ]; then echo "$k is not this installer's link; move it aside" >&2; exit 1
+elif [ -e "$k" ] || [ -L "$k" ]; then echo "$k is not a link to this installer; move it aside" >&2; exit 1
 else /usr/bin/ln -s "$L/ekka-desk-host" "$k"; fi
 # end short name
 cd /; /usr/bin/rm -rf "$d"'
@@ -107,6 +107,8 @@ On a Linux server, [the server guide](../docs/SERVER.md) has the whole install. 
 sudo ekka-desk-host install
 sudo ekka-desk-host status --json
 ```
+
+Releases up to 0.2.4 also need `--env <dev|staging|prod> --org <organization id>` on install.
 
 On a Mac:
 

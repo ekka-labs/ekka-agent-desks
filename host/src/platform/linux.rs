@@ -1121,7 +1121,8 @@ pub const HOST_BINARY: &str = "/usr/local/libexec/ekka-desk-host/ekka-desk-host"
 /// program's own is a real folder only root can change, with no access list; the build for this machine and the
 /// cosign for it, fetched into a folder root makes and checked against its pinned sha256; the release archive
 /// checked against its sha256 file and its keyless signature by this kit's release workflow for exactly that tag;
-/// the program installed from those very bytes.
+/// the program installed from those very bytes; then `ekka-desk-host`'s short name linked in `/usr/local/sbin`, on
+/// sudo's path, only where nothing else is.
 pub fn bootstrap_command(version: &str) -> String {
     format!(
         r#"/usr/bin/sudo /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root /bin/sh -euc '
@@ -1131,8 +1132,8 @@ case "$(/usr/bin/uname -m)" in
   aarch64) t=aarch64-unknown-linux-musl; c=cosign-linux-arm64; s={COSIGN_SHA256_ARM64} ;;
   *) echo "there is no ekka-desk-host for $(/usr/bin/uname -m)" >&2; exit 1 ;;
 esac
-L=/usr/local/libexec/ekka-desk-host
-for p in /usr /usr/local /usr/local/libexec "$L"; do
+L=/usr/local/libexec/ekka-desk-host; S=/usr/local/sbin
+for p in /usr /usr/local /usr/local/libexec "$L" "$S"; do
   [ -e "$p" ] || /usr/bin/mkdir -m 0755 "$p"
   if [ -L "$p" ] || [ ! -d "$p" ]; then echo "$p is a link or not a folder; make it a real folder" >&2; exit 1; fi
   m=$(/usr/bin/stat -c %a "$p")
@@ -1154,6 +1155,12 @@ echo "$s  cosign" | /usr/bin/sha256sum -c -
 /usr/bin/tar -xzf "$f" ekka-desk-host
 /usr/bin/install -o root -g root -m 0755 ekka-desk-host "$L/.ekka-desk-host.new"
 /usr/bin/mv -f "$L/.ekka-desk-host.new" "$L/ekka-desk-host"
+# short name: a link on the sudo PATH, made only where nothing else is
+k="$S/ekka-desk-host"
+if [ -L "$k" ] && [ "$(/usr/bin/readlink "$k")" = "$L/ekka-desk-host" ]; then :
+elif [ -e "$k" ] || [ -L "$k" ]; then echo "$k is not a link to this installer; move it aside" >&2; exit 1
+else /usr/bin/ln -s "$L/ekka-desk-host" "$k"; fi
+# end short name
 cd /; /usr/bin/rm -rf "$d"'"#
     )
 }
