@@ -125,6 +125,20 @@ impl FormPost for Https {
     }
 }
 
+/// Post a root install's refresh credential only to the tier's Govern. Do not follow redirects.
+pub fn session_request(url: &str, token: &str) -> Result<crate::session_cleanup::Response> {
+    #[derive(serde::Serialize)]
+    struct Credential<'a> {
+        refresh_token: &'a str,
+    }
+    let body = zeroize::Zeroizing::new(
+        serde_json::to_vec(&Credential { refresh_token: token })
+            .map_err(|_| failed("Encoding the sign-out request failed."))?,
+    );
+    let (status, bytes) = exchange(url, "POST", Some((&body, "application/json")), 64 * 1024, false)?;
+    Ok((status, zeroize::Zeroizing::new(bytes)))
+}
+
 fn request(url: &str, method: &str, body: Option<(&[u8], &str)>, max: usize) -> Result<Vec<u8>> {
     match exchange(url, method, body, max, body.is_none())? {
         (200, bytes) => Ok(bytes),
