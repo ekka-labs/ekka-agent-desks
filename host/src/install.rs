@@ -328,6 +328,55 @@ fn publish_person_backend(
     )))
 }
 
+/// The enrolled Enclave's node id, published for people on this server: a person's `ekka` reads it to ask Govern to
+/// place a desk change on this server's own Enclave, with their own sign-in and no sudo. Only
+/// the id, one line, root's, mode 0644, beside the people's backend file. Nothing is published before the Enclave is
+/// enrolled, and an Enclave enrolled in another organization is refused. Returns the sha256 of the bytes and, when the
+/// file changed, what it did.
+#[cfg(target_os = "linux")]
+fn publish_enclave_id(l: &Layout, env: &str, org: &str) -> Result<Option<(String, Option<String>)>> {
+    publish_enclave_id_as(l, env, org, Owner { uid: 0, gid: 0 })
+}
+
+/// [`publish_enclave_id`] with the owner its folder and file must have: root on a server, the test's own user in a
+/// test.
+#[cfg(target_os = "linux")]
+fn publish_enclave_id_as(l: &Layout, env: &str, org: &str, owner: Owner) -> Result<Option<(String, Option<String>)>> {
+    // The Enclave's own record, read as root the way the people's backend file is: never through a link, only a
+    // regular file owned by root or the service user in folders no one else can write. The service user can still
+    // name another Enclave of this organization here; that gives it nothing it does not already have, since Govern
+    // checks each person's role and the desks ceiling at the action and every key ticket is bound to one node.
+    let path = adapter::enclave_env_path(l, env);
+    if std::fs::symlink_metadata(&path).is_err() {
+        return Ok(None);
+    }
+    let bytes = crate::fsx::read_regular(crate::fsx::open_owned_path(&path, l.uid)?, "enclave.env", 64 * 1024)?;
+    let text = String::from_utf8(bytes).map_err(|_| refused(format!("{} is not text", path.display())))?;
+    let enclave = adapter::enclave_values(&text)?;
+    if enclave.tenant_id != org {
+        return Err(refused(format!(
+            "the Enclave is enrolled in organization {}, not {org}; its id was not published",
+            enclave.tenant_id
+        )));
+    }
+    let bytes = enclave_id_bytes(&enclave.node_id);
+    let dest = l.enclave_id_file();
+    let dir = dest.parent().ok_or_else(|| failed("the Enclave id file has no folder"))?;
+    let dfd = crate::fsx::open_trusted_dir(dir, &l.top, owner.uid, Some(0o755))?;
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("enclave-id");
+    let changed = crate::fsx::write_at(&dfd, name, &bytes, 0o644, owner)? == crate::fsx::Wrote::Changed;
+    Ok(Some((
+        crate::util::sha256_hex(&bytes),
+        changed.then(|| format!("wrote {} for people on this server", dest.display())),
+    )))
+}
+
+/// The Enclave id file's bytes: the id, already checked as a lowercase UUID, and a newline.
+#[cfg(target_os = "linux")]
+fn enclave_id_bytes(node_id: &str) -> Vec<u8> {
+    format!("{node_id}\n").into_bytes()
+}
+
 /// Whose files a local build may be on a Linux server: root's or the administrator's who ran sudo (`SUDO_UID`). On a
 /// Mac, the developer's own.
 fn local_owner(user: &os::User) -> u32 {
@@ -943,6 +992,14 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             Ok(None) => {}
             Err(e) => out.pending.push(format!("the desk backend file for people on this server: {}", e.reason)),
         }
+        match publish_enclave_id(&l, &want.env, &want.org) {
+            Ok(Some((sha, change))) => {
+                written.push((l.enclave_id_file(), sha));
+                out.changes.extend(change);
+            }
+            Ok(None) => {}
+            Err(e) => out.pending.push(format!("this server's Enclave id for people on it: {}", e.reason)),
+        }
         os::record_installed_files(&written)?;
     }
 
@@ -1107,6 +1164,65 @@ pub(crate) fn write_digest_record(path: &Path, digest: &str, mode: u32) -> std::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Install publishes the enrolled Enclave's id for people, readable by anyone, refreshed on
+    // a new enrollment, and never for an Enclave of another organization.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_enclave_id_is_published_for_people_and_follows_a_new_enrollment() {
+        use std::os::unix::fs::MetadataExt;
+        const ORG: &str = "7c1e2a3b-4d5e-4f60-8a71-92b3c4d5e6f7";
+        const NODE: &str = "2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19";
+        const NODE2: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        let t = tempfile::tempdir_in("/tmp").unwrap();
+        let me = crate::apply::tests::me();
+        let l = Layout { top: t.path().to_path_buf(), uid: me.uid, home: t.path().join("home") };
+        let env_file = adapter::enclave_env_path(&l, "prod");
+        let enroll = |node: &str, org: &str| {
+            std::fs::create_dir_all(env_file.parent().unwrap()).unwrap();
+            std::fs::write(
+                &env_file,
+                format!("EKKA_TENANT_ID={org}\nEKKA_NODE_ID={node}\nEKKA_GOVERN_URL=https://govern.example.com\n"),
+            )
+            .unwrap();
+        };
+
+        // Not enrolled yet: nothing is published.
+        assert!(publish_enclave_id_as(&l, "prod", ORG, me).unwrap().is_none());
+        assert!(!l.enclave_id_file().exists());
+
+        enroll(NODE, ORG);
+        let (sha, change) = publish_enclave_id_as(&l, "prod", ORG, me).unwrap().unwrap();
+        assert!(change.is_some(), "the first publish says what it wrote");
+        assert_eq!(std::fs::read(l.enclave_id_file()).unwrap(), format!("{NODE}\n").into_bytes());
+        assert_eq!(sha, crate::util::sha256_hex(format!("{NODE}\n").as_bytes()));
+        let meta = std::fs::symlink_metadata(l.enclave_id_file()).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o644, "any user on the server reads it, only its owner writes it");
+        assert_eq!((meta.uid(), meta.gid()), (me.uid, me.gid));
+
+        // The same again: nothing changes.
+        assert!(publish_enclave_id_as(&l, "prod", ORG, me).unwrap().unwrap().1.is_none());
+
+        // A new enrollment: the file follows it.
+        enroll(NODE2, ORG);
+        assert!(publish_enclave_id_as(&l, "prod", ORG, me).unwrap().unwrap().1.is_some());
+        assert_eq!(std::fs::read(l.enclave_id_file()).unwrap(), format!("{NODE2}\n").into_bytes());
+
+        // enclave.env swapped for a link: refused, never read through it, and the file keeps what it had.
+        let real = env_file.with_extension("real");
+        std::fs::rename(&env_file, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &env_file).unwrap();
+        let e = publish_enclave_id_as(&l, "prod", ORG, me).unwrap_err();
+        assert!(e.reason.contains("link"), "{e}");
+        assert_eq!(std::fs::read(l.enclave_id_file()).unwrap(), format!("{NODE2}\n").into_bytes());
+        std::fs::remove_file(&env_file).unwrap();
+        std::fs::rename(&real, &env_file).unwrap();
+
+        // An Enclave of another organization: refused, and the file keeps what it had.
+        let e = publish_enclave_id_as(&l, "prod", "11111111-2222-4333-8444-555555555555", me).unwrap_err();
+        assert!(e.reason.contains("not published"), "{e}");
+        assert_eq!(std::fs::read(l.enclave_id_file()).unwrap(), format!("{NODE2}\n").into_bytes());
+    }
 
     // Install speaks of the machine it runs on: a server is never told about "this Mac".
     #[test]

@@ -159,6 +159,11 @@ impl Layout {
     pub fn person_backend(&self) -> PathBuf {
         self.top.join("etc/ekka-desk-host/backend.json")
     }
+    /// Which Enclave is this server's: its node id, and nothing else, so a person's `ekka` can ask Govern to place a
+    /// desk change here without opening the Enclave's private socket. Public: an id is no secret.
+    pub fn enclave_id_file(&self) -> PathBuf {
+        self.top.join("etc/ekka-desk-host/enclave-id")
+    }
     pub fn opt(&self) -> PathBuf {
         self.top.join("opt/ekka-desk-host")
     }
