@@ -12,6 +12,11 @@
 //! are the gateway's own, never imported over and never removed. Any other value, an empty one included, cannot be
 //! told apart: such a profile is recorded, never imported over and never removed, and setup is not ready, naming it.
 //!
+//! A rule `ekka desk create` imported from a desk repository carries the annotation `ekka.ai/managed-by:
+//! ekka-desk-create` (`MANAGED_BY`, `DESK_CREATE`). It is create's: install never removes it, never imports over it
+//! and never records it as the organization's, so no later setup can retire it. A file of the same name in the folder
+//! is named as a problem and left out.
+//!
 //! The workspace's members are EXACTLY the Enclave, the adapter and the people Govern grants the gateway
 //! (`person/{user}`), all ordinary members. A person missing is added; a member with another
 //! role is put back to its role; a member nobody wants (a person whose grant was revoked, an old Enclave) is
@@ -128,7 +133,18 @@ impl ProviderProfile {
     pub fn imported(&self) -> bool {
         self.made() == Made::Imported
     }
+
+    /// A rule `ekka desk create` imported from a desk repository: its annotation `MANAGED_BY` is `DESK_CREATE`.
+    /// Install never removes it, never imports over it and never records it as the organization's.
+    pub fn create_managed(&self) -> bool {
+        self.definition["annotations"][MANAGED_BY] == DESK_CREATE
+    }
 }
+
+/// The annotation a provider profile carries when `ekka desk create` imported it from a desk repository, and its
+/// value. The gateway keeps an importer's annotations as given; install reads them back from `profiles`.
+pub const MANAGED_BY: &str = "ekka.ai/managed-by";
+pub const DESK_CREATE: &str = "ekka-desk-create";
 
 /// The source the gateway gives a profile that was imported.
 pub const IMPORTED: &str = "user";
@@ -321,7 +337,14 @@ pub fn reconcile(
     let not_ours = |h: &ProviderProfile| org(&h.name) && h.made() != Made::Imported;
     for p in &want.profiles {
         if let Some(h) = have.iter().find(|h| h.name == p.name) {
-            if not_ours(h) && h.made() == Made::Gateway {
+            if h.create_managed() {
+                r.problems.push(format!(
+                    "the {} profile at the gateway is a rule ekka desk create manages from a desk repository, so \
+                     {} was not imported over it. Remove the file from {dir}, or give it another name",
+                    p.name,
+                    if org(&p.name) { format!("its file in {dir}") } else { "this release's".to_string() }
+                ));
+            } else if not_ours(h) && h.made() == Made::Gateway {
                 r.problems.push(format!(
                     "the {} profile in {dir} has the name of a profile the gateway holds of its own (source {}); it \
                      was not imported. Give the file another name",
@@ -351,12 +374,20 @@ pub fn reconcile(
     // imported profile is ever removed, never one of the gateway's own.
     let mut removed = Vec::new();
     for old in &want.retire {
-        if want.profiles.iter().any(|p| p.name == old.name) || !have.iter().any(|h| h.name == old.name && h.imported())
-        {
+        // Only a profile this host could have imported: never one of the gateway's own, never a rule create manages.
+        let removable = |h: &ProviderProfile| h.name == old.name && h.imported() && !h.create_managed();
+        if want.profiles.iter().any(|p| p.name == old.name) {
             continue;
         }
+        let Some(listed) = have.iter().find(|h| removable(h)) else {
+            continue;
+        };
         let users = gateway.providers_using(live(&pass, now)?, &want.workspace, &old.name)?;
         if users.is_empty() {
+            let current = gateway.profiles(live(&pass, now)?)?;
+            if !current.iter().any(|h| removable(h) && h.definition == listed.definition) {
+                continue;
+            }
             gateway.delete_profile(live(&pass, now)?, &old.name)?;
             r.changed.push(format!("removed the {} profile: its file is no longer in {dir}", old.name));
             removed.push(old.name.clone());
@@ -382,7 +413,8 @@ pub fn reconcile(
             .any(|h| h.name == p.name && !not_ours(h) && gateway.same_definition(&h.definition, &p.definition))
     };
     for p in &want.profiles {
-        if !exact(p) && !have.iter().any(|h| h.name == p.name && not_ours(h)) {
+        let held_by_another = |h: &ProviderProfile| h.name == p.name && (not_ours(h) || h.create_managed());
+        if !exact(p) && !have.iter().any(held_by_another) {
             r.problems.push(format!("the {} profile does not read back exactly", p.name));
         }
     }
@@ -395,7 +427,8 @@ pub fn reconcile(
     // the wanted ones, those whose files wait for install, and those whose files are gone. Only the gateway's own is
     // let go, and only once its file is gone.
     let mut found = Vec::new();
-    let held = |name: &str| profiles.iter().find(|h| h.name == name);
+    // A rule create manages is create's: never recorded as the organization's, so no later setup removes it.
+    let held = |name: &str| profiles.iter().find(|h| h.name == name && !h.create_managed());
     for o in &want.organization {
         if let Some(h) = held(&o.name) {
             let p = want.profiles.iter().find(|p| p.name == o.name);
@@ -523,6 +556,7 @@ pub(crate) mod tests {
         pub workspaces: Vec<String>,
         pub members: Vec<Member>,
         pub profiles: Vec<ProviderProfile>,
+        pub mark_create_managed_on_usage_check: bool,
         pub fail_add_after: Option<usize>,
         pub adds: usize,
         /// Subjects a removal answers for but leaves in place: a gateway that says yes and does not do it.
@@ -587,6 +621,10 @@ pub(crate) mod tests {
         }
         fn providers_using(&mut self, p: &Pass, _ws: &str, profile: &str) -> Result<Vec<String>, Stop> {
             self.saw(p);
+            if self.mark_create_managed_on_usage_check {
+                let held = self.profiles.iter_mut().find(|p| p.name == profile).unwrap();
+                held.definition["annotations"][MANAGED_BY] = DESK_CREATE.into();
+            }
             Ok(self.providers.iter().filter(|(_, t)| t == profile).map(|(n, _)| n.clone()).collect())
         }
     }
@@ -864,6 +902,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn retirement_preserves_a_profile_taken_over_by_create() {
+        let org = acme();
+        let mut gw = FakeGateway::default();
+        reconcile(&mut govern(), &mut gw, AUD, &with(&org), &SystemTime::now).unwrap();
+        gw.mark_create_managed_on_usage_check = true;
+        let gone = want().after(&[org[0].record(OrgState::Loaded)]);
+        let r = reconcile(&mut govern(), &mut gw, AUD, &gone, &SystemTime::now).unwrap();
+        assert!(gw.profiles.iter().any(|p| p.name == "acme-push" && p.create_managed()));
+        assert!(r.changed.is_empty(), "{r:?}");
+    }
+
+    #[test]
     fn a_shipped_profile_or_one_still_wanted_never_retires() {
         let org = acme();
         let found = [
@@ -935,6 +985,41 @@ pub(crate) mod tests {
             assert!(gw.profiles.contains(&held), "{source:?}: never removed");
             assert_eq!(r.organization, [org[0].record(OrgState::Leaving)], "{source:?}: still recorded");
         }
+    }
+
+    /// A rule `ekka desk create` imported from the desk repository (annotated `ekka.ai/managed-by: ekka-desk-create`)
+    /// is create's, not install's: install never removes it, never imports over it and never records it as the
+    /// organization's, even when an earlier setup loaded a file of that name that is gone now. A file of that name
+    /// still in the folder is named as a problem, and the rule is left as it is.
+    #[test]
+    fn a_rule_desk_create_manages_survives_install() {
+        let org = acme();
+        let mut definition = org[0].definition.clone();
+        definition["annotations"] = serde_json::json!({"ekka.ai/managed-by": "ekka-desk-create"});
+        let created = ProviderProfile { name: "acme-push".into(), definition, source: Some(IMPORTED.into()) };
+        // The migration: an earlier setup loaded acme-push from its file; the file is gone, and create now keeps the
+        // rule of that name, which no provider is made from yet.
+        let mut gw = FakeGateway { profiles: vec![created.clone()], ..Default::default() };
+        let gone = want().after(&[org[0].record(OrgState::Loaded)]);
+        let r = reconcile(&mut govern(), &mut gw, AUD, &gone, &SystemTime::now).unwrap();
+        assert!(r.ready, "{:?}", r.problems);
+        assert!(gw.profiles.contains(&created), "never removed: {r:?}");
+        assert!(r.organization.is_empty(), "never recorded as the organization's: {r:?}");
+        assert!(r.changed.iter().all(|c| !c.contains("acme-push")), "{r:?}");
+        // A rule create made that install never knew of: untouched, and a rerun changes nothing.
+        let r = reconcile(&mut govern(), &mut gw, AUD, &want(), &SystemTime::now).unwrap();
+        assert!(r.ready && r.changed.is_empty() && gw.profiles.contains(&created), "{r:?}");
+        // A file of the same name is in the folder: never imported over the rule, never recorded, and named.
+        let r = reconcile(&mut govern(), &mut gw, AUD, &with(&org), &SystemTime::now).unwrap();
+        assert!(!r.ready);
+        assert_eq!(r.problems.len(), 1, "named once, as create's: {:?}", r.problems);
+        assert!(
+            r.problems.iter().any(|p| p.contains("acme-push") && p.contains("ekka desk create manages")),
+            "{:?}",
+            r.problems
+        );
+        assert_eq!(gw.profiles.iter().filter(|p| p.name == "acme-push").collect::<Vec<_>>(), [&created]);
+        assert!(r.organization.is_empty(), "{r:?}");
     }
 
     #[test]

@@ -54,6 +54,9 @@ cd /; /bin/rm -rf "$d"'
 The same checks, with Linux's own programs. It picks the build for this machine (`x86_64` or `aarch64`) and the
 cosign for it, and needs `curl`.
 
+A release candidate is placed with the same block: set `v` to its version, for example `v=0.2.5-rc.1`. It is
+published as a pre-release, never as the latest, and the signature is checked against that candidate's own tag.
+
 ```sh
 /usr/bin/sudo /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root /bin/sh -euc '
 v=0.2.4
