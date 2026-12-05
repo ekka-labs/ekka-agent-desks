@@ -371,6 +371,34 @@ fn publish_enclave_id_as(l: &Layout, env: &str, org: &str, owner: Owner) -> Resu
     )))
 }
 
+/// The environment this server is installed for, published for people on it: one line, root's, mode 0644, beside
+/// the Enclave id. A person's `ekka` reads it so plain commands reach this environment's Govern. Only an environment
+/// this host knows a Govern for is written. Returns the sha256 of the bytes and, when the file changed, what it did.
+#[cfg(target_os = "linux")]
+fn publish_environment(l: &Layout, env: &str) -> Result<(String, Option<String>)> {
+    publish_environment_as(l, env, Owner { uid: 0, gid: 0 })
+}
+
+/// [`publish_environment`] with the owner its folder and file must have: root on a server, the test's own user in a
+/// test.
+#[cfg(target_os = "linux")]
+fn publish_environment_as(l: &Layout, env: &str, owner: Owner) -> Result<(String, Option<String>)> {
+    if !crate::binding::is_env(env) {
+        return Err(refused("the environment is not a plain environment name; it was not published"));
+    }
+    identity::govern_origin(env)?;
+    let bytes = format!("{env}\n").into_bytes();
+    let dest = l.environment_file();
+    let dir = dest.parent().ok_or_else(|| failed("the environment file has no folder"))?;
+    let dfd = crate::fsx::open_trusted_dir(dir, &l.top, owner.uid, Some(0o755))?;
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("environment");
+    let changed = crate::fsx::write_at(&dfd, name, &bytes, 0o644, owner)? == crate::fsx::Wrote::Changed;
+    Ok((
+        crate::util::sha256_hex(&bytes),
+        changed.then(|| format!("wrote {} for people on this server", dest.display())),
+    ))
+}
+
 /// The Enclave id file's bytes: the id, already checked as a lowercase UUID, and a newline.
 #[cfg(target_os = "linux")]
 fn enclave_id_bytes(node_id: &str) -> Vec<u8> {
@@ -1000,6 +1028,13 @@ pub fn run_with_docker_authority(args: &Args, authorize: impl FnOnce() -> Result
             Ok(None) => {}
             Err(e) => out.pending.push(format!("this server's Enclave id for people on it: {}", e.reason)),
         }
+        match publish_environment(&l, &binding.env) {
+            Ok((sha, change)) => {
+                written.push((l.environment_file(), sha));
+                out.changes.extend(change);
+            }
+            Err(e) => out.pending.push(format!("this server's environment for people on it: {}", e.reason)),
+        }
         os::record_installed_files(&written)?;
     }
 
@@ -1167,6 +1202,34 @@ mod tests {
 
     // Install publishes the enrolled Enclave's id for people, readable by anyone, refreshed on
     // a new enrollment, and never for an Enclave of another organization.
+    /// A server installed for dev says so to every person on it: `/etc/ekka-desk-host/environment` holds `dev`, one
+    /// line, readable by all, written only by its owner, the same on a rerun and following a reinstall for another
+    /// environment. A name this host knows no Govern for is never written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_environment_is_published_for_people_on_this_server() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir_in("/tmp").unwrap();
+        let me = crate::apply::tests::me();
+        let l = Layout { top: t.path().to_path_buf(), uid: me.uid, home: t.path().join("home") };
+        std::fs::create_dir_all(l.environment_file().parent().unwrap()).unwrap();
+        let (sha, change) = publish_environment_as(&l, "dev", me).unwrap();
+        assert!(change.is_some(), "the first publish says what it wrote");
+        assert_eq!(std::fs::read(l.environment_file()).unwrap(), b"dev\n");
+        assert_eq!(sha, crate::util::sha256_hex(b"dev\n"));
+        assert_eq!(l.environment_file(), t.path().join("etc/ekka-desk-host/environment"));
+        let meta = std::fs::symlink_metadata(l.environment_file()).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o644, "any user on the server reads it, only its owner writes it");
+        assert!(meta.file_type().is_file());
+        assert!(publish_environment_as(&l, "dev", me).unwrap().1.is_none(), "a rerun changes nothing");
+        assert!(publish_environment_as(&l, "prod", me).unwrap().1.is_some());
+        assert_eq!(std::fs::read(l.environment_file()).unwrap(), b"prod\n");
+        for bad in ["Dev", "dev\nprod", "nowhere"] {
+            assert!(publish_environment_as(&l, bad, me).is_err(), "{bad:?}");
+        }
+        assert_eq!(std::fs::read(l.environment_file()).unwrap(), b"prod\n", "a refusal leaves the file as it was");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_enclave_id_is_published_for_people_and_follows_a_new_enrollment() {

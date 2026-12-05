@@ -293,7 +293,7 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
     // In the shared /etc folders, only the files install wrote; each folder goes only when nothing else is in it.
     let backend = l.person_backend();
     let backend_dir = backend.parent().expect("an absolute path");
-    remove_our_files(backend_dir, &l.top, 0, &["backend.json", "enclave-id"], &rec, &mut done)?;
+    remove_our_files(backend_dir, &l.top, 0, &["backend.json", "enclave-id", "environment"], &rec, &mut done)?;
     remove_our_files(&l.top.join(os::ADAPTER_BASELINE_DIR), &l.top, 0, &[crate::records::BASELINE], &rec, &mut done)?;
     // Install's own folders, but not yet `D`: it holds install's record, which goes last, so a purge that stops
     // before every account is gone can be run again and still knows them.

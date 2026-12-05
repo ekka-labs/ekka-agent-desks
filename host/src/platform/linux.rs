@@ -164,6 +164,11 @@ impl Layout {
     pub fn enclave_id_file(&self) -> PathBuf {
         self.top.join("etc/ekka-desk-host/enclave-id")
     }
+    /// Which EKKA environment this server is installed for (`prod`, `dev`, ...), one line, so a person's `ekka` on
+    /// it can reach that environment's Govern without `--dev`. Public: an environment name is no secret.
+    pub fn environment_file(&self) -> PathBuf {
+        self.top.join("etc/ekka-desk-host/environment")
+    }
     pub fn opt(&self) -> PathBuf {
         self.top.join("opt/ekka-desk-host")
     }
