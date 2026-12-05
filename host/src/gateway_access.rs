@@ -134,14 +134,24 @@ pub struct Record {
     pub revision: u64,
     pub people: Vec<String>,
     pub applied_at_unix: u64,
+    /// Set by `gateway-setup` before it changes members, cleared by the next exact apply: while set, the gateway may
+    /// not hold this revision's people, so `status` shows no revision and the Enclave applies Govern's access again.
+    /// The revision itself is kept, so a stale read is still refused.
+    #[serde(default)]
+    pub needs_apply: bool,
 }
 
-impl Record {
-    pub(crate) fn invalidated_by_setup(&self, setup: &gateway_setup::SetupRecord) -> bool {
-        self.gateway_id == setup.gateway_id
-            && self.installation_id == setup.installation_id
-            && self.people != setup.people
+/// Marks the access record as needing an apply, before `gateway-setup` changes members. Only a missing record is
+/// left alone; one that cannot be read stops setup, as it stops an access apply.
+pub(crate) fn mark_needs_apply(l: &Layout, owners: Owners) -> Result<()> {
+    let Some(mut r) = applied(l, owners)? else { return Ok(()) };
+    if r.needs_apply {
+        return Ok(());
     }
+    r.needs_apply = true;
+    let mut bytes = serde_json::to_vec_pretty(&r).map_err(|e| failed(e.to_string()))?;
+    bytes.push(b'\n');
+    fsx::write_at(&gateway_setup::gateway_dir(l, owners)?, RECORD, &bytes, 0o600, owners.dev).map(|_| ())
 }
 
 /// What `gateway-access` prints: no secret.
@@ -271,6 +281,7 @@ pub fn follow(
         revision: out.revision,
         people: want.people.clone(),
         applied_at_unix: secs(now()),
+        needs_apply: false,
     };
     if let Err(e) = keep(&record) {
         out.state = State::Failed;
@@ -422,36 +433,32 @@ mod tests {
         follow(ctx, i, last, govern, gw, &mut |rec| keep(&r.layout, owners(), rec), &SystemTime::now)
     }
 
+    /// Setup marks the record before it changes any member: status shows no revision, so the Enclave applies again,
+    /// whether or not setup finished; the revision is kept, so a stale read is still refused; the next exact apply
+    /// clears the mark.
     #[test]
-    fn setup_invalidates_only_different_people_on_this_installation_and_gateway() {
-        let rec = Record {
-            schema: RECORD_SCHEMA.into(),
-            gateway_id: "gateway".into(),
-            installation_id: "installation".into(),
-            revision: 2,
-            people: vec![A.into()],
-            applied_at_unix: 1,
-        };
-        let mut setup = gateway_setup::SetupRecord {
-            schema: gateway_setup::RECORD_SCHEMA.into(),
-            gateway_id: rec.gateway_id.clone(),
-            installation_id: rec.installation_id.clone(),
-            desired_sha256: String::new(),
-            ready: true,
-            people: rec.people.clone(),
-            organization_profiles: vec![],
-            changed: vec![],
-            problems: vec![],
-            finished_at_unix: 1,
-        };
-        assert!(!rec.invalidated_by_setup(&setup));
-        setup.people.clear();
-        assert!(rec.invalidated_by_setup(&setup));
-        setup.gateway_id.push('x');
-        assert!(!rec.invalidated_by_setup(&setup));
-        setup.gateway_id = rec.gateway_id.clone();
-        setup.installation_id.push('x');
-        assert!(!rec.invalidated_by_setup(&setup));
+    fn a_setup_leaves_the_revision_refusing_stale_reads_and_asks_for_an_apply() {
+        let (r, ctx) = installed();
+        let mut gw = set_up(&ctx);
+        let revision = |r: &Rig| crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision;
+        assert_eq!(apply(&r, &ctx, &mut gw, &mut FakeGovern::passes(1), input(&ctx, 3, &[B])).acknowledge, Some(3));
+        assert_eq!(revision(&r), Some(3));
+        // Setup begins (and may stop part way, after adding someone): marked before anything changes.
+        mark_needs_apply(&r.layout, owners()).unwrap();
+        gw.members.push(Member { subject: A.into(), role: "user".into() });
+        assert_eq!(revision(&r), None, "the Enclave sees no revision and applies again");
+        let mut govern = FakeGovern::passes(1);
+        let stale = apply(&r, &ctx, &mut gw, &mut govern, input(&ctx, 2, &[A, B]));
+        assert_eq!((stale.state, stale.acknowledge, govern.forms.len()), (State::Refused, None, 0), "{stale:?}");
+        let again = apply(&r, &ctx, &mut gw, &mut govern, input(&ctx, 3, &[B]));
+        assert_eq!(again.acknowledge, Some(3), "{again:?}");
+        assert_eq!(people(&gw), [B], "what setup added outside the access is gone again");
+        assert_eq!(revision(&r), Some(3));
+        assert!(!applied(&r.layout, owners()).unwrap().unwrap().needs_apply);
+        // No record yet: nothing to mark, nothing made.
+        let (r2, _) = installed();
+        mark_needs_apply(&r2.layout, owners()).unwrap();
+        assert!(applied(&r2.layout, owners()).unwrap().is_none());
     }
 
     #[test]
@@ -480,6 +487,7 @@ mod tests {
             revision: 2,
             people: vec![],
             applied_at_unix: 1,
+            needs_apply: false,
         };
         for contents in [Some(b"{".to_vec()), Some(serde_json::to_vec(&wrong).unwrap()), None] {
             if let Some(bytes) = contents {

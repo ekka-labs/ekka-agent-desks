@@ -625,7 +625,7 @@ fn status_for(l: &Layout, pins: &Pins, env: Option<&str>, owners: Owners, server
     let gateway_access_revision = crate::gateway_access::applied(l, owners)
         .ok()
         .flatten()
-        .filter(|r| binding.as_ref().is_some_and(|b| b.installation_id == r.installation_id))
+        .filter(|r| !r.needs_apply && binding.as_ref().is_some_and(|b| b.installation_id == r.installation_id))
         .map(|r| r.revision);
     let organization_profiles = crate::gateway_setup::organization(l, owners);
     let ok = checks.iter().all(|c| c.ok) && bootstrap.ok;

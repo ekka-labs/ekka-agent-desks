@@ -626,14 +626,6 @@ pub fn keep_record(l: &Layout, owners: Owners, r: &SetupRecord) -> Result<()> {
     fsx::write_at(&gateway_dir(l, owners)?, RECORD, &bytes, 0o600, owners.dev).map(|_| ())
 }
 
-fn finish_setup(l: &Layout, owners: Owners, lock: &OwnedFd, setup: &SetupRecord) -> Result<()> {
-    if crate::gateway_access::applied(l, owners)?.is_some_and(|access| access.invalidated_by_setup(setup)) {
-        rustix::fs::unlinkat(lock, crate::gateway_access::RECORD, rustix::fs::AtFlags::empty())
-            .map_err(|e| failed(format!("removing access.json: {e}")))?;
-    }
-    keep_record(l, owners, setup)
-}
-
 /// Whether the gateway was set up for this installation, its Enclave, this release's profiles and the
 /// organization's own, by what the last setup read back: its record (the people it made members, the organization
 /// profiles it loaded); why not when it was not.
@@ -669,7 +661,7 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     let dev = Owner { uid, gid: user.gid };
     // The gateway's own folder and keys are never read here: only the developer's (`ekka`'s) and root's.
     let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway: dev };
-    let lock = lock_gateway(&l, owners)?;
+    let _lock = lock_gateway(&l, owners)?;
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     // Everything about this installation is checked before the authorization is read.
     let ctx = Context::load(&l, owners)?;
@@ -687,13 +679,15 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
             Ok(g) => Box::new(g),
             Err(e) => Box::new(Unavailable(format!("the gateway's admin client: {}", e.reason))),
         };
+    // Before any member changes: Govern's access revision recorded may no longer be what the gateway holds.
+    crate::gateway_access::mark_needs_apply(&l, owners)?;
     let result = setup(
         &ctx,
         input.authorization,
         &mut crate::net::Https,
         gateway.as_mut(),
         &mut || crate::tls::probe(addr, crate::tls::GATEWAY_DNS, &ca).map_err(|e| e.reason),
-        &mut |r| finish_setup(&l, owners, &lock, r),
+        &mut |r| keep_record(&l, owners, r),
         &SystemTime::now,
     );
     if json {
@@ -771,14 +765,15 @@ pub(crate) mod tests {
     }
 
     fn run(r: &Rig, ctx: &Context, govern: &mut FakeGovern, gw: &mut dyn GatewayAdmin) -> SetupResult {
-        let lock = lock_gateway(&r.layout, owners()).unwrap();
+        let _lock = lock_gateway(&r.layout, owners()).unwrap();
+        crate::gateway_access::mark_needs_apply(&r.layout, owners()).unwrap();
         setup(
             ctx,
             auth(),
             govern,
             gw,
             &mut || Ok(()),
-            &mut |rec| finish_setup(&r.layout, owners(), &lock, rec),
+            &mut |rec| keep_record(&r.layout, owners(), rec),
             &SystemTime::now,
         )
     }
@@ -911,11 +906,16 @@ pub(crate) mod tests {
             revision: 9,
             people: both.want.people.clone(),
             applied_at_unix: 1,
+            needs_apply: false,
         };
         let path = r.layout.gateway_setup_dir().join(crate::gateway_access::RECORD);
         std::fs::write(&path, serde_json::to_vec(&access).unwrap()).unwrap();
+        // A setup, even one that changes no member, may change them: the revision is kept, so a stale read is still
+        // refused, and status shows none, so the Enclave applies Govern's access again.
         assert!(run(&r, &both, &mut FakeGovern::passes(1), &mut gw).ok);
-        assert_eq!(crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision, Some(9));
+        let kept = crate::gateway_access::applied(&r.layout, owners()).unwrap().unwrap();
+        assert_eq!((kept.revision, kept.needs_apply), (9, true));
+        assert_eq!(crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision, None);
         let one = Context { want: ctx.want.clone().with_people(vec![PERSON.into()]).unwrap(), ..ctx.clone() };
         let second = run(&r, &one, &mut FakeGovern::passes(1), &mut gw);
         assert_eq!(
@@ -923,7 +923,7 @@ pub(crate) mod tests {
             (State::Done, vec![format!("removed {PERSON_2} from desks")])
         );
         assert_eq!(check(&r.layout, owners()).map(|r| r.people), Ok(vec![PERSON.to_string()]));
-        assert!(!path.exists());
+        assert_eq!(crate::gateway_access::applied(&r.layout, owners()).unwrap().unwrap().revision, 9);
         assert_eq!(crate::status::status_with(&r.layout, &r.pins, None, owners()).gateway_access_revision, None);
         assert!(!gw.members.iter().any(|m| m.subject == PERSON_2), "the revoked person left the workspace");
     }
