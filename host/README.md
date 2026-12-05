@@ -96,8 +96,8 @@ cd /; /usr/bin/rm -rf "$d"'
 On a Linux server, [the server guide](../docs/SERVER.md) has the whole install. In short:
 
 ```sh
-sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host install --env <dev|staging|prod> --org <organization id>
-sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host status --json
+sudo ekka-desk-host install
+sudo ekka-desk-host status --json
 ```
 
 On a Mac:
