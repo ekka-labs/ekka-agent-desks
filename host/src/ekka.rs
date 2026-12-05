@@ -56,8 +56,8 @@ pub struct Verified {
 }
 
 fn is_version(v: &str) -> bool {
-    let parts: Vec<&str> = v.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()))
+    // X.Y.Z, or a release candidate X.Y.Z-rc.N: the one rule for an ekka version (crate::release).
+    crate::release::is_ekka_release_version(v)
 }
 
 /// The version the program reports for `--version` (`ekka X.Y.Z`), run as the developer for at most 10 seconds.
@@ -261,7 +261,10 @@ pub fn fetch_pinned(
     rekor: &dyn RekorSource,
 ) -> Result<(String, Vec<u8>)> {
     if !is_version(&pin.version) {
-        return Err(refused(format!("the pinned ekka version {:?} is not <major>.<minor>.<patch>", pin.version)));
+        return Err(refused(format!(
+            "the pinned ekka version {:?} is not <major>.<minor>.<patch> or <major>.<minor>.<patch>-rc.<n>",
+            pin.version
+        )));
     }
     let program = released(&pin.version, Some(&pin.archive_sha256), release, trust, rekor)?;
     crate::release::check_program_format(&program)

@@ -10,6 +10,9 @@ name: release-host
 # (the .sig and .crt beside it). Each signature is verified the way ekka-desk-host's bootstrap verifies it, before
 # anything is published. The release is made only when all three are ready. The tag must be the version
 # host/Cargo.toml declares. Any error stops the run.
+# A tag host-vX.Y.Z-rc.N (host/Cargo.toml exactly X.Y.Z-rc.N) is a release candidate: built, signed and verified
+# exactly the same way, published as a GitHub pre-release that is never marked Latest. tools/release_tag.py decides
+# which kind a tag is and refuses anything else.
 
 on:
   push:
@@ -54,8 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           v=$(sed -n 's/^version = "\(.*\)"$/\1/p' host/Cargo.toml | head -1)
-          [[ "$TAG" =~ ^host-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag $TAG is not host-vX.Y.Z"; exit 1; }
-          [[ "$TAG" == "host-v$v" ]] || { echo "::error::tag $TAG but host/Cargo.toml says $v"; exit 1; }
+          python3 tools/release_tag.py "$TAG" "$v"
 
       - name: The musl C compiler (ring compiles a little C)
         if: runner.os == 'Linux'
@@ -130,6 +132,19 @@ jobs:
     permissions:
       contents: write   # the GitHub release and its files
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Final release or release candidate (the same check the build ran)
+        id: kind
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' host/Cargo.toml | head -1)
+          python3 tools/release_tag.py "$TAG" "$v"
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           pattern: ekka-desk-host-*
@@ -171,9 +186,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          KIND: ${{ steps.kind.outputs.kind }}
         run: |
           set -euo pipefail
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          # A release candidate is a pre-release and is never marked Latest; a final release is published as before.
+          case "$KIND" in
+            final) candidate=() ;;
+            rc) candidate=(--prerelease --latest=false) ;;
+            *) echo "::error::the release kind '$KIND' is not final or rc; nothing is published"; exit 1 ;;
+          esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag ${candidate[@]+"${candidate[@]}"} \
             --title "ekka-desk-host ${TAG#host-v}" \
             --notes "ekka-desk-host for a Mac with Apple Silicon and for Linux servers (x86_64 and aarch64, static). Each archive has its sha256 file and a signature by this workflow (.sig and .crt). Install it with the command in host/README.md, which checks both." \
             ekka-desk-host-*
