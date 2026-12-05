@@ -13,8 +13,8 @@ import os
 import re
 import sys
 
-FINAL = re.compile(r"host-v(\d+\.\d+\.\d+)")
-RC = re.compile(r"host-v(\d+\.\d+\.\d+-rc\.\d+)")
+FINAL = re.compile(r"host-v([0-9]+\.[0-9]+\.[0-9]+)")   # ASCII digits only, like the Rust rule
+RC = re.compile(r"host-v([0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+)")
 
 
 def kind(tag, cargo_version):

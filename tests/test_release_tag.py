@@ -58,6 +58,7 @@ class ReleaseTag(unittest.TestCase):
             ("v0.2.5", "0.2.5"),                 # not a host tag
             ("host-v0.2", "0.2"),
             ("host-v0.2.6", "0.2.5"),            # disagrees with host/Cargo.toml
+            ("host-v1.2.3-rc.\u0661", "1.2.3-rc.\u0661"),  # a non-ASCII digit
         ]:
             with self.subTest(tag=tag):
                 with self.assertRaises(ValueError):
@@ -107,7 +108,8 @@ class Workflow(unittest.TestCase):
     def test_a_final_release_is_published_exactly_as_before(self):
         code, args = self.published("final")
         self.assertEqual(code, 0)
-        self.assertEqual(args[:5], ["release", "create", "host-v0.2.5", "--repo", "owner/repo"])
+        self.assertEqual(args[:6], ["release", "create", "host-v0.2.5", "--repo", "owner/repo", "--verify-tag"])
+        self.assertIn("ekka-desk-host-0.2.5-x.tar.gz", args)                     # the release's files, as before
         self.assertNotIn("--prerelease", args)
         self.assertFalse([a for a in args if a.startswith("--latest")])
 
