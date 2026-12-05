@@ -265,9 +265,11 @@ On the server, as yourself:
 ekka login
 ekka desk list
 ekka desk logs <desk>
+ekka desk chat <desk>
 ```
 
-You see the desks you are a user of, and nothing else. A desk change, and every job on a desk, is a plan run on the
+`ekka desk chat` talks with the desk's AI: type a message and press Enter; `/end` ends the conversation, and
+`/detach` leaves while the agent keeps working. You see the desks you are a user of, and nothing else. A desk change, and every job on a desk, is a plan run on the
 server's Enclave, so EKKA checks it at the moment it is asked for, records it and signs its receipts.
 
 When you are done on a shared server, sign out: `ekka logout`.
