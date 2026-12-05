@@ -39,13 +39,46 @@ pub fn require_admin(orgs: Option<&serde_json::Value>, org: &str) -> Result<()> 
     }
 }
 
-const GROUP_REMEDY: &str = "remove other members from the docker group, or install with --no-docker-install";
 pub const GROUP_WARNING: &str = "other logins can control Docker on this server, including desks";
 
+/// The docker group, and every account besides the gateway's own user that can use it: named in its member list,
+/// holding it as its primary group, or given it as a supplementary group by NSS. Sorted, each once.
 #[derive(Debug, PartialEq, Eq)]
 struct DockerGroup {
     gid: u32,
-    other_members: bool,
+    others: Vec<String>,
+}
+
+impl DockerGroup {
+    fn other_members(&self) -> bool {
+        !self.others.is_empty()
+    }
+
+    fn add(&mut self, more: impl IntoIterator<Item = String>) {
+        self.others.extend(more);
+        self.others.sort();
+        self.others.dedup();
+    }
+}
+
+/// An account name as the administrator should read it: the name, when it is plain text; never a control character
+/// from the account database on this terminal.
+fn shown_account(name: &str) -> String {
+    if !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_graphic()) {
+        name.to_string()
+    } else {
+        "(an account whose name is not plain text)".to_string()
+    }
+}
+
+/// The refusal before Docker is installed, naming every account that could control it.
+fn group_refusal(others: &[String]) -> String {
+    let names: Vec<String> = others.iter().map(|n| shown_account(n)).collect();
+    format!(
+        "These accounts can control Docker on this server: {}. Remove them from the docker group, or install with \
+         --no-docker-install",
+        names.join(", ")
+    )
 }
 
 fn docker_group(code: Option<i32>, stdout: &[u8], gateway: &str) -> Result<Option<DockerGroup>> {
@@ -57,41 +90,59 @@ fn docker_group(code: Option<i32>, stdout: &[u8], gateway: &str) -> Result<Optio
     let fields: Vec<_> = row.trim_end_matches('\n').split(':').collect();
     let ["docker", _, gid, members] = fields.as_slice() else { return Err(invalid()) };
     let gid = gid.parse().map_err(|_| invalid())?;
-    let other_members = members.split(',').any(|name| !name.is_empty() && name != gateway);
-    Ok(Some(DockerGroup { gid, other_members }))
+    let mut group = DockerGroup { gid, others: Vec::new() };
+    group.add(members.split(',').filter(|name| !name.is_empty() && *name != gateway).map(str::to_string));
+    Ok(Some(group))
 }
 
 fn audit_group() -> Result<Option<DockerGroup>> {
     // getent sees the host's NSS configuration even when this installer is statically linked.
     let out = tool("/usr/bin/getent", &["group", "docker"])?;
-    let gateway = crate::platform::GATEWAY_USER;
-    let Some(mut group) = docker_group(out.status.code(), &out.stdout, gateway)? else { return Ok(None) };
-    if !group.other_members {
-        let passwd = checked("/usr/bin/getent", &["passwd"])?;
-        group.other_members = other_group_holders(group.gid, gateway, &passwd, |users| {
+    audit(
+        out.status.code(),
+        &out.stdout,
+        crate::platform::GATEWAY_USER,
+        || checked("/usr/bin/getent", &["passwd"]),
+        |users| {
             let mut args = vec!["--", "initgroups"];
             args.extend_from_slice(users);
             checked("/usr/bin/getent", &args)
-        })?;
-    }
+        },
+    )
+}
+
+/// The docker group (`getent group docker`'s exit code and row) and every account besides `gateway` that can use it.
+/// Every source is read, even once one names an account, so a refusal names them all.
+fn audit(
+    code: Option<i32>,
+    row: &[u8],
+    gateway: &str,
+    passwd: impl FnOnce() -> Result<String>,
+    supplementary: impl Fn(&[&str]) -> Result<String>,
+) -> Result<Option<DockerGroup>> {
+    let Some(mut group) = docker_group(code, row, gateway)? else { return Ok(None) };
+    group.add(other_group_holders(group.gid, gateway, &passwd()?, supplementary)?);
     Ok(Some(group))
 }
 
+/// Every account besides `gateway` that holds `gid` as its primary group (`passwd`) or as a supplementary group
+/// (`supplementary`, NSS's answer for a batch of accounts).
 fn other_group_holders(
     gid: u32,
     gateway: &str,
     passwd: &str,
     supplementary: impl Fn(&[&str]) -> Result<String>,
-) -> Result<bool> {
+) -> Result<Vec<String>> {
     let unknown = || refused("Cannot verify docker group membership. Check the system account database.");
     let mut users = Vec::new();
+    let mut found = Vec::new();
     for row in passwd.lines() {
         let mut fields = row.split(':');
         let name = fields.next().filter(|s| !s.is_empty()).ok_or_else(unknown)?;
         let primary: u32 = fields.nth(2).and_then(|s| s.parse().ok()).ok_or_else(unknown)?;
         if name != gateway {
             if primary == gid {
-                return Ok(true);
+                found.push(name.to_string());
             }
             users.push(name);
         }
@@ -110,7 +161,7 @@ fn other_group_holders(
             }
             for field in fields {
                 if field.parse::<u32>().map_err(|_| unknown())? == gid {
-                    return Ok(true);
+                    found.push(name.to_string());
                 }
             }
         }
@@ -118,12 +169,14 @@ fn other_group_holders(
             return Err(unknown());
         }
     }
-    Ok(false)
+    found.sort();
+    found.dedup();
+    Ok(found)
 }
 
 fn before_packages(group: Option<DockerGroup>, default_acl: Option<&[u8]>) -> Result<()> {
-    if group.as_ref().is_some_and(|g| g.other_members) {
-        return Err(refused(GROUP_REMEDY));
+    if let Some(g) = group.as_ref().filter(|g| g.other_members()) {
+        return Err(refused(group_refusal(&g.others)));
     }
     SocketAcl::ParentDefault.check(default_acl, group.map(|g| g.gid))
 }
@@ -191,7 +244,7 @@ fn check_access(
         return Err(refused(format!("Unsafe /var/run/docker.sock. {SOCKET_REMEDY}")));
     }
     SocketAcl::LiveAccess.check(access_acl, Some(group.gid))?;
-    Ok(group.other_members.then_some(GROUP_WARNING))
+    Ok(group.other_members().then_some(GROUP_WARNING))
 }
 
 pub fn socket_access(path: &Path) -> Result<Option<&'static str>> {
@@ -648,26 +701,68 @@ mod tests {
         assert_eq!(docker_group(Some(2), b"", gateway).unwrap(), None);
         for row in ["docker:x:88:", "docker:x:88:ekka-gateway"] {
             let g = docker_group(Some(0), row.as_bytes(), gateway).unwrap().unwrap();
-            assert_eq!((g.gid, g.other_members), (88, false));
+            assert_eq!((g.gid, g.other_members()), (88, false));
         }
         assert!(docker_group(Some(1), b"", gateway).is_err());
         assert!(docker_group(Some(0), b"docker:x:invalid:", gateway).is_err());
         let check = |passwd: &str, groups: &str| other_group_holders(88, gateway, passwd, |_| Ok(groups.to_string()));
-        assert!(!check(passwd, "example 99 12").unwrap());
-        assert!(!check(passwd, "example   ").unwrap());
+        assert!(check(passwd, "example 99 12").unwrap().is_empty());
+        assert!(check(passwd, "example   ").unwrap().is_empty());
         let listed = docker_group(Some(0), b"docker:x:88:ekka-gateway,example", gateway).unwrap().unwrap();
         for found in [
-            check(&passwd.replace(":99:", ":88:"), "").unwrap(),
-            listed.other_members,
+            check(&passwd.replace(":99:", ":88:"), "example 88").unwrap(),
+            listed.others,
             check(passwd, "example 99 88").unwrap(),
         ] {
-            let group = || Some(DockerGroup { gid: 88, other_members: found });
-            assert_eq!(before_packages(group(), None).unwrap_err().reason, GROUP_REMEDY);
+            assert_eq!(found, ["example"]);
+            let group = || Some(DockerGroup { gid: 88, others: found.clone() });
+            assert_eq!(
+                before_packages(group(), None).unwrap_err().reason,
+                "These accounts can control Docker on this server: example. Remove them from the docker group, or \
+                 install with --no-docker-install"
+            );
             assert_eq!(check_access(group(), true, 0, 88, 0o660, None).unwrap(), Some(GROUP_WARNING));
         }
         for invalid in ["", "other 99", "example invalid"] {
             assert!(check(passwd, invalid).is_err());
         }
+    }
+
+    /// The refusal names each account that can reach Docker, so the administrator knows whom to remove.
+    #[test]
+    fn the_docker_group_refusal_names_every_listed_account() {
+        let g = docker_group(Some(0), b"docker:x:88:ekka-gateway,alice,bob", "ekka-gateway").unwrap();
+        let why = before_packages(g, None).unwrap_err().reason;
+        assert!(why.contains("alice") && why.contains("bob"), "{why}");
+        assert!(!why.contains("ekka-gateway"), "the gateway's own user is not an offender: {why}");
+    }
+
+    /// Accounts found three ways (listed in the group, holding it as their primary group, given it by NSS as a
+    /// supplementary group) are all named in one refusal, each once, and a name that is not plain text is never
+    /// printed as it is.
+    #[test]
+    fn every_offending_account_is_named_whichever_way_it_holds_the_group() {
+        let gateway = "ekka-gateway";
+        let passwd = "ekka-gateway:x:100:88::/:/bin/false\nalice:x:101:99::/:/bin/sh\nbob:x:102:88::/:/bin/sh\n\
+                      carol:x:103:99::/:/bin/sh\ndave:x:104:99::/:/bin/sh";
+        let supplementary = |users: &[&str]| {
+            assert!(!users.contains(&gateway), "the gateway's own user is never asked about");
+            Ok(users
+                .iter()
+                .map(|u| if *u == "dave" { format!("{u} 99 88") } else { format!("{u} 99") })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        };
+        let g = audit(Some(0), b"docker:x:88:ekka-gateway,alice", gateway, || Ok(passwd.into()), supplementary)
+            .unwrap()
+            .unwrap();
+        assert_eq!(g.others, ["alice", "bob", "dave"], "listed, primary and supplementary, each once");
+        let why = before_packages(Some(g), None).unwrap_err().reason;
+        assert!(why.contains("alice, bob, dave"), "{why}");
+        assert!(!why.contains("carol") && !why.contains("ekka-gateway"), "{why}");
+        let odd = DockerGroup { gid: 88, others: vec!["x\u{1b}[2J".into(), "zed".into()] };
+        let why = before_packages(Some(odd), None).unwrap_err().reason;
+        assert!(!why.contains('\u{1b}') && why.contains("not plain text") && why.contains("zed"), "{why}");
     }
 
     #[test]
@@ -703,7 +798,7 @@ mod tests {
 
     #[test]
     fn docker_socket_requires_a_root_owned_socket_with_only_docker_access() {
-        let group = || Some(DockerGroup { gid: 88, other_members: false });
+        let group = || Some(DockerGroup { gid: 88, others: Vec::new() });
         assert_eq!(check_access(group(), true, 0, 88, 0o660, None).unwrap(), None);
         for (socket, uid, gid, mode) in [
             (true, 0, 88, 0o600),
@@ -746,7 +841,7 @@ mod tests {
 
     #[test]
     fn parent_default_acl_refuses_other_writers_before_packages() {
-        let group = || Some(DockerGroup { gid: 88, other_members: false });
+        let group = || Some(DockerGroup { gid: 88, others: Vec::new() });
         for (tag, id, perms, mask, other, allowed) in [
             (NAMED_USER, 1001, 6, 6, 0, false),
             (NAMED_GROUP, 99, 2, 6, 0, false),
@@ -765,7 +860,7 @@ mod tests {
 
     #[test]
     fn live_acl_restricts_writers_and_requires_effective_docker_group_access() {
-        let group = || Some(DockerGroup { gid: 88, other_members: false });
+        let group = || Some(DockerGroup { gid: 88, others: Vec::new() });
         for (tag, id, perms, owning_group, mask, allowed) in [
             (NAMED_USER, 1001, 6, 6, 6, false),
             (NAMED_GROUP, 99, 2, 6, 6, false),
@@ -810,7 +905,7 @@ mod tests {
         assert_eq!(mode & 0o777, 0o660);
         let access = SocketAcl::LiveAccess.read(&socket).unwrap();
         assert_eq!(access.as_deref(), Some(acl.as_slice()));
-        let group = Some(DockerGroup { gid: 88, other_members: false });
+        let group = Some(DockerGroup { gid: 88, others: Vec::new() });
         assert!(check_access(group, true, 0, 88, mode, access.as_deref()).unwrap_err().reason.contains(SOCKET_REMEDY));
     }
 
