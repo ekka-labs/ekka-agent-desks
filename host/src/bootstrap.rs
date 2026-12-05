@@ -399,11 +399,18 @@ pub fn reconcile(
     for old in &want.retire {
         // Only a profile this host could have imported: never one of the gateway's own, never a rule create manages.
         let removable = |h: &ProviderProfile| h.name == old.name && h.imported() && !h.create_managed();
-        if want.profiles.iter().any(|p| p.name == old.name) || !have.iter().any(removable) {
+        if want.profiles.iter().any(|p| p.name == old.name) {
             continue;
         }
+        let Some(listed) = have.iter().find(|h| removable(h)) else {
+            continue;
+        };
         let users = gateway.providers_using(live(&pass, now)?, &want.workspace, &old.name)?;
         if users.is_empty() {
+            let current = gateway.profiles(live(&pass, now)?)?;
+            if !current.iter().any(|h| removable(h) && h.definition == listed.definition) {
+                continue;
+            }
             gateway.delete_profile(live(&pass, now)?, &old.name)?;
             r.changed.push(format!("removed the {} profile: its file is no longer in {dir}", old.name));
             removed.push(old.name.clone());
@@ -501,6 +508,7 @@ pub(crate) mod tests {
         pub workspaces: Vec<String>,
         pub members: Vec<Member>,
         pub profiles: Vec<ProviderProfile>,
+        pub mark_create_managed_on_usage_check: bool,
         pub fail_add_after: Option<usize>,
         pub adds: usize,
         /// Subjects a removal answers for but leaves in place: a gateway that says yes and does not do it.
@@ -565,6 +573,10 @@ pub(crate) mod tests {
         }
         fn providers_using(&mut self, p: &Pass, _ws: &str, profile: &str) -> Result<Vec<String>, Stop> {
             self.saw(p);
+            if self.mark_create_managed_on_usage_check {
+                let held = self.profiles.iter_mut().find(|p| p.name == profile).unwrap();
+                held.definition["annotations"][MANAGED_BY] = DESK_CREATE.into();
+            }
             Ok(self.providers.iter().filter(|(_, t)| t == profile).map(|(n, _)| n.clone()).collect())
         }
     }
@@ -839,6 +851,18 @@ pub(crate) mod tests {
         assert!(r.organization.is_empty());
         let r = reconcile(&mut govern(), &mut gw, AUD, &want().after(&r.organization), &SystemTime::now).unwrap();
         assert!(r.ready && r.changed.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn retirement_preserves_a_profile_taken_over_by_create() {
+        let org = acme();
+        let mut gw = FakeGateway::default();
+        reconcile(&mut govern(), &mut gw, AUD, &with(&org), &SystemTime::now).unwrap();
+        gw.mark_create_managed_on_usage_check = true;
+        let gone = want().after(&[org[0].record(OrgState::Loaded)]);
+        let r = reconcile(&mut govern(), &mut gw, AUD, &gone, &SystemTime::now).unwrap();
+        assert!(gw.profiles.iter().any(|p| p.name == "acme-push" && p.create_managed()));
+        assert!(r.changed.is_empty(), "{r:?}");
     }
 
     #[test]
