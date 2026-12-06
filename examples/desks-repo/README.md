@@ -31,6 +31,21 @@ team's desks are:
 `team.toml` must never hold a key. `missing = "prompt"` lets a create ask for a key once, at a terminal, with hidden
 input.
 
+## Open a pull request from a desk
+
+A desk opens a pull request through the Git host's REST API, not with `gh pr create`. `gh pr create` uses GitHub's
+GraphQL API, and a rule that let GraphQL write could also merge. The rules here keep GraphQL read only and allow one
+REST write, opening a pull request:
+
+```sh
+gh api repos/<owner>/<repo>/pulls -f title='<title>' -f head=<branch> -f base=main -f body='<text>'
+```
+
+On Bitbucket, `curl -X POST https://api.bitbucket.org/2.0/repositories/<workspace>/<repo>/pullrequests` with the
+pull request as JSON. Nobody can merge from a desk: merging stays a person's step on the Git host. Tell the people
+who use the desks, and put the command in your repository's own instructions for agents (for example its
+`CLAUDE.md`), so an agent on a desk uses it too.
+
 ## Protect your branches before the first push
 
 A push rule cannot tell a force-push or a branch delete from a normal push: to the server they are the same
