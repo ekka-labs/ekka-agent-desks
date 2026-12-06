@@ -1,0 +1,53 @@
+# Your organization's GitHub rule: what EKKA's `github` allows (read, clone, fetch), plus push and opening a
+# pull request. It cannot merge, change settings or delete.
+#
+# Programs:    git and gh, at the exact paths of the `ekka:desk` image. No other program on a desk gets the key.
+# Key:         a fine-grained GitHub token for the repositories your desks work on, with
+#              Contents: read and write, and Pull requests: read and write. Nothing else.
+# api.github.com: every read, and one write: POST /repos/<owner>/<repo>/pulls (open a pull request).
+#              Merging is PUT .../pulls/<n>/merge, settings are PATCH, deleting is DELETE: none is listed, so each
+#              is refused. GraphQL is read only, so open a pull request through the REST API:
+#                gh api repos/<owner>/<repo>/pulls -f title='...' -f head=<branch> -f base=main
+# github.com:  clone and fetch (git-upload-pack) and push (git-receive-pack).
+#
+# A push rule cannot tell a force-push or a branch delete from a normal push. Protect your branches on GitHub
+# before the first push (see ../README.md).
+
+id: github-push
+display_name: GitHub (push)
+description: GitHub read, clone, fetch, push and open a pull request
+category: source_control
+credentials:
+  - name: api_token
+    description: Fine-grained GitHub token (contents and pull requests, read and write)
+    env_vars: [GITHUB_TOKEN, GH_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+endpoints:
+  - host: api.github.com
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow: { method: GET, path: "**" }
+      - allow: { method: HEAD, path: "**" }
+      - allow: { method: OPTIONS, path: "**" }
+      - allow: { method: POST, path: "/repos/*/*/pulls" }
+  - host: api.github.com
+    port: 443
+    path: /graphql
+    protocol: graphql
+    access: read-only
+    enforcement: enforce
+  - host: github.com
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow: { method: GET, path: "**" }
+      - allow: { method: HEAD, path: "**" }
+      - allow: { method: OPTIONS, path: "**" }
+      - allow: { method: POST, path: "/**/git-upload-pack" }
+      - allow: { method: POST, path: "/**/git-receive-pack" }
+binaries: [/usr/bin/git, /usr/bin/gh]

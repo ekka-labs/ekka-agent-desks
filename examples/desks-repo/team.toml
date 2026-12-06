@@ -1,0 +1,63 @@
+# The desks of one team. Copy this folder into your own private Git repository, then edit it.
+# Two kinds of desk: `developer` may push a branch and open a pull request; `review` can only read.
+schema = "ekka.desk/v2"
+project = "acme"
+
+[image]
+ref = "ekka:desk"
+signed_by = "ekka:publisher"
+
+[policy]
+base = "ekka:baseline"
+read = []
+write = []
+
+[resources]
+cpus = 2
+memory_mib = 4096
+max_sessions = 1
+
+[grant]
+scope = "this-desk"
+job_agents = ["desks"]
+
+# Each provider is named after its profile. `missing = "prompt"` lets the create ask once, with hidden
+# input, for a key the server does not keep yet.
+[providers.claude-code]
+profile = "ekka:claude-code"
+credentials = { api_key = "vault:services/anthropic" }
+missing = "prompt"
+
+# EKKA's own GitHub rule: clone and fetch only.
+[providers.github]
+profile = "ekka:github"
+credentials = { api_token = "vault:services/github" }
+missing = "prompt"
+
+# Your organization's rule, from rules/github-push.yaml in this repository: also push and open a pull request.
+# On Bitbucket, use rules/bitbucket-push.yaml and EKKA's `bitbucket` instead, and delete the file you do not use.
+[providers.github-push]
+profile = "repo:rules/github-push.yaml"
+credentials = { api_token = "vault:services/github-push" }
+missing = "prompt"
+
+[desks.developer]
+creators = ["admin@example.com"]
+users = ["admin@example.com", "dev@example.com"]
+providers = ["claude-code", "github-push"]
+repos = [
+  { name = "api", url = "https://github.com/acme/api.git", branch = "main", provider = "github-push" }
+]
+
+[desks.review]
+creators = ["admin@example.com"]
+users = ["admin@example.com", "reviewer@example.com"]
+providers = ["claude-code", "github"]
+repos = [
+  { name = "api", url = "https://github.com/acme/api.git", branch = "main", provider = "github" }
+]
+
+[desks.review.resources]
+cpus = 1
+memory_mib = 2048
+max_sessions = 1
