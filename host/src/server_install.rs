@@ -560,10 +560,32 @@ fn ask_org(orgs: &[Org]) -> Result<String> {
     Ok(choice)
 }
 
-fn stage() -> Result<(tempfile::TempDir, crate::ekka::Verified)> {
-    let parent = Path::new(os::HOST_BINARY).parent().expect("host program directory");
-    let (version, bytes) = install::pinned_ekka()?;
-    stage_bytes(parent, version, &bytes)
+/// The `ekka` this install runs for every EKKA command it makes (sign-in, the organization and Enclave lists,
+/// `desk setup`, the service's `enclave key` and `enclave enroll`), staged root-owned under `parent`. Whether it is a
+/// developer's local build is the third answer.
+///
+/// It is the release this host pins (`pinned`: fetched, hashed and checked against EKKA's signature), unless a dev
+/// `--local-build` names an `ekka`. Then it is that build, and the pinned release is neither fetched nor run: a
+/// rehearsal of an install must run the code that will ship, in the commands that enroll the server and not only in
+/// the Enclave it starts. A local build is refused outside dev before its folder is read (`LocalBuild::load`), its
+/// program passes every check `verify_local` makes before anything runs it, and what is staged is the very bytes
+/// that were hashed, in root's folder, so no later change to the developer's file is ever run. A local build that
+/// does not match its manifest is refused; the pinned release is never a fallback for it.
+fn stage_cli(
+    parent: &Path,
+    local_build: Option<&Path>,
+    env: &str,
+    pinned: impl FnOnce() -> Result<(String, Vec<u8>)>,
+) -> Result<(tempfile::TempDir, crate::ekka::Verified, bool)> {
+    if let Some(dir) = local_build {
+        let local = crate::local_build::LocalBuild::load(dir, env)?;
+        if let Some(program) = &local.ekka {
+            let (checked, bytes) = crate::ekka::verify_local_bytes(Path::new(&program.path), &program.sha256)?;
+            return stage_bytes(parent, checked.version, &bytes).map(|(dir, cli)| (dir, cli, true));
+        }
+    }
+    let (version, bytes) = pinned()?;
+    stage_bytes(parent, version, &bytes).map(|(dir, cli)| (dir, cli, false))
 }
 
 fn stage_bytes(parent: &Path, version: String, bytes: &[u8]) -> Result<(tempfile::TempDir, crate::ekka::Verified)> {
@@ -588,7 +610,16 @@ pub fn install(mut args: install::Args, caller: impl FnOnce() -> Result<Option<o
     if args.local_build.is_some() {
         crate::local_build::only_dev(&args.env)?;
     }
-    let (_stage_dir, cli) = stage()?;
+    let parent = Path::new(os::HOST_BINARY).parent().expect("host program directory");
+    let (_stage_dir, cli, local_cli) = stage_cli(parent, args.local_build.as_deref(), &args.env, install::pinned_ekka)?;
+    if local_cli {
+        println!(
+            "   {}: every ekka command this install runs (sign-in, setup, enrollment) is ekka {} (sha256 {})",
+            crate::local_build::LOUD,
+            cli.version,
+            cli.sha256
+        );
+    }
     let home = match &person {
         Some(u) => u.home.clone(),
         None => session_cleanup::begin(&l, &args.env)?,
@@ -917,6 +948,97 @@ mod tests {
         assert_eq!(std::fs::metadata(&cli.path).unwrap().permissions().mode() & 0o777, 0o755);
         drop(dir);
         assert!(!cli.path.exists());
+    }
+
+    /// A dev rehearsal must run the code that will ship. With `--local-build` naming an `ekka`, every EKKA command
+    /// install makes runs that build, and the pinned release is never fetched or run. Before this, only the Enclave
+    /// daemon ran the local build: sign-in, `desk setup` and the service's enrollment ran the pinned release, so a
+    /// fix on the runner's main branch to any of them was never exercised by a rehearsal.
+    #[test]
+    fn a_local_build_s_ekka_runs_every_ekka_command_and_the_pinned_release_is_not_used() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dev = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dev.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let build = dev.path().canonicalize().unwrap();
+        let local = build.join("ekka");
+        std::fs::write(&local, "#!/bin/sh\necho 'ekka 9.9.9' # the local build\n").unwrap();
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sha = crate::util::sha256_hex(&std::fs::read(&local).unwrap());
+        let manifest = |sha: &str| {
+            let m = serde_json::json!({"ekka": {"path": local.to_str().unwrap(), "sha256": sha}});
+            std::fs::write(build.join(crate::local_build::MANIFEST), m.to_string()).unwrap();
+        };
+        manifest(&sha);
+        let staging = tempfile::tempdir().unwrap();
+        let never = || -> Result<(String, Vec<u8>)> { panic!("the pinned release was fetched with a local build") };
+
+        // The local build's own bytes are what is staged and run: the admin's commands and the service's alike.
+        let (dir, cli, is_local) = stage_cli(staging.path(), Some(&build), "dev", never).unwrap();
+        assert!(is_local);
+        assert_eq!(std::fs::read(&cli.path).unwrap(), std::fs::read(&local).unwrap());
+        assert_eq!((cli.version.as_str(), cli.sha256.as_str()), ("9.9.9", sha.as_str()));
+        assert!(cli.path.starts_with(staging.path()), "staged under root's folder, never run from the developer's");
+        for (who, cmd) in [
+            ("the admin", admin_command(&cli.path, Path::new("/home/admin"), "dev", None)),
+            (
+                "the service",
+                service_setup::service_command(
+                    &cli.path,
+                    Path::new("/var/lib/ekka-desk-host/enclave"),
+                    "dev",
+                    crate::apply::tests::me(),
+                    service_setup::ServiceOp::Enroll,
+                ),
+            ),
+        ] {
+            let argv: Vec<_> = std::iter::once(cmd.get_program()).chain(cmd.get_args()).collect();
+            assert!(argv.iter().any(|a| *a == cli.path.as_os_str()), "{who} does not run the local build: {argv:?}");
+        }
+        drop(dir);
+
+        // Bytes that are not the manifest's are refused: nothing is staged, and the pinned release is not a fallback.
+        manifest(&"0".repeat(64));
+        let e = stage_cli(staging.path(), Some(&build), "dev", never).unwrap_err();
+        assert!(e.reason.contains("not the local build manifest's"), "{e}");
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+        manifest(&sha);
+
+        // Outside dev a local build is refused before anything is read, fetched or staged.
+        for env in ["prod", "staging"] {
+            let e = stage_cli(staging.path(), Some(&build), env, never).unwrap_err();
+            assert_eq!(e.kind, crate::error::Kind::Refused);
+            assert!(e.reason.contains("--local-build is for --env dev only"), "{e}");
+        }
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+    }
+
+    /// Without a local build, and for a local build that replaces only other parts, install runs the pinned,
+    /// signed release, exactly as before.
+    #[test]
+    fn without_a_local_ekka_every_ekka_command_runs_the_pinned_release() {
+        let staging = tempfile::tempdir().unwrap();
+        let mut fetched = 0;
+        let (_dir, cli, is_local) = stage_cli(staging.path(), None, "prod", || {
+            fetched += 1;
+            Ok(("1.2.3".into(), b"the signed release".to_vec()))
+        })
+        .unwrap();
+        assert_eq!((fetched, is_local), (1, false));
+        assert_eq!(std::fs::read(&cli.path).unwrap(), b"the signed release");
+        assert_eq!(cli.version, "1.2.3");
+
+        // A dev local build of the adapter alone leaves `ekka` the pinned release.
+        let build = tempfile::tempdir().unwrap();
+        let m = serde_json::json!({"ekka_backend": {"path": "/opt/build/ekka-backend", "sha256": "a".repeat(64)}});
+        std::fs::write(build.path().join(crate::local_build::MANIFEST), m.to_string()).unwrap();
+        let mut fetched = 0;
+        let (_dir, cli, is_local) = stage_cli(staging.path(), Some(build.path()), "dev", || {
+            fetched += 1;
+            Ok(("1.2.3".into(), b"the signed release".to_vec()))
+        })
+        .unwrap();
+        assert_eq!((fetched, is_local), (1, false));
+        assert_eq!(std::fs::read(&cli.path).unwrap(), b"the signed release");
     }
 
     #[test]

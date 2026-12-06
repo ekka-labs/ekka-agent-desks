@@ -61,7 +61,8 @@ person on the server has it. You do not install `ekka` first. It never runs a pr
 first, not even to ask its version: it downloads the `ekka` release this `ekka-desk-host` release pins from get.ekka.ai,
 and installs it only when the archive matches the pin, EKKA's release manifest and EKKA's signature for exactly that
 version. A newer `ekka` comes with a newer `ekka-desk-host` release. A local build (`--env dev --local-build <dir>`) is
-checked by sha256 against `local-build.json` instead.
+checked by sha256 against `local-build.json` instead, and its `ekka` then runs every `ekka` command the install makes
+(sign-in, setup and enrollment as well as the Enclave).
 
 ## 5. Install
 

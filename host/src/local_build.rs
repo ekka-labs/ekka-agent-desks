@@ -10,6 +10,9 @@
 //!   "desk_image":   { "image_id": "sha256:<64 hex>" } }
 //! ```
 //!
+//! A local `ekka` is the `ekka` of the whole install on a server: sign-in, `desk setup` and the service's enrollment
+//! run it as well as the Enclave (`server_install::stage_cli`), and the pinned release is not fetched.
+//!
 //! Only the release proof changes. `ekka` keeps every check made before it is run (its real path, every folder
 //! above it root's or the developer's, writable by nobody else, no link, no access control list); only the Sigstore
 //! release check becomes "its sha256 is the manifest's". The adapter is read by root one folder at a time from `/`
