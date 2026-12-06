@@ -342,21 +342,77 @@ fn code_of(body: &[u8]) -> String {
         .to_string()
 }
 
-#[derive(Deserialize)]
-struct TokenAnswer {
-    access_token: String,
-    token_type: String,
-    expires_in: u64,
-    #[serde(default)]
-    ekka_people: Option<Vec<String>>,
-    #[serde(default)]
-    ekka_access_revision: Option<u64>,
+/// The pass and what Govern says beside it, or the one rule the answer broke. A rule is said by the field's name
+/// and what is wrong with it, never by a value: the answer holds a pass.
+///
+/// Govern's desk-pass answers, by what they are for:
+///
+/// - a SETUP authorization: `ekka_people` (who its setup makes members, possibly nobody) and NO
+///   `ekka_access_revision`. A setup is not an access revision, so it is never an access to apply: `None`.
+/// - a MEMBER RECONCILE authorization: `ekka_people` and `ekka_access_revision` together: `Some`.
+/// - any other pass: neither.
+///
+/// So people may come without a revision, and a revision never comes without its people. Whatever is there must be
+/// well formed: each a person's subject, at most `bootstrap::MAX_PEOPLE`, a revision in Govern's range.
+fn read_answer(body: &[u8]) -> std::result::Result<(String, u64, Option<Grant>), String> {
+    let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| "it is not a JSON object")?;
+    let a = v.as_object().ok_or("it is not a JSON object")?;
+    let token = a.get("access_token").and_then(|t| t.as_str()).ok_or("access_token is missing or is not text")?;
+    if token.is_empty() {
+        return Err("access_token is empty".into());
+    }
+    if token.len() > 16 * 1024 {
+        return Err("access_token is longer than 16 KiB".into());
+    }
+    if !token.bytes().all(|b| (b'!'..=b'~').contains(&b)) {
+        return Err("access_token has a character that is not printable ASCII".into());
+    }
+    if !a.get("token_type").and_then(|t| t.as_str()).is_some_and(|t| t.eq_ignore_ascii_case("Bearer")) {
+        return Err("token_type is not Bearer".into());
+    }
+    let expires_in = a
+        .get("expires_in")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("expires_in is missing or is not a whole number of seconds")?;
+    if expires_in < 1 {
+        return Err("expires_in is less than 1 second".into());
+    }
+    let people = match a.get("ekka_people").filter(|p| !p.is_null()) {
+        None => None,
+        Some(p) => {
+            let list: Vec<String> = p
+                .as_array()
+                .and_then(|l| l.iter().map(|e| e.as_str().map(str::to_owned)).collect())
+                .ok_or("ekka_people is not a list of text")?;
+            if list.len() > bootstrap::MAX_PEOPLE {
+                return Err(format!("ekka_people has more than {} people", bootstrap::MAX_PEOPLE));
+            }
+            if !list.iter().all(|p| bootstrap::is_person_subject(p)) {
+                return Err("ekka_people has an entry that is not a person's subject".into());
+            }
+            Some(list)
+        }
+    };
+    let grant = match (people, a.get("ekka_access_revision").filter(|r| !r.is_null())) {
+        (_, None) => None,
+        (None, Some(_)) => return Err("ekka_access_revision is there without ekka_people".into()),
+        (Some(people), Some(r)) => {
+            let revision = r.as_u64().ok_or("ekka_access_revision is not a whole number")?;
+            if !(1..=crate::gateway_access::MAX_REVISION).contains(&revision) {
+                return Err(format!(
+                    "ekka_access_revision is not between 1 and {}",
+                    crate::gateway_access::MAX_REVISION
+                ));
+            }
+            Some(Grant { people, revision })
+        }
+    };
+    Ok((token.to_owned(), expires_in, grant))
 }
 
 /// Govern's answer as a pass, or why there is none. The pass ends `expires_in` (at most 120 s) after `sent_at`.
-/// With it, for a member reconcile, the people and revision it names. Either both are there
-/// and well formed (each a person's subject, at most `bootstrap::MAX_PEOPLE`, a revision in Govern's range), or
-/// neither: an answer naming only one, or a malformed one, is not a token answer.
+/// With it, for a member reconcile only, the people and revision it names (`read_answer`). An answer that breaks a
+/// rule is not a token answer, and the refusal names the rule.
 pub fn answer_from(status: u16, body: &[u8], sent_at: SystemTime) -> std::result::Result<(Pass, Option<Grant>), Stop> {
     // Only a refusal's body is read for its code: an answer holding a pass is read once, into the pass.
     let code = if status == 200 { String::new() } else { code_of(body) };
@@ -393,29 +449,10 @@ pub fn answer_from(status: u16, body: &[u8], sent_at: SystemTime) -> std::result
         }
         s => return Err(Stop::Failed(format!("Govern answered {s} ({code}); nothing was changed"))),
     }
-    let bad = || Stop::Failed("Govern's answer is not a token answer; nothing was changed".into());
-    let a: TokenAnswer = serde_json::from_slice(body).map_err(|_| bad())?;
-    let well_formed = !a.access_token.is_empty()
-        && a.access_token.len() <= 16 * 1024
-        && a.access_token.bytes().all(|b| (b'!'..=b'~').contains(&b))
-        && a.token_type.eq_ignore_ascii_case("Bearer")
-        && a.expires_in >= 1;
-    if !well_formed {
-        return Err(bad());
-    }
-    let grant = match (a.ekka_people, a.ekka_access_revision) {
-        (None, None) => None,
-        (Some(people), Some(revision))
-            if (1..=crate::gateway_access::MAX_REVISION).contains(&revision)
-                && people.len() <= bootstrap::MAX_PEOPLE
-                && people.iter().all(|p| bootstrap::is_person_subject(p)) =>
-        {
-            Some(Grant { people, revision })
-        }
-        _ => return Err(bad()),
-    };
-    let lifetime = a.expires_in.min(PASS_SECONDS);
-    Ok((Pass::new(a.access_token, sent_at + Duration::from_secs(lifetime)), grant))
+    let (token, expires_in, grant) = read_answer(body)
+        .map_err(|rule| Stop::Failed(format!("Govern's answer is not a token answer: {rule}; nothing was changed")))?;
+    let lifetime = expires_in.min(PASS_SECONDS);
+    Ok((Pass::new(token, sent_at + Duration::from_secs(lifetime)), grant))
 }
 
 impl SetupPass for GovernExchange<'_> {
@@ -1117,13 +1154,7 @@ pub(crate) mod tests {
             (200, r#"{"access_token":"","token_type":"Bearer","expires_in":120}"#, State::Failed, "not a token answer"),
             (200, r#"{"access_token":"x","token_type":"DPoP","expires_in":120}"#, State::Failed, "not a token answer"),
             (200, r#"{"access_token":"x","token_type":"Bearer"}"#, State::Failed, "not a token answer"),
-            // A member reconcile's people and revision come together, well formed, or not at all.
-            (
-                200,
-                r#"{"access_token":"x","token_type":"Bearer","expires_in":120,"ekka_people":[]}"#,
-                State::Failed,
-                "not a token answer",
-            ),
+            // A revision never comes without the people it is the revision of.
             (
                 200,
                 r#"{"access_token":"x","token_type":"Bearer","expires_in":120,"ekka_access_revision":3}"#,
@@ -1158,9 +1189,134 @@ pub(crate) mod tests {
             SystemTime::UNIX_EPOCH,
         )
         .unwrap();
-        assert_eq!(grant, None, "a setup pass names no people");
+        assert_eq!(grant, None, "a pass that names no people and no revision");
         assert!(p.expired(SystemTime::UNIX_EPOCH + Duration::from_secs(111)));
         assert!(!p.expired(SystemTime::UNIX_EPOCH + Duration::from_secs(100)));
+    }
+
+    /// Govern's setup pass answer names the people its setup makes members (`ekka_people`) and no access revision:
+    /// that is Govern's contract for a setup authorization, and has been since before `gateway-access` existed. The
+    /// two bodies here are what Govern's own token endpoint serialized for a gateway with nobody granted and with
+    /// one person, key for key, with only the pass replaced by another of the same shape and length. Reading
+    /// "people without a revision" as "not a token answer" refused every setup on a server.
+    #[test]
+    fn governs_real_setup_pass_answer_is_a_token_answer() {
+        let pass = format!("{}.{}.{}", "a".repeat(100), "b".repeat(633), "c".repeat(85));
+        assert_eq!(pass.len(), 820);
+        let nobody = format!(
+            r#"{{"access_token":"{pass}","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":120,"scope":"workspace:read workspace:write provider:read provider:write","ekka_people":[]}}"#
+        );
+        let one = format!(
+            r#"{{"access_token":"{pass}","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":120,"scope":"workspace:read workspace:write provider:read provider:write","ekka_people":["{PERSON}"]}}"#
+        );
+        for body in [&nobody, &one] {
+            let (p, grant) = answer_from(200, body.as_bytes(), SystemTime::UNIX_EPOCH)
+                .unwrap_or_else(|e| panic!("Govern's own setup answer was refused: {e:?}"));
+            // A setup pass names no access revision, so it is never an access to apply: `gateway-access` gets none.
+            assert_eq!(grant, None);
+            assert!(!p.expired(SystemTime::UNIX_EPOCH + Duration::from_secs(100)));
+        }
+        // And setup runs to the end on it.
+        let (r, ctx) = installed();
+        let mut gw = FakeGateway::default();
+        let res = run(&r, &ctx, &mut FakeGovern::answering(200, &nobody), &mut gw);
+        assert_eq!((res.state, res.exit_code()), (State::Done, 0), "{res:?}");
+
+        // A member reconcile's answer is still people and revision together, and is still the only access to apply.
+        let reconcile = format!(
+            r#"{{"access_token":"{pass}","token_type":"Bearer","expires_in":60,"scope":"workspace:read workspace:write","ekka_people":["{PERSON}"],"ekka_access_revision":7}}"#
+        );
+        let (_, grant) = answer_from(200, reconcile.as_bytes(), SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(grant, Some(Grant { people: vec![PERSON.into()], revision: 7 }));
+    }
+
+    /// A refused answer says which rule it broke, and never repeats the pass or anything else Govern sent.
+    #[test]
+    fn a_refused_token_answer_names_the_rule_it_broke_and_never_the_pass() {
+        const SECRET: &str = "SECRETPASSVALUE";
+        let said = |body: &str| match answer_from(200, body.as_bytes(), SystemTime::UNIX_EPOCH) {
+            Err(Stop::Failed(why)) => why,
+            other => panic!("{body}: {other:?}"),
+        };
+        let many = (0..=bootstrap::MAX_PEOPLE).map(|_| format!("\"{PERSON}\"")).collect::<Vec<_>>().join(",");
+        for (body, rule) in [
+            ("not json".to_string(), "it is not a JSON object"),
+            (format!(r#"["{SECRET}"]"#), "it is not a JSON object"),
+            (r#"{"token_type":"Bearer","expires_in":120}"#.to_string(), "access_token is missing or is not text"),
+            (
+                r#"{"access_token":7,"token_type":"Bearer","expires_in":120}"#.to_string(),
+                "access_token is missing or is not text",
+            ),
+            (r#"{"access_token":"","token_type":"Bearer","expires_in":120}"#.to_string(), "access_token is empty"),
+            (
+                format!(r#"{{"access_token":"{}","token_type":"Bearer","expires_in":120}}"#, "x".repeat(16 * 1024 + 1)),
+                "access_token is longer than 16 KiB",
+            ),
+            (
+                format!(r#"{{"access_token":"{SECRET} with a space","token_type":"Bearer","expires_in":120}}"#),
+                "access_token has a character that is not printable ASCII",
+            ),
+            (format!(r#"{{"access_token":"{SECRET}","expires_in":120}}"#), "token_type is not Bearer"),
+            (
+                format!(r#"{{"access_token":"{SECRET}","token_type":"DPoP","expires_in":120}}"#),
+                "token_type is not Bearer",
+            ),
+            (
+                format!(r#"{{"access_token":"{SECRET}","token_type":"Bearer"}}"#),
+                "expires_in is missing or is not a whole number of seconds",
+            ),
+            (
+                format!(r#"{{"access_token":"{SECRET}","token_type":"Bearer","expires_in":"120"}}"#),
+                "expires_in is missing or is not a whole number of seconds",
+            ),
+            (
+                format!(r#"{{"access_token":"{SECRET}","token_type":"Bearer","expires_in":0}}"#),
+                "expires_in is less than 1 second",
+            ),
+            (
+                format!(
+                    r#"{{"access_token":"{SECRET}","token_type":"Bearer","expires_in":120,"ekka_people":"{PERSON}"}}"#
+                ),
+                "ekka_people is not a list of text",
+            ),
+            (
+                format!(
+                    r#"{{"access_token":"{SECRET}","token_type":"Bearer","expires_in":120,"ekka_people":["node/{SECRET}"]}}"#
+                ),
+                "ekka_people has an entry that is not a person's subject",
+            ),
+            (
+                format!(
+                    r#"{{"access_token":"{SECRET}","token_type":"Bearer","expires_in":120,"ekka_people":[{many}]}}"#
+                ),
+                "ekka_people has more than 1000 people",
+            ),
+            (
+                format!(
+                    r#"{{"access_token":"{SECRET}","token_type":"Bearer","expires_in":120,"ekka_access_revision":3}}"#
+                ),
+                "ekka_access_revision is there without ekka_people",
+            ),
+            (
+                format!(
+                    r#"{{"access_token":"{SECRET}","token_type":"Bearer","expires_in":120,"ekka_people":[],"ekka_access_revision":0}}"#
+                ),
+                "ekka_access_revision is not between 1 and",
+            ),
+            (
+                format!(
+                    r#"{{"access_token":"{SECRET}","token_type":"Bearer","expires_in":120,"ekka_people":[],"ekka_access_revision":"3"}}"#
+                ),
+                "ekka_access_revision is not a whole number",
+            ),
+        ] {
+            let why = said(&body);
+            assert!(why.starts_with("Govern's answer is not a token answer: "), "{why}");
+            assert!(why.contains(rule), "wanted {rule:?} in {why:?}");
+            assert!(why.ends_with("; nothing was changed"), "{why}");
+            assert!(!why.contains(SECRET) && !why.contains("xxxx") && !why.contains(PERSON), "{why}");
+            assert!(why.len() < 200, "{why}");
+        }
     }
 
     #[test]

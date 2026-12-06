@@ -696,6 +696,17 @@ mod tests {
             (grants(&[(2, &[B])]), input(&ctx, 2, &[A]), "not the people Govern's pass names"),
             (grants(&[(3, &[A])]), input(&ctx, 2, &[A]), "revision 3, not revision 2"),
             (FakeGovern::passes(1), input(&ctx, 2, &[A]), "not a member-reconcile authorization"),
+            // A setup pass names people and no revision: it is a token answer, and never an access to apply.
+            (
+                FakeGovern::answering(
+                    200,
+                    &format!(
+                        r#"{{"access_token":"a-setup-pass","token_type":"Bearer","expires_in":120,"ekka_people":["{A}"]}}"#
+                    ),
+                ),
+                input(&ctx, 2, &[A]),
+                "not a member-reconcile authorization",
+            ),
         ] {
             let mut govern = govern;
             let mut gw = set_up(&ctx);
