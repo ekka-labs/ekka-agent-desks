@@ -74,7 +74,8 @@ keeps in Git. Do this before install, so install loads your rules on its first r
    file (`team.toml`) with a `developer` desk that may push and a `review` desk that only reads, and a push rule for
    GitHub and one for Bitbucket (`rules/`). Copy the folder into a private Git repository of your organization.
 2. **Keep the rule for your Git host,** delete the other, and edit `team.toml`: your project's name, your people and
-   your repositories. Section 7 explains every field.
+   your repositories. In this release, also remove the `npm-registries` provider
+   ([Not in this release](#not-in-this-release)). Section 7 explains every field.
 3. **Check and commit.** `ekka desk create -f team.toml --all --check` reads the file on your own
    computer and sends nothing. Commit and push.
 4. **Put your rule files on the server.** After you place `ekka-desk-host` (section 3) and before you install, copy
@@ -409,6 +410,11 @@ Keep each rule in the same repository as the desk file, at `rules/<name>.yaml`, 
 
 Plainly, these are not part of this release on a Linux server:
 
+- **The `npm-registries` provider in the starter desk file.** With this release the create stops at it
+  (`PROVIDER_TOKEN_BODY_INVALID`) and makes no desk that lists it. Until the next release, remove the
+  `[providers.npm-registries]` table from `team.toml`, and `"npm-registries"` from each desk's `providers`, before
+  you run the create. If a create already stopped there, remove them and run the same command again: it keeps the
+  keys you typed and makes the desks.
 - **Talking with a desk (`ekka desk chat`).** It is refused on a server: a conversation needs a door this setup does
   not open. Start work on a desk with `ekka plan run`.
 - **Reading the receipts or the answer of a run EKKA placed for you.** `ekka receipts show <run>` works for a run you
