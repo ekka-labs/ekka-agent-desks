@@ -692,7 +692,12 @@ pub fn install(mut args: install::Args, caller: impl FnOnce() -> Result<Option<o
             || admin.json(&["enclave", "list", "--json"]),
             || {
                 admin.verify(&tenant.org)?;
-                let answer = setup_once(&admin, &input, &key_path)?;
+                // The administrator's setup may change the gateway's members and cannot open the service's run
+                // folder: root holds the follower's lock and marks its record for them, until setup has ended.
+                let service = crate::gateway_setup::hold_for_admin_setup(&l, owners)?;
+                let answer = setup_once(&admin, &input, &key_path);
+                drop(service);
+                let answer = answer?;
                 if matches!(&answer, Answer::Answered(v) if !v["enroll"].is_null()) {
                     return Ok(answer);
                 }

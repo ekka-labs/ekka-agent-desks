@@ -707,6 +707,68 @@ pub fn check(l: &Layout, owners: Owners) -> std::result::Result<SetupRecord, Str
 }
 
 /// The command: as the developer, never root.
+/// What `gateway-setup` holds before it reads the authorization.
+struct Prepared {
+    _lock: OwnedFd,
+    ctx: Context,
+    /// An administrator's own setup folder on a server (`--enclave-id`): where the record goes, for root to collect.
+    output_dir: Option<OwnedFd>,
+}
+
+/// The lock and the installation's facts, before the authorization is read.
+///
+/// WHO RUNS THIS DECIDES WHICH FOLDER IT HOLDS. A Mac's developer, and a server's service, hold their own setup
+/// folder (`gateway_dir`: the run folder on a server), as the access follower does. An administrator on a server
+/// (`node`: `ekka desk setup` ran as the person who ran the install) is not the service: the run folder is the
+/// service user's alone, and opening it stopped every such setup with "Permission denied" before it began. The
+/// administrator holds their own setup folder, the one root made for them, and never opens the service's. Root
+/// holds the service's for them (`hold_for_admin_setup`).
+fn prepare(l: &Layout, owners: Owners, node: Option<&str>) -> Result<Prepared> {
+    if node.is_none() {
+        let lock = lock_gateway(l, owners)?;
+        return Ok(Prepared { _lock: lock, ctx: Context::load_for(l, owners, true, None)?, output_dir: None });
+    }
+    let uid = owners.dev.uid;
+    let machine = fsx::open_trusted_dir(&l.ekka_dev(), &l.top, owners.root.uid, None)?;
+    let name = crate::service_setup::workspace(uid);
+    let open = || {
+        fsx::private_dir(&machine, &name, &l.ekka_dev().join(&name), uid)?
+            .ok_or_else(|| refused("The installer has not prepared the admin setup folder."))
+    };
+    // A lock is held by the open folder, so the lock and the folder the record is written through are opened apart.
+    let lock = open()?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| failed(format!("locking the admin setup folder: {e}")))?;
+    let ctx = Context::load_for(l, owners, true, node)?;
+    Ok(Prepared { _lock: lock, ctx, output_dir: Some(open()?) })
+}
+
+/// The access record is marked before any member changes. An administrator on a server cannot write the service's
+/// record; root marked it before it ran their setup (`hold_for_admin_setup`).
+fn mark_before_members_change(l: &Layout, owners: Owners, admin: bool) -> Result<()> {
+    if admin {
+        return Ok(());
+    }
+    crate::gateway_access::mark_needs_apply(l, owners)
+}
+
+/// Root's part of an administrator's gateway setup on a server, done before root runs their `ekka desk setup`.
+///
+/// The setup changes the gateway's members, and two things guard that against the Enclave's access follower
+/// (`gateway-access`): one of them runs at a time, by a lock on the service's run folder, and the access record is
+/// marked as needing an apply before any member changes. Both live in the service's run folder, the service user's
+/// alone, which the administrator cannot open and must never be let into. So root, who runs the administrator's
+/// setup, takes the lock and makes the mark for it, and holds the lock until that setup has ended. `owners.dev` is
+/// the service's user here. `None` when the run folder is not made yet: there is no record to guard and no follower.
+pub(crate) fn hold_for_admin_setup(l: &Layout, owners: Owners) -> Result<Option<OwnedFd>> {
+    if !l.gateway_setup_dir().is_dir() {
+        return Ok(None);
+    }
+    let lock = lock_gateway(l, owners)?;
+    crate::gateway_access::mark_needs_apply(l, owners)?;
+    Ok(Some(lock))
+}
+
 pub fn command(args: &[String]) -> Result<ExitCode> {
     let (json, node) = parse_args(args, cfg!(target_os = "linux"))?;
     let uid = rustix::process::getuid().as_raw();
@@ -718,20 +780,9 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     let dev = Owner { uid, gid: user.gid };
     // The gateway's own folder and keys are never read here: only the developer's (`ekka`'s) and root's.
     let owners = Owners { root: Owner { uid: 0, gid: 0 }, dev, gateway: dev };
-    let _lock = lock_gateway(&l, owners)?;
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     // Everything about this installation is checked before the authorization is read.
-    let ctx = Context::load_for(&l, owners, true, node)?;
-    let output_dir = if node.is_some() {
-        let machine = fsx::open_trusted_dir(&l.ekka_dev(), &l.top, owners.root.uid, None)?;
-        let name = crate::service_setup::workspace(uid);
-        Some(
-            fsx::private_dir(&machine, &name, &l.ekka_dev().join(&name), uid)?
-                .ok_or_else(|| refused("The installer has not prepared the admin setup folder."))?,
-        )
-    } else {
-        None
-    };
+    let Prepared { _lock, ctx, output_dir } = prepare(&l, owners, node)?;
     let input = read_input(std::env::vars_os(), &mut std::io::stdin().lock(), terminal)?;
     let want = ctx.want.clone().with_people(input.people).map_err(|s| match s {
         Stop::Failed(why) | Stop::Pending(why) | Stop::Refused(why) => refused(why),
@@ -747,7 +798,7 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
             Err(e) => Box::new(Unavailable(format!("the gateway's admin client: {}", e.reason))),
         };
     // Before any member changes: Govern's access revision recorded may no longer be what the gateway holds.
-    crate::gateway_access::mark_needs_apply(&l, owners)?;
+    mark_before_members_change(&l, owners, output_dir.is_some())?;
     let result = setup(
         &ctx,
         input.authorization,
@@ -1239,6 +1290,95 @@ pub(crate) mod tests {
         let status_args = vec!["--json".into(), "--public".into()];
         assert!(crate::public_status_args(&status_args, true));
         assert!(!crate::public_status_args(&status_args, false));
+    }
+
+    /// On a server `ekka desk setup` runs as the administrator who ran the install, never as the service. The
+    /// service's run folder is the service user's alone (mode 700), so the administrator's `gateway-setup` cannot
+    /// open it: on a real server it stopped at once with "opening /var/lib/ekka-desk-host/run: Permission denied",
+    /// before it read the authorization. The folder is modelled here by closing it to its own owner.
+    #[test]
+    fn an_administrators_setup_on_a_server_never_opens_the_services_run_folder() {
+        use crate::service_setup as service;
+        use std::os::unix::fs::PermissionsExt as _;
+        let (r, legacy) = installed();
+        let l = &r.layout;
+        let own = owners();
+        let machine = fsx::open_trusted_dir(&l.ekka_dev(), &l.top, own.root.uid, None).unwrap();
+        let node = adapter::read_enclave_values(&adapter::enclave_env_path(l, "prod")).unwrap().unwrap().node_id;
+        let b = &legacy.binding;
+        let settings = serde_json::json!({"installation_id":b.installation_id,"node_id":node,"tenant_id":b.org,"tier":b.env,"gateway_id":legacy.gateway_id});
+        service::write_json(&machine, service::SETTINGS, &settings, 0o644, own.root).unwrap();
+        let work = service::Workspace::open(&machine, l, own.dev).unwrap();
+        // An access record the service keeps, which a setup must leave marked for another apply.
+        let access = crate::gateway_access::Record {
+            schema: crate::gateway_access::RECORD_SCHEMA.into(),
+            gateway_id: legacy.gateway_id.clone(),
+            installation_id: b.installation_id.clone(),
+            revision: 9,
+            people: vec![],
+            applied_at_unix: 1,
+            needs_apply: false,
+        };
+        let run = l.gateway_setup_dir();
+        std::fs::write(run.join(crate::gateway_access::RECORD), serde_json::to_vec(&access).unwrap()).unwrap();
+
+        // Root, before it runs the administrator's setup: the service's folder is held and its record marked.
+        let held = hold_for_admin_setup(l, own).unwrap().expect("the service's run folder is there");
+        let kept = crate::gateway_access::applied(l, own).unwrap().unwrap();
+        assert_eq!((kept.revision, kept.needs_apply), (9, true));
+        let second = gateway_dir(l, own).unwrap();
+        assert_eq!(
+            rustix::fs::flock(&second, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+            Err(rustix::io::Errno::WOULDBLOCK),
+            "the access follower waits while the administrator sets the gateway up"
+        );
+
+        // The administrator: the service's folder is not theirs to open.
+        let closed = |mode| std::fs::set_permissions(&run, std::fs::Permissions::from_mode(mode)).unwrap();
+        closed(0o000);
+        let admin = prepare(l, own, Some(&node));
+        let service_run = prepare(l, own, None);
+        let marked = mark_before_members_change(l, own, true);
+        let unmarked = mark_before_members_change(l, own, false);
+        closed(0o700);
+        let admin = admin.unwrap_or_else(|e| panic!("the administrator's setup opened the service's run folder: {e}"));
+        assert_eq!(admin.ctx.want.digest(), legacy.want.digest());
+        // Its record goes to its own folder, for root to collect, and that folder is what it holds.
+        write_record(
+            admin.output_dir.as_ref().unwrap(),
+            own.dev,
+            &SetupRecord {
+                schema: RECORD_SCHEMA.into(),
+                gateway_id: legacy.gateway_id.clone(),
+                installation_id: b.installation_id.clone(),
+                desired_sha256: legacy.want.digest(),
+                ready: true,
+                people: vec![],
+                organization_profiles: vec![],
+                changed: vec![],
+                problems: vec![],
+                finished_at_unix: 1,
+            },
+        )
+        .unwrap();
+        assert!(work.path.join(RECORD).exists());
+        let again =
+            fsx::private_dir(&machine, &service::workspace(own.dev.uid), &work.path, own.dev.uid).unwrap().unwrap();
+        assert_eq!(
+            rustix::fs::flock(&again, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+            Err(rustix::io::Errno::WOULDBLOCK),
+            "two setups by one administrator still run one at a time"
+        );
+        marked.expect("the administrator leaves the mark to root, who made it");
+        // The service's own setup, and a Mac's, still hold and mark the run folder: closed, they stop.
+        assert!(service_run.is_err_and(|e| e.reason.contains("opening")));
+        assert!(unmarked.is_err());
+        drop(held);
+
+        // No run folder yet (an install that has not made it): nothing to hold, nothing refused.
+        std::fs::remove_file(run.join(crate::gateway_access::RECORD)).unwrap();
+        std::fs::remove_dir_all(&run).unwrap();
+        assert!(hold_for_admin_setup(l, own).unwrap().is_none());
     }
 
     #[test]
