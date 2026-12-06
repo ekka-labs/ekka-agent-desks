@@ -64,7 +64,38 @@ version. A newer `ekka` comes with a newer `ekka-desk-host` release. A local bui
 checked by sha256 against `local-build.json` instead, and its `ekka` then runs every `ekka` command the install makes
 (sign-in, setup and enrollment as well as the Enclave).
 
-## 5. Install
+## 5. Customize your desks
+
+**Why:** what your desks are, who uses them and what they may reach is yours to decide, in files your organization
+keeps in Git. Do this before install, so install loads your rules on its first run.
+
+1. **Copy the starter.** [`examples/desks-repo/`](../examples/desks-repo/README.md) is a small desks repository: a desk
+   file (`team.toml`) with a `developer` desk that may push and a `review` desk that only reads, and a push rule for
+   GitHub and one for Bitbucket (`rules/`). Copy the folder into a private Git repository of your organization.
+2. **Keep the rule for your Git host,** delete the other, and edit `team.toml`: your project's name, your people and
+   your repositories. Section 8 explains every field.
+3. **Check and commit.** `ekka desk create -f team.toml <kind> --name <name> --check` reads the file on your own
+   computer and sends nothing. Commit and push.
+4. **Put your rule files on the server.** After you place `ekka-desk-host` (section 3) and before you install, copy
+   each `rules/<name>.yaml` you kept into `/etc/ekka-desk-host/profiles/`, from a checkout of your repository on the
+   server:
+
+   ```sh
+   sudo install -d -m 0755 /etc/ekka-desk-host/profiles
+   sudo install -m 0644 rules/github-push.yaml /etc/ekka-desk-host/profiles/
+   ```
+
+   Install reads and checks every file there before it changes anything, and its setup step loads each one into the
+   gateway. A create later compares your repository's file with the server's, byte for byte. The rules for these files
+   are in [Your organization's own connection profiles](#your-organizations-own-connection-profiles).
+
+**Protect your branches on your Git host before the first push.** A push rule cannot tell a force-push or a branch
+delete from a normal push: to the server they are the same request. So set those limits where they can be checked,
+on GitHub or Bitbucket: protect `main` and your release branches (no force-push, no delete, changes only through a
+pull request with a review), and give the push key the smallest scope your Git host has, for only the repositories
+the desks work on.
+
+## 6. Install
 
 **Why:** one command sets up the whole server, and running it again changes only what differs.
 
@@ -104,7 +135,7 @@ step 7. Install then exits with status 3, naming the first check that waits. Run
 A server's Enclave, gateway and `desks` agent are production class. EKKA sends production work only to production
 Enclaves, and development work only to development ones.
 
-## 6. Check it
+## 7. Check it
 
 Install links `ekka-desk-host` onto root's `PATH` (`/usr/local/sbin/ekka-desk-host`), so from now on:
 
@@ -140,7 +171,7 @@ sudo gpasswd -d <login> docker
 A session that is already open keeps the group until that person signs out of the server. Run `sudo ekka-desk-host
 status` again after they do.
 
-## 7. Write a desk file
+## 8. Write a desk file
 
 **Why:** a desk is made from a file your organization keeps in Git. The file says, for each kind of desk, which image
 it runs, how big it is, which keys it may use and which repositories it works on.
@@ -232,7 +263,7 @@ do yet as **Next steps**, after the desk is made.
 | `[grant]` `scope` | yes | `"this-desk"` | the desks agent may run jobs on this desk only |
 | `[grant]` `job_agents` | yes | must include `"desks"` | lets the `desks` agent run jobs on the desk; any other agent is not granted |
 | `[providers.<name>]` `profile` | yes, for each provider | `"ekka:<name>"` for a profile EKKA ships (`claude-code`, `codex`, `github`, `bitbucket`, `npm-registries`), or `"repo:rules/<name>.yaml"` for your organization's own profile (below) | attaches the provider; checks a `repo:rules/` file against the server's |
-| `[providers.<name>]` `credentials` | yes, for each provider | a table of `<credential> = "vault:services/<name>"` (lowercase letters, digits and `-`), or `{}` for a provider that takes no key | names the key kept in the Enclave's vault (step 4 of section 9); a create reuses a kept key and refuses one the vault does not hold unless `missing = "prompt"` |
+| `[providers.<name>]` `credentials` | yes, for each provider | a table of `<credential> = "vault:services/<name>"` (lowercase letters, digits and `-`), or `{}` for a provider that takes no key | names the key kept in the Enclave's vault (step 4 of section 10); a create reuses a kept key and refuses one the vault does not hold unless `missing = "prompt"` |
 | `[providers.<name>]` `missing` | no | `"prompt"` | at a terminal, a create asks once for a key the vault does not hold, and keeps it |
 | `[desks.<kind>]` | at least one kind | the kind's name: 1 to 41 lowercase letters, digits and hyphens, starting with a letter | you choose the kind when you create a desk |
 | `creators` | yes | EKKA sign-in emails | does not check it: anyone who may run the create can make this kind |
@@ -251,7 +282,7 @@ under its profile's own name. A provider with another name cannot get its first 
 example, `developer` above cannot have both `github` and `github-push`.
 
 **The file must not hold a key.** Anything shaped like a key, or a URL with a user or password in it, is refused, also
-in a comment. Keys go into the gateway with `ekka desk connect` (section 9), never into the file.
+in a comment. Keys go into the gateway with `ekka desk connect` (section 10), never into the file.
 
 ### Your organization's own profiles: `repo:rules/<name>.yaml`
 
@@ -264,9 +295,9 @@ in a comment. Keys go into the gateway with `ekka desk connect` (section 9), nev
    `rules/`, even when the desk file is in a subfolder. The desk file must be in a Git checkout for this to work.
 2. **It must be the server's file, byte for byte.** `ekka` compares the SHA-256 of `rules/<name>.yaml` with the SHA-256
    of `/etc/ekka-desk-host/profiles/<name>.yaml` on the server. One changed byte, such as a different line ending, is
-   refused. The easy way is to install the server's file from the same checkout (section 9, step 1).
+   refused. The easy way is to install the server's file from the same checkout (section 10, step 1).
 3. **The server must have loaded it.** Put the file in `/etc/ekka-desk-host/profiles/` and run
-   `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 5) first. `<name>` may not be a name EKKA ships, such as `github`.
+   `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 6) first. `<name>` may not be a name EKKA ships, such as `github`.
 
 `rules/<name>.yaml` must be a plain file in plain folders (a link is refused), at most 64 KiB.
 
@@ -297,14 +328,14 @@ The refusals you will meet most:
 | `DESK_POLICY_ADDITIONS_UNSUPPORTED` | Leave `policy.read` and `policy.write` empty |
 | `DESK_JOB_AGENTS_UNSUPPORTED` | Put `"desks"` in `grant.job_agents` |
 | `DESK_RULE_UNREADABLE` | The desk file is in no Git checkout, or `rules/<name>.yaml` is missing, a link, or too large |
-| `DESK_PROFILE_NOT_LOADED` | Copy the profile to `/etc/ekka-desk-host/profiles/<name>.yaml` and run `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 5) |
+| `DESK_PROFILE_NOT_LOADED` | Copy the profile to `/etc/ekka-desk-host/profiles/<name>.yaml` and run `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 6) |
 | `DESK_PROFILE_DIFFERS` | The repository's file and the server's file are not the same bytes. The message gives both SHA-256 values |
 | `DESK_PROFILE_SHIPPED` | Your rule file has the name of a profile EKKA ships. Use `ekka:<name>`, or rename your file |
 | `DESK_PROVIDER_NOT_FROM_PROFILE` | A provider of that name exists but was made from another profile. Name the provider after its profile |
 | `DESK_IMAGE_UNRESOLVED` | `ekka:desk` means this server's installed image. Create on the server |
-| `DESK_FILE_UNREADABLE` | The file is a link or a folder, or the user running `ekka` cannot read it (section 8) |
+| `DESK_FILE_UNREADABLE` | The file is a link or a folder, or the user running `ekka` cannot read it (section 9) |
 
-## 8. Put the desk file on the server
+## 9. Put the desk file on the server
 
 **Why:** the desk file is read on the server, by the Enclave's service user `ekka`. That user cannot read your home
 folder, and it should not hold a key that can change your repository.
@@ -349,7 +380,7 @@ read. This example uses `/var/lib/acme-desks`. Run these commands from a folder 
 The desk file is now `/var/lib/acme-desks/repo/desks.toml`, and its `rules/` folder is
 `/var/lib/acme-desks/repo/rules/`. Always give `ekka desk create -f` this absolute path.
 
-## 9. Make desks and give people access
+## 10. Make desks and give people access
 
 **Why:** connecting keys and making desks change what the server's desks can do, so EKKA runs each one as a governed
 plan on the server's Enclave, checked and recorded.
@@ -360,7 +391,7 @@ server's Enclave user, `ekka`, in the Enclave's own EKKA home. Run as yourself, 
 connecting keys as yourself comes in a later release.
 
 So you sign in once in the Enclave's home, as an owner or administrator of the organization, do the steps below, and
-sign out. Install signed you out of that home at its end (section 5, step 8), so you sign in again here. Do not stay
+sign out. Install signed you out of that home at its end (section 6, step 8), so you sign in again here. Do not stay
 signed in: while you are, the Enclave's user acts as you.
 
 Define this short helper in your shell. Use the same value for `EKKA_ENV` that you gave install's `--env`:
@@ -383,7 +414,7 @@ server's own certificate authority for the gateway.
    ```sh
    sudo install -d -m 0755 /etc/ekka-desk-host/profiles
    sudo install -m 0644 /var/lib/acme-desks/repo/rules/github-push.yaml /etc/ekka-desk-host/profiles/
-   sudo ekka-desk-host install --env prod --org <organization id> --admin-email <your address>   # as in section 5
+   sudo ekka-desk-host install --env prod --org <organization id> --admin-email <your address>   # as in section 6
    sudo ekka-desk-host status
    ```
 
@@ -440,7 +471,7 @@ server's own certificate authority for the gateway.
    `missing = "prompt"`, or with nobody at the terminal, a missing key refuses the create before anything is written
    (`DESK_KEYS_MISSING`), naming every missing key.
 
-   A provider must be named after its profile (section 7). A key must be one line of printable characters, at most
+   A provider must be named after its profile (section 8). A key must be one line of printable characters, at most
    8 KB.
 
 5. **Check the grant again.** If `show` says the grant needs an update, run `update`:
@@ -506,7 +537,7 @@ server's own certificate authority for the gateway.
    members the people you granted, and signs you out of the Enclave's home at its end, whatever happens:
 
    ```sh
-   sudo ekka-desk-host install --env prod --org <organization id> --admin-email <your address>   # as in section 5
+   sudo ekka-desk-host install --env prod --org <organization id> --admin-email <your address>   # as in section 6
    sudo ekka-desk-host status
    ```
 
@@ -518,9 +549,9 @@ server's own certificate authority for the gateway.
     enclave_ekka logout
     ```
 
-From now on, each person uses the desks as themselves (section 10).
+From now on, each person uses the desks as themselves (section 11).
 
-## 10. Use the desks as yourself
+## 11. Use the desks as yourself
 
 **Why:** each person signs in with their own EKKA account. Nobody needs `sudo` or the Enclave's files to read desks.
 
@@ -536,7 +567,7 @@ ekka desk access remove colleague@example.com                                   
 The `--desk` list replaces the person's earlier list, so name the desks they already have too. Granting the same list
 again changes nothing. The list decides where the person may run jobs; reading desks covers every desk on this server.
 
-The server follows on its next `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 5): the gateway's members become exactly the Enclave, the
+The server follows on its next `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 6): the gateway's members become exactly the Enclave, the
 backend adapter and the people granted. A person removed in EKKA gets no new desk pass from EKKA at once, before the
 server runs again. The person who runs the install is granted each time it runs.
 
@@ -559,7 +590,7 @@ with the grant and the server's install as the way in.
 When you are done on a shared server, sign out: `ekka logout`. A session left in your home on the server stays
 signed in until it expires.
 
-## 11. Remove it
+## 12. Remove it
 
 ```sh
 sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host uninstall            # stops and removes services and programs
@@ -585,7 +616,7 @@ a rule that may push to your Git host.
    sudo install -m 0644 acme-push.yaml /etc/ekka-desk-host/profiles/
    ```
 
-2. Run `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 5) again. It reads and checks every file before it changes anything. If one is not
+2. Run `sudo ekka-desk-host install --env prod --org <organization id>` (the same options as in section 6) again. It reads and checks every file before it changes anything. If one is not
    right, it names the file and why, and changes nothing. Otherwise it lists each profile in the desks' limits beside
    the shipped ones, and its setup step (`ekka desk setup`, which install runs) imports each into the gateway. Setup
    imports only what install listed: a file added later waits, and setup says to run install.
@@ -629,7 +660,7 @@ Plainly, these are not part of this release on a Linux server:
 
 - **Connecting keys and making desks as yourself.** `ekka desk connect` puts a key in the gateway, and `ekka desk
   create -f` makes a desk from a desk file. In this release both run only as the server's Enclave user, in the
-  Enclave's home ([section 9](#9-make-desks-and-give-people-access)). A later release lets an owner or administrator
+  Enclave's home ([section 10](#10-make-desks-and-give-people-access)). A later release lets an owner or administrator
   run them as themselves.
 - **Parts of a desk file a create does not apply yet.** It does not clone `repos`, run `ready` commands, check
   `creators`, use `registry_credential`, or add to the policy (`policy.read` and

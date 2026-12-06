@@ -1,0 +1,47 @@
+# Your organization's Bitbucket Cloud rule: what EKKA's `bitbucket` allows (read, clone, fetch), plus push and
+# opening a pull request. It cannot merge, change settings or delete.
+#
+# Programs:    git and curl, at the exact paths of the `ekka:desk` image. No other program on a desk gets the key.
+# Key:         a Bitbucket scoped API token with repository read and write and pull request read and write
+#              (read:repository:bitbucket, write:repository:bitbucket, read:pullrequest:bitbucket,
+#              write:pullrequest:bitbucket), on an account used only by the agents. Nothing else.
+# api.bitbucket.org: every read, and one write: POST /2.0/repositories/<workspace>/<repo>/pullrequests
+#              (open a pull request). Merging is POST .../pullrequests/<id>/merge and deleting is DELETE: neither is
+#              listed, so each is refused. Open a pull request with curl:
+#                curl -X POST https://api.bitbucket.org/2.0/repositories/<workspace>/<repo>/pullrequests ...
+# bitbucket.org: clone and fetch (git-upload-pack) and push (git-receive-pack).
+#
+# A push rule cannot tell a force-push or a branch delete from a normal push. Set branch restrictions on Bitbucket
+# before the first push (see ../README.md).
+
+id: bitbucket-push
+display_name: Bitbucket (push)
+description: Bitbucket Cloud read, clone, fetch, push and open a pull request
+category: source_control
+credentials:
+  - name: api_token
+    description: Bitbucket scoped API token (repository and pull request, read and write)
+    env_vars: [BITBUCKET_TOKEN]
+    required: true
+    auth_style: basic
+endpoints:
+  - host: api.bitbucket.org
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow: { method: GET, path: "**" }
+      - allow: { method: HEAD, path: "**" }
+      - allow: { method: OPTIONS, path: "**" }
+      - allow: { method: POST, path: "/2.0/repositories/*/*/pullrequests" }
+  - host: bitbucket.org
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow: { method: GET, path: "**" }
+      - allow: { method: HEAD, path: "**" }
+      - allow: { method: OPTIONS, path: "**" }
+      - allow: { method: POST, path: "/**/git-upload-pack" }
+      - allow: { method: POST, path: "/**/git-receive-pack" }
+binaries: [/usr/bin/git, /usr/bin/curl]

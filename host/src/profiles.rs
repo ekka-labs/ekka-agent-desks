@@ -648,6 +648,65 @@ pub(crate) mod tests {
         }
     }
 
+    /// The starter rules in `examples/desks-repo/rules` are read and checked exactly as a server reads an
+    /// organization's files, so the example can never stop loading. Each is also held to what the starter promises:
+    /// it reads, clones, fetches, pushes and opens a pull request, and nothing else; exact programs; one credential.
+    #[test]
+    fn every_example_rule_loads_on_a_server_and_allows_only_what_the_starter_says() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/desks-repo/rules");
+        let mut seen = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                continue;
+            }
+            let name = path.file_stem().unwrap().to_str().unwrap().to_string();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.len() as u64 <= MAX_FILE, "{name}");
+            assert!(is_name(&name) && !is_builtin(&name), "{name}: a name a server takes, and not a shipped one");
+            let definition = from_yaml(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let hosts = check(&name, &definition).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(hosts.len(), 2, "{name}: the API host and the Git host");
+            assert_eq!(
+                definition["credentials"].as_array().unwrap().len(),
+                1,
+                "{name}: one key, so a create can ask for it"
+            );
+            for b in definition["binaries"].as_array().unwrap() {
+                let b = b["path"].as_str().unwrap();
+                assert!(b.starts_with('/') && !b.contains('*'), "{name}: {b} is not one exact program");
+            }
+            // Every write a rule allows, by method and path. Nothing but POST, and only these three.
+            let mut writes = Vec::new();
+            for e in definition["endpoints"].as_array().unwrap() {
+                if e["protocol"] == "graphql" {
+                    assert_eq!(e["access"], "NETWORK_ACCESS_PRESET_READ_ONLY", "{name}: GraphQL stays read only");
+                    continue;
+                }
+                assert!(e.get("access").is_none(), "{name}: a REST endpoint lists its rules");
+                assert!(e["denyRules"].as_array().is_none_or(Vec::is_empty), "{name}");
+                for r in e["rules"].as_array().unwrap() {
+                    let (method, path) = (r["allow"]["method"].as_str().unwrap(), r["allow"]["path"].as_str().unwrap());
+                    match method {
+                        "GET" | "HEAD" | "OPTIONS" => {}
+                        "POST" => writes.push(path.to_string()),
+                        other => panic!("{name}: {other} {path} is not something the starter allows"),
+                    }
+                }
+            }
+            writes.sort();
+            let pull_request = writes.iter().filter(|w| w.ends_with("/pulls") || w.ends_with("/pullrequests")).count();
+            assert_eq!(pull_request, 1, "{name}: opening a pull request, once: {writes:?}");
+            assert!(writes.contains(&"/**/git-receive-pack".to_string()), "{name}: push");
+            assert!(writes.contains(&"/**/git-upload-pack".to_string()), "{name}: clone and fetch");
+            assert_eq!(writes.len(), 3, "{name}: no other write: {writes:?}");
+            assert!(!writes.iter().any(|w| w.contains("merge") || w.ends_with("**")), "{name}: {writes:?}");
+            seen.push(name);
+        }
+        seen.sort();
+        assert_eq!(seen, ["bitbucket-push", "github-push"]);
+    }
+
     #[test]
     fn a_field_this_server_does_not_read_is_refused_by_its_place() {
         let base = "id: x\ndisplay_name: X\nendpoints:\n  - host: a.example.com\n    enforcement: enforce\n";
