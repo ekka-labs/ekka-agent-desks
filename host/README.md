@@ -169,6 +169,11 @@ Every check made before a program runs stays; only the release's signature is re
 adapter itself before it changes anything. `status` and `doctor` print `LOCAL BUILD, NOT A SIGNED RELEASE (dev only)`
 for each replaced part, and root keeps a `local-build.json` marker beside the records.
 
+On a server, a local build's `ekka` is the `ekka` for every command the install runs, not only the Enclave it
+starts: sign-in, the organization and Enclave lists, `ekka desk setup`, and the service's `enclave key` and
+`enclave enroll`. The pinned release is not fetched or run then, so a rehearsal exercises the build under test from
+the first command. Root stages the bytes it hashed in its own folder and runs those.
+
 The identity profile is `deploy/macos/identity-profile.sample.json` in shape. It holds the organization, and,
 once the gateway is registered, Govern's answer to that registration. The security boundary of a developer's Mac is in
 [Security and data](../docs/SECURITY.md#a-developers-mac).

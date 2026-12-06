@@ -212,6 +212,12 @@ fn checked(program: &Path) -> Result<(PathBuf, Vec<u8>)> {
 /// A developer's local build of `ekka` (`--local-build`, dev only): every check `verify` makes before it runs the
 /// program, and then, in place of EKKA's signed release, its sha256 must be the manifest's. Only then is it run.
 pub fn verify_local(program: &Path, sha256: &str) -> Result<Verified> {
+    verify_local_bytes(program, sha256).map(|(verified, _)| verified)
+}
+
+/// `verify_local`, with the very bytes that were hashed: what a caller stages is then exactly what was checked,
+/// never a second read of a file a developer can still write.
+pub fn verify_local_bytes(program: &Path, sha256: &str) -> Result<(Verified, Vec<u8>)> {
     let (real, installed) = checked(program)?;
     let have = sha256_hex(&installed);
     if have != sha256 {
@@ -221,7 +227,7 @@ pub fn verify_local(program: &Path, sha256: &str) -> Result<Verified> {
         )));
     }
     let version = version_of(&real, &installed)?;
-    Ok(Verified { path: real, version, sha256: have })
+    Ok((Verified { path: real, version, sha256: have }, installed))
 }
 
 /// `program` is EKKA's runner release for the version it reports, byte for byte (module doc). Returns its real path.
