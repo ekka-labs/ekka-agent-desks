@@ -126,7 +126,30 @@ fn redemption(output: &Output, claim: &Value) -> Result<Redemption> {
     if output.status.code() == Some(2) && why == "Govern refused the service enrollment." {
         return Ok(Redemption::Refresh);
     }
-    Err(failed("The Enclave could not confirm enrollment. The claim is saved for the next install."))
+    Err(failed(format!(
+        "The Enclave could not confirm enrollment. {} The claim is saved for the next install.",
+        enclave_said(&why, output.status.code())
+    )))
+}
+
+/// What the Enclave said when it did not enroll, for the person reading install's last line: its own words, without
+/// anything a terminal would act on, and short. `ekka enclave enroll` answers a failure with one fixed sentence that
+/// names no secret, so the words are safe to show; the cap and the filter are for a line that is not one of those.
+fn enclave_said(why: &str, code: Option<i32>) -> String {
+    const MOST: usize = 300;
+    let plain: String = why.chars().filter(|c| !c.is_control()).collect();
+    let plain = plain.trim();
+    if plain.is_empty() {
+        return match code {
+            Some(code) => format!("It said nothing (exit code {code})."),
+            None => "It said nothing, and was stopped by a signal.".into(),
+        };
+    }
+    let mut shown: String = plain.chars().take(MOST).collect();
+    if plain.chars().count() > MOST {
+        shown.push_str("...");
+    }
+    format!("It said: {shown}")
 }
 
 pub fn write_json(dir: &OwnedFd, name: &str, value: &Value, mode: u32, owner: Owner) -> Result<()> {
@@ -440,6 +463,56 @@ mod tests {
         .is_err());
         assert!(
             redemption(&response(0, r#"{"claimed":true,"enclave_id":"other","tenant_id":"org"}"#, ""), &claim).is_err()
+        );
+    }
+
+    /// A failed enrollment says what the Enclave said. The fixed sentence alone hid the real first error on a
+    /// server: "The service home already holds another Enclave."
+    #[test]
+    fn a_failed_enrollment_shows_the_enclave_s_own_words() {
+        use std::os::unix::process::ExitStatusExt;
+        let response = |code, why: &[u8]| Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: why.to_vec(),
+        };
+        let claim = json!({"enclave_id":"node","tenant_id":"org","expires_at":"2000-01-01T00:00:00Z"});
+        let said = |code, why: &[u8]| redemption(&response(code, why), &claim).unwrap_err();
+
+        // Its words, without ekka's tier banner, and the claim is still said to be kept.
+        let e = said(
+            2,
+            b"\n  DEV   a sandbox: data here is disposable\n\nThe service home already holds another Enclave.\n",
+        );
+        assert_eq!(e.kind, crate::error::Kind::Failed);
+        assert_eq!(
+            e.reason,
+            "The Enclave could not confirm enrollment. It said: The service home already holds another Enclave. \
+             The claim is saved for the next install."
+        );
+        // Any exit code but the one refusal that asks for a fresh claim.
+        assert!(said(1, b"Cannot lock the service home.").reason.contains("It said: Cannot lock the service home."));
+        assert!(said(2, b"Cannot confirm the service enrollment (CONTROL_PLANE_REQUEST_FAILED).")
+            .reason
+            .contains("It said: Cannot confirm the service enrollment (CONTROL_PLANE_REQUEST_FAILED)."));
+
+        // Nothing said: the exit code is what there is.
+        assert_eq!(
+            said(7, b"").reason,
+            "The Enclave could not confirm enrollment. It said nothing (exit code 7). The claim is saved for the next \
+             install."
+        );
+        // Bounded, and nothing a terminal would act on: no control character, no escape sequence.
+        let mut long = b"\x1b[31mred\x1b[0m\x07 ".to_vec();
+        long.extend(std::iter::repeat_n(b'x', 5000));
+        let e = said(2, &long);
+        assert!(e.reason.len() < 500, "{}", e.reason.len());
+        assert!(!e.reason.chars().any(char::is_control), "{:?}", e.reason);
+        assert!(e.reason.ends_with("The claim is saved for the next install."));
+        // The one refusal that permits a fresh claim is still exactly that.
+        assert_eq!(
+            redemption(&response(2, b"Govern refused the service enrollment.\n"), &claim).unwrap(),
+            Redemption::Refresh
         );
     }
 
