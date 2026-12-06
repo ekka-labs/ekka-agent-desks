@@ -41,10 +41,15 @@ profile = "repo:rules/github-push.yaml"
 credentials = { api_token = "vault:services/github-push" }
 missing = "prompt"
 
+# The public npm registry, read only. It takes no key.
+[providers.npm-registries]
+profile = "ekka:npm-registries"
+credentials = {}
+
 [desks.developer]
 creators = ["admin@example.com"]
 users = ["admin@example.com", "dev@example.com"]
-providers = ["claude-code", "github-push"]
+providers = ["claude-code", "github-push", "npm-registries"]
 repos = [
   { name = "api", url = "https://github.com/acme/api.git", branch = "main", provider = "github-push" }
 ]
@@ -52,7 +57,7 @@ repos = [
 [desks.review]
 creators = ["admin@example.com"]
 users = ["admin@example.com", "reviewer@example.com"]
-providers = ["claude-code", "github"]
+providers = ["claude-code", "github", "npm-registries"]
 repos = [
   { name = "api", url = "https://github.com/acme/api.git", branch = "main", provider = "github" }
 ]

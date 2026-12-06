@@ -67,6 +67,15 @@ class ExampleDesksRepo(unittest.TestCase):
         self.assertIn("github", desks["review"]["providers"])
         self.assertFalse([p for p in desks["review"]["providers"] if p.endswith("-push")])
 
+    def test_the_starter_says_how_a_desk_opens_a_pull_request(self):
+        with open(os.path.join(REPO, "README.md")) as h:
+            readme = h.read()
+        self.assertIn("gh api repos/<owner>/<repo>/pulls", readme)
+        self.assertIn("not with `gh pr create`", readme)
+        for kind, d in self.file["desks"].items():
+            self.assertIn("npm-registries", d["providers"], f"{kind}: a Node project needs the npm registry")
+        self.assertEqual(self.file["providers"]["npm-registries"]["credentials"], {}, "it takes no key")
+
     def test_no_file_holds_an_address_outside_the_example_domains(self):
         for folder, _, files in os.walk(REPO):
             for name in files:
