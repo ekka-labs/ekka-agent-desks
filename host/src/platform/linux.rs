@@ -111,8 +111,9 @@ impl Layout {
     pub fn run_dir(&self) -> PathBuf {
         self.d().join("run")
     }
-    /// Where `gateway-setup` keeps its record: it runs as `ekka` (from `ekka desk setup`), which cannot write the
-    /// gateway's own folder, so its record is in `ekka`'s run folder.
+    /// Where the gateway setup's record and the access follower's are kept: `ekka`'s run folder, since `ekka` cannot
+    /// write the gateway's own. An administrator's `gateway-setup` (from `ekka desk setup`, as the person who ran the
+    /// install) cannot open it and does not: it writes its record to its own setup folder, and root collects it.
     pub fn gateway_setup_dir(&self) -> PathBuf {
         self.run_dir()
     }
