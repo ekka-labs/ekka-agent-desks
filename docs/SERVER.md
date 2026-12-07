@@ -331,6 +331,8 @@ taken out of `users` loses access to that kind's desks. No install and no servic
 
 ## 9. Use the desks as yourself
 
+On host 0.2.8, these steps let you run a job and check its status. The answer text stays in the Enclave.
+
 Your administrator gives you an SSH address, the EKKA organization, and a desk name. The examples below use
 `alex@desks.example.com` and a desk named `developer`. Substitute your own values.
 
@@ -380,20 +382,8 @@ When you finish using a shared server, run `ekka logout`.
 
 ## 10. Remove it
 
-For decommissioning, see [Remove the server’s desks](OPERATIONS.md#remove-the-servers-desks).
-
-<details>
-<summary>Uninstall commands and what they remove</summary>
-
-```sh
-sudo ekka-desk-host uninstall            # stops and removes services and programs
-sudo ekka-desk-host uninstall --purge    # also every desk, the data and the service users
-```
-
-Without `--purge`, the Enclave, its keys, the gateway's state and every desk stay in `/var/lib/ekka-desk-host`, so a
-later install picks them up again.
-
-</details>
+For decommissioning, follow [Remove the server’s desks](OPERATIONS.md#remove-the-servers-desks).
+That page explains which command preserves the desks and which permanently deletes them.
 
 ## Your organization's own connection profiles
 

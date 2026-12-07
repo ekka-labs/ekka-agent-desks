@@ -9,7 +9,8 @@ every desk starts from. Desks run on [NVIDIA OpenShell](https://github.com/NVIDI
 
 ## Start here
 
-- **I have a desk.** SSH into the server, sign in with your EKKA account, and run a first job on your assigned desk.
+- **I have a desk.** SSH into the server, sign in with your EKKA account, and check the outcome of your first job.
+  Host 0.2.8 shows the run status; the answer text stays in the Enclave.
   [Use your desk](docs/SERVER.md#9-use-the-desks-as-yourself)
 - **I am setting up a server.** Install the host, create one desk, and give a teammate access.
   [Set up a server for your team](docs/SERVER.md)

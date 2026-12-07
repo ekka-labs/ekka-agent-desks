@@ -81,7 +81,7 @@ ekka plan run ekka.example.desk.ask.codeDesk.v1 --input question="..."     # the
 ```
 
 - **Prompts are versioned.** A plan names a prompt and its version (`desk-ask` and its version, in `ekka/plans/ask.json`). EKKA keeps the text; a version never changes. If the text the Enclave receives differs from its SHA-256, the job does not start.
-- **Grants say what an agent may touch.** Install creates one agent for desk work, the *desks agent*, with its grants: jobs on the first desk, read access to the backend adapter, and desk changes within the server's limits. Remove a grant, and what it allowed stops. Read grants with `ekka gate grant list`.
+- **Grants say what an agent may touch.** Install creates one agent for desk work, the *desks agent*, with grants for desk administration. The administrator creates the first desk from the team file and reviews the access changes in the preview. Remove a grant, and what it allowed stops. Read grants with `ekka gate grant list`.
 - **Decisions wait for a person.** A plan can stop and ask a person to decide before it continues. See them with `ekka decide list`, answer with `ekka decide answer`.
 - **Records are tamper-evident.** They are signed and chained, so any later change would show. Read one with `ekka receipts show <run>`; check the whole record with `ekka receipts verify`.
 
