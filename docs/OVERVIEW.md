@@ -7,9 +7,11 @@ everything else.
 
 ## Start here
 
-1. [Install a server](SERVER.md). Prepare the machine, install, check it, and use the desks as yourself.
-2. [Set up repositories](SET-UP-YOUR-DESK.md). What the example setup plan does on a desk.
-3. [Ask your code](ASK-YOUR-CODE.md). What the example ask plan does, and what it keeps.
+- [Set up a server](SERVER.md) if you administer the host and the EKKA organization.
+- [Use your assigned desk](SERVER.md#9-use-the-desks-as-yourself) if you have a server login and want to run a first job.
+
+The [repository setup template](SET-UP-YOUR-DESK.md) and [repository question template](ASK-YOUR-CODE.md)
+are additional examples for plan authors.
 
 What this release does not do yet is listed in [Not in this release](SERVER.md#not-in-this-release).
 

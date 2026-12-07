@@ -29,8 +29,7 @@ to use a resource.
 
 ## Scope and data handling
 
-Repository copies live on your server. The model provider receives the code context the agent sends. EKKA receives
-plan inputs and execution records, never your code or your keys. Read [security and data handling](docs/SECURITY.md)
+Repository copies live on your server. The model provider receives the code context the agent sends. EKKA receives plan inputs, including the question you type, and execution records. Keep source code and credentials out of the question. Read [security and data handling](docs/SECURITY.md)
 before using private code.
 
 ## Documentation

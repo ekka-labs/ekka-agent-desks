@@ -5,7 +5,7 @@
 **Already have a desk?** Go straight to [Use the desks as yourself](#9-use-the-desks-as-yourself).
 You need your own SSH login, your EKKA account, and the name of the desk your administrator assigned to you.
 
-**Setting up a new server?** This guide takes you from a fresh Ubuntu machine to one desk named `developer`.
+**Setting up a new server?** This walkthrough covers host 0.2.8 with EKKA 0.6.36. It takes you from a fresh Ubuntu machine to one desk named `developer`.
 You need sudo on the server and an owner or administrator account in your EKKA organization.
 Have the developer's EKKA email, a private Git repository for your desk file, and a full Anthropic API key ready.
 The example runs one Claude job without cloning any application code.
@@ -51,9 +51,9 @@ missing. `ekka-desk-host` does not change SSH or the firewall.
 curl -fsSL https://get.ekka.ai/desk-host/install.sh | sudo sh
 ```
 
-It places the newest stable release, and says which one first. It checks the release's sha256 and its signature by
+This places the latest stable release and prints its version. To reproduce this walkthrough with host 0.2.8, append `-s -- --version 0.2.8` after `sudo sh`. It checks the release's sha256 and its signature by
 this repository's release workflow before it places the program, and ends with `Next: sudo ekka-desk-host install`.
-To place one version, add `-s -- --version 0.2.8` after `sudo sh`. The script is public: read it first if you like,
+The script is public: read it first if you like,
 or place by hand with the block in [host/README.md](../host/README.md#on-a-linux-server), which makes the same
 checks. Run from anywhere else, the program refuses to act as root and prints the command.
 
@@ -313,7 +313,7 @@ ekka desk create -f team.toml --all
    If your team file also configures repositories, check the clone result for each one.
 4. **Hand the desk to the developer.** Give them the SSH address, EKKA organization, desk name, and a contact for problems.
    For example: “Alex, SSH to `alex@desks.example.com`, sign in to the `acme` organization, and use
-   `developer`. [Follow these three steps](#9-use-the-desks-as-yourself). If a step fails, send me the message.”
+   `developer`. [Follow these three steps](https://github.com/ekka-labs/ekka-agent-desks/blob/main/docs/SERVER.md#9-use-the-desks-as-yourself). If a step fails, send me the message.”
 
 If EKKA reports `DESK_GRANT_NEEDS_ADMIN`, an organization owner or administrator needs to approve the
 permissions listed in the preview. If a model key was entered incorrectly, host 0.2.8 with EKKA 0.6.36
