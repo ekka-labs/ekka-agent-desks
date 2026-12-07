@@ -131,6 +131,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write   # the GitHub release and its files
+      id-token: write   # keyless signing of the placement script: a short-lived identity naming this workflow at this tag
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
@@ -181,6 +182,24 @@ jobs:
               --certificate-identity "$IDENTITY" "$f"
           done
 
+      # host/install.sh is what a person pipes to a root shell (curl ... | sudo sh). It is published from the tag's
+      # own checkout, signed like the archives, so whoever serves it can prove it is this release's script.
+      - name: The placement script, signed by this workflow for exactly this tag
+        env:
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release-host.yml@${{ github.ref }}
+        run: |
+          set -euo pipefail
+          sh -n host/install.sh
+          tail -1 host/install.sh | grep -qxF '{ main "$@"; }' || { echo "::error::host/install.sh does not end with its one call in braces"; exit 1; }
+          cp host/install.sh out/install.sh
+          cd out
+          sha256sum install.sh > install.sh.sha256
+          cosign sign-blob --yes --output-signature install.sh.sig --output-certificate install.sh.crt install.sh
+          cosign verify-blob --certificate install.sh.crt --signature install.sh.sig \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "$IDENTITY" install.sh
+          [[ $(ls | wc -l) -eq 16 ]] || { ls; echo "::error::expected exactly 16 files"; exit 1; }
+
       - name: Publish the release
         working-directory: out
         env:
@@ -198,4 +217,4 @@ jobs:
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag ${candidate[@]+"${candidate[@]}"} \
             --title "ekka-desk-host ${TAG#host-v}" \
             --notes "ekka-desk-host for a Mac with Apple Silicon and for Linux servers (x86_64 and aarch64, static). Each archive has its sha256 file and a signature by this workflow (.sig and .crt). Install it with the command in host/README.md, which checks both." \
-            ekka-desk-host-*
+            ekka-desk-host-* install.sh install.sh.sha256 install.sh.sig install.sh.crt
