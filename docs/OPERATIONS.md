@@ -35,8 +35,8 @@ Desks run in Docker Engine. `ekka-gateway` is the only user in the `docker` grou
 ## Everyday checks
 
 ```sh
-ekka-desk-host status            # what the server observes, with a reason for each failure
-ekka-desk-host doctor            # status, plus live checks that change nothing
+sudo ekka-desk-host status       # what the server observes, with a reason for each failure
+sudo ekka-desk-host doctor       # status, plus live checks that change nothing
 systemctl status ekka-enclave ekka-gateway ekka-backend
 sudo tail -n 100 /var/log/ekka-desk-host/gateway.log
 ```
@@ -45,16 +45,14 @@ Add `--json` to `status` or `doctor` for a machine-readable answer. systemd rest
 
 ## Run install again
 
-`sudo ekka-desk-host install --env <env> --org <organization id>` is safe to run any time. It compares what is there
-with what it wants and changes only what differs. It never moves a server to another organization or environment:
-that is refused before anything changes.
+On a fresh server, use `sudo ekka-desk-host install`. If an initial installation failed before any desks
+were created, correct the reported problem before retrying.
 
 ## Upgrades
 
-Place the newer `ekka-desk-host` with the command in [host/README.md](../host/README.md#place-it-once), with the new
-version number. Then run install again. Each release of `ekka-desk-host` carries its own pins: the programs and the
-desk image it installs, by sha256 and digest. Install puts the new programs in a new release folder and moves
-`current` to it.
+On host 0.2.8, install restarts existing desks. Once a desk create has raised the desk grant, install can
+also end `not ready`. Defer upgrades of servers with desks until that limitation is resolved.
+See the [server guide](SERVER.md#not-in-this-release).
 
 ## What is exposed, and to whom
 
@@ -79,9 +77,8 @@ conversation. A laptop's download command against this server is refused by EKKA
 
 ## Connect a provider's key
 
-Not in this release. Install loads every provider profile in [`providers/`](../providers/README.md) into the gateway,
-but no command yet sets a profile's key on a server installed with `ekka-desk-host`. See
-[Not in this release](SERVER.md#not-in-this-release).
+Use the [desk create step](SERVER.md#8-make-the-desks) to supply a missing provider key at a hidden prompt.
+On host 0.2.8 with EKKA 0.6.36, a named administrator cannot replace a saved key from their server login.
 
 ## Onboarding a project: the discovery window
 
@@ -124,10 +121,23 @@ records, the logs and the two service users. A purge cannot be undone.
 
 ## When something fails
 
-1. Run `ekka-desk-host status`. Each failure line says what is wrong and why.
-2. Run `ekka-desk-host doctor` for live checks.
+1. Run `sudo ekka-desk-host status`. Each failure line says what is wrong and why.
+2. Run `sudo ekka-desk-host doctor` for live checks.
 3. Read the service's log in `/var/log/ekka-desk-host/`.
-4. Fix what it names, then run install again.
+4. Follow the remedy for that failure. Before rerunning install, check the [existing-desk limitation](#upgrades).
 
 When you report a problem, include the command, what you expected, what happened, and the run ID if there is one.
 Remove API keys, passwords and tokens from anything you share.
+
+## A server that had an older install
+
+**Why:** an older install leaves one systemd entry behind after it is removed, and a monitor that counts failed
+units then reports a healthy server as broken.
+
+After the older install is removed by its own instructions and this guide's install says `ready`, clear that entry:
+
+```sh
+sudo systemctl reset-failed ekka-desks-loopback-repair.service
+```
+
+It changes only systemd's list of failed units. `systemctl --failed` should then show nothing of EKKA's.

@@ -1,0 +1,30 @@
+schema = "ekka.desk/v2"
+project = "first-desk"
+
+[image]
+ref = "ekka:desk"
+signed_by = "ekka:publisher"
+
+[policy]
+base = "ekka:baseline"
+read = []
+write = []
+
+[resources]
+cpus = 1
+memory_mib = 1536
+max_sessions = 1
+
+[grant]
+scope = "this-desk"
+job_agents = ["desks"]
+
+[providers.claude-code]
+profile = "ekka:claude-code"
+credentials = { api_key = "vault:services/anthropic" }
+missing = "prompt"
+
+[desks.developer]
+creators = ["admin@example.com"]
+users = ["dev@example.com"]
+providers = ["claude-code"]

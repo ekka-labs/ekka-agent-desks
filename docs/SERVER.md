@@ -2,27 +2,20 @@
 
 [Back to the start](../README.md)
 
-Three commands, from a bare server to your team's desks:
+**Already have a desk?** Go straight to [Use the desks as yourself](#9-use-the-desks-as-yourself).
+You need your own SSH login, your EKKA account, and the name of the desk your administrator assigned to you.
 
-```sh
-curl -fsSL https://get.ekka.ai/desk-host/install.sh | sudo sh   # 1. place ekka-desk-host, checked
-sudo ekka-desk-host install                                     # 2. install, and sign in
-ekka desk create -f team.toml --all                             # 3. as yourself: every desk in your file, and its people
-```
+**Setting up a new server?** This guide takes you from a fresh Ubuntu machine to one desk named `developer`.
+You need sudo on the server and an owner or administrator account in your EKKA organization.
+Have the developer's EKKA email, a private Git repository for your desk file, and a full Anthropic API key ready.
+The example runs one Claude job without cloning any application code.
 
-Two programs do it:
-
-| Program | Who runs it | What it does |
-|---|---|---|
-| `ekka-desk-host` | the server's administrator, with `sudo` | installs, checks, upgrades and removes what runs on the server |
-| `ekka` | every person, as themselves, never with `sudo`; and the server's Enclave | every EKKA command: sign in, make desks, read desks, run plans, read records |
-
-Install adds what these two need to run desks (Docker Engine, NVIDIA's gateway and the desk image) and nothing
-else. There is no shell script, no Python, no Compose file, no sign-in server and no web front on
-the server.
-
-**Who follows this guide:** an administrator with SSH and sudo access to the server, who is an owner or administrator
-of an EKKA organization. Everyone else only uses `ekka`, signed in as themselves.
+| Stage | What you should see |
+|---|---|
+| [Prepare the server and desk file](#1-choose-the-machine) | A named SSH login for each person and a desk file naming the developer |
+| [Install the host](#5-install) | The installer ends with `ready` |
+| [Create the desk](#8-make-the-desks) | `Made 1 desk(s): developer` and a line confirming who received access |
+| [Try a job as the developer](#9-use-the-desks-as-yourself) | A run ID and outcome. Version 0.2.8 has a [limit on reading the answer](#not-in-this-release) |
 
 ## 1. Choose the machine
 
@@ -73,8 +66,15 @@ the same command again; Sigstore's servers sometimes refuse one request.
 
 ## 4. Customize your desks
 
-**Why:** what your desks are, who uses them and what they may reach is yours to decide, in files your organization
-keeps in Git. Do this before install, so install loads your rules on its first run.
+Copy [the one-desk example](../examples/first-desk/team.toml) into your team's private Git repository as
+`team.toml`. Change `admin@example.com` to your EKKA email and `dev@example.com` to the developer's EKKA email.
+Keep the secret in your password manager. The file holds only its vault name.
+
+Commit the file and clone your repository over HTTPS on the server. Keep a terminal in that checkout for the
+desk create step. The example uses the shipped Claude provider and needs no custom rules.
+
+<details>
+<summary>Setting up desks that clone or push to GitHub or Bitbucket?</summary>
 
 1. **Copy the starter.** [`examples/desks-repo/`](../examples/desks-repo/README.md) is a small desks repository: a desk
    file (`team.toml`) with a `developer` desk that may push and a `review` desk that only reads, and a push rule for
@@ -102,9 +102,11 @@ on GitHub or Bitbucket: protect `main` and your release branches (no force-push,
 pull request with a review), and give the push key the smallest scope your Git host has, for only the repositories
 the desks work on.
 
+</details>
+
 ## 5. Install
 
-**Why:** one command sets up the whole server, and running it again changes only what differs.
+Run this once on the prepared server. It installs Docker if needed, installs EKKA and OpenShell, and asks you to sign in.
 
 ```sh
 sudo ekka-desk-host install
@@ -122,7 +124,9 @@ afterwards with no second sign-in (section 8).
 - **Run again while you are still signed in:** it prints `already signed in to EKKA: no sign-in needed` and asks
   nothing.
 
-It then does this, in order:
+<details>
+<summary>What the installer puts on the server</summary>
+
 
 1. Adds Docker Engine when it is missing, from Docker's signed packages.
 2. Makes two service users. `ekka` runs the Enclave and the backend adapter. `ekka-gateway` runs NVIDIA's gateway,
@@ -137,14 +141,17 @@ It then does this, in order:
 7. Starts three systemd services, `ekka-enclave`, `ekka-gateway` and `ekka-backend`. The Enclave keeps only its own
    identity; your sign-in stays yours, in your home.
 
-When the server is ready for desks, the last line it prints is:
+</details>
+
+**The installation is ready for desks when the last line reads**
 
 ```
 ready
 ```
 
-If a step must wait, install says so and does not print `ready`. Run the same command again: it carries on from
-where it stopped.
+If the initial installation stops before any desk exists, read the reason and correct it before retrying.
+On host 0.2.8, rerunning install restarts desks and can end `not ready` after a desk grant has been raised.
+For an existing server, start with the status check below.
 
 A server's Enclave, gateway and `desks` agent are production class. EKKA sends production work only to production
 Enclaves, and development work only to development ones.
@@ -168,13 +175,17 @@ the server. See who is in the group with `getent group docker`, and take a login
 
 ## 7. Write the desk file
 
-**Why:** your desks are made from one file your organization keeps in Git. The file says, for each kind of desk, which
-image it runs, how big it is, which keys it may use, which repositories it works on, and who may use it.
+From the server checkout containing `team.toml`, check the file before applying it:
 
-Start from the starter in [`examples/desks-repo/`](../examples/desks-repo/README.md) (section 4). Keep the file in a
-private Git repository of your organization, as `team.toml` at the top of the repository.
-Work from your own clone of that repository, on the server, using your own Git access. Changing the file is a change
-your organization reviews like any other.
+```sh
+ekka desk create -f team.toml --all --check
+```
+
+For the one-desk example, check that the proposed name is `developer`, the provider is `claude-code`, and
+the user is the teammate you intend to invite. Correct any file or email errors before continuing.
+
+<details>
+<summary>Full two-desk example and field reference</summary>
 
 ```toml
 # The desks of one team. Copy this folder into your own private Git repository, then edit it.
@@ -267,7 +278,7 @@ through EKKA's `github` rule, and is smaller.
 | `[providers.<name>]` `credentials` | yes, for each provider | a table of `<credential> = "vault:services/<name>"`, or `{}` for a provider that takes no key. One key per service: providers that share a service share its key |
 | `[providers.<name>]` `missing` | no | `"prompt"`: when the vault holds no key for this provider's service, the create asks for it once, at a hidden prompt (section 8). Without it, a missing key stops the create, which names the key |
 | `[desks.<kind>]` | at least one kind | the kind's name: 1 to 41 lowercase letters, digits and hyphens, starting with a letter |
-| `creators` | yes | EKKA sign-in emails of the people who may make this kind |
+| `creators` | yes | EKKA emails of the intended creators. Version 0.2.8 records this field; the desk grant controls who can create a desk. |
 | `users` | yes | EKKA sign-in emails of the people who may use desks of this kind |
 | `providers` | yes | names from `[providers]` |
 | `image`, `resources` | no | the kind's own tables, written as the project's; used instead of the project's table, the whole table |
@@ -282,62 +293,31 @@ example, `developer` above cannot have both `github` and `github-push`.
 **The file never holds a key.** Anything shaped like a key, or a URL with a user or password in it, is refused, also
 in a comment. Keys are typed once, at a hidden prompt, and kept in the Enclave's vault (section 8).
 
-### Check the file before you commit it
-
-`--check` reads the whole file, names every problem with the field it is in, and shows what a create would do. It
-records nothing and sends nothing, so you can run it on your own computer or in your pull request's checks:
-
-```sh
-ekka desk create -f team.toml --all --check
-```
+</details>
 
 ## 8. Make the desks
 
-**Why:** one command, as yourself, makes every desk the file describes, ready to use.
-
-From your clone of the repository, as yourself, with no `sudo`:
+From the same checkout, run as yourself:
 
 ```sh
 ekka desk create -f team.toml --all
 ```
 
-You are already signed in: install kept your sign-in in your home (section 5). If you signed out since, run
-`ekka login` first. The clone must be over HTTPS: the create names your project by the clone's address.
+1. **Review the preview.** For the one-desk example, expect `developer  add`, provider `claude-code`, and the
+   developer's EKKA email. Check invitations and any permissions EKKA needs to add. Type `yes` when they match.
+2. **Enter the model key.** At the hidden prompt, paste the full Anthropic API key from your password manager.
+   It starts with `sk-ant-`. Anthropic Console also shows a key ID starting with `apikey_` and a preview containing
+   `...`. Neither authenticates a job. If you need a new secret, [create a workspace key](https://platform.claude.com/docs/en/get-api-key).
+   EKKA asks once for a missing key and stores it in the Enclave's vault on your server.
+3. **Check the result.** Expect `Made 1 desk(s): developer` and a `People:` line confirming access.
+   If your team file also configures repositories, check the clone result for each one.
+4. **Hand the desk to the developer.** Give them the SSH address, EKKA organization, desk name, and a contact for problems.
+   For example: “Alex, SSH to `alex@desks.example.com`, sign in to the `acme` organization, and use
+   `developer`. [Follow these three steps](#9-use-the-desks-as-yourself). If a step fails, send me the message.”
 
-For each kind in the file, it makes a desk named after the kind, clones that kind's repositories into it (clone only,
-never a reset), and gives the kind's `users` access. Everything in the file is checked first, and every refusal is
-named in one answer before anything is written.
-
-It asks only for what it does not have yet:
-
-- **One preview and one yes.** Before anything is made, it shows one list: each desk with `add`, `keep: already
-  there as the file says` or `refused: <why>`, and for each desk the image, the keys it may use and the hosts those
-  keys reach. Then it asks once: make these desks? Answer no and nothing is written. In a script, `--yes` answers it.
-- **For an owner or administrator, the same yes also allows what the file needs.** The server starts with a desks
-  grant that allows no provider. When the file needs more than the grant allows, the preview lists each missing
-  permission line by line, and your yes raises the grant to exactly that before any desk is made: the images, the
-  providers and the desk size the file names, never more.
-- **The same yes invites the people the file names.** The preview lists each person who is not in your organization
-  yet ("These 2 people will be invited by email") and each desk a person gets. An invited person gets their desk at
-  their first sign-in. Check the addresses in the preview: a wrong address is an invitation to a stranger.
-- **A member is refused by name.** A person who may not issue grants gets `DESK_GRANT_NEEDS_ADMIN` with each missing
-  permission listed, and nothing is written. An owner or administrator runs the same command once; after that the
-  member's own create fits the grant.
-- **One hidden prompt for each key the file needs and the vault does not hold,** where the provider says
-  `missing = "prompt"`. The prompts come after the yes, as each desk is made. Each key is asked for once, per
-  service, and written to the Enclave's vault once. It is never
-  shown, never in the desk, and never sent to EKKA's servers. A key the vault already holds is not asked for again.
-
-For the shipped `claude-code` provider, paste the **full Anthropic API key** from your password manager at the
-hidden prompt. The secret starts with `sk-ant-`. Anthropic Console also shows a key ID starting with `apikey_`
-and a shortened preview containing `...`. Neither value authenticates a job. If you no longer have the full
-secret, [create a key in the intended Anthropic workspace](https://platform.claude.com/docs/en/get-api-key)
-and save it before you confirm the desk preview.
-
-For each desk it prints the result of each clone, for example `Repository repos/api: cloned`, and the run whose
-receipts record the change. It ends with one line naming what it made, for example `Made 2 desk(s): developer, review.` If one desk fails, it
-stops there, says which desks were made and which were not tried, and the same command again makes the rest and
-keeps what was made.
+If EKKA reports `DESK_GRANT_NEEDS_ADMIN`, an organization owner or administrator needs to approve the
+permissions listed in the preview. If a model key was entered incorrectly, host 0.2.8 with EKKA 0.6.36
+keeps the saved value on retry and cannot replace it from the administrator's server login.
 
 Running the same command again changes only what differs in the file. With nothing changed, it changes nothing and
 asks nothing. To make one more desk of one kind:
@@ -351,49 +331,59 @@ taken out of `users` loses access to that kind's desks. No install and no servic
 
 ## 9. Use the desks as yourself
 
-**Why:** each person signs in with their own EKKA account. Nobody needs `sudo` or the Enclave's files.
+Your administrator gives you an SSH address, the EKKA organization, and a desk name. The examples below use
+`alex@desks.example.com` and a desk named `developer`. Substitute your own values.
 
-On the server, as yourself:
+**1. Sign in.** From your computer:
+
+```sh
+ssh alex@desks.example.com
+```
+
+In that SSH session, run:
 
 ```sh
 ekka login
-ekka desk list
-ekka desk logs <desk>
-ekka plan run <plan> --input desk=<desk>
+ekka whoami
 ```
 
-| Command | What it does |
-|---|---|
-| `ekka login` | signs you in. An invited person joins the organization by signing in; there is no separate accept step. The administrator who installed is already signed in |
-| `ekka desk list` | the desks on this server |
-| `ekka desk logs <desk>` | the desk's recent log lines, 200 unless you say `--lines` |
-| `ekka plan run <plan> --input desk=<desk>` | starts a job on a desk you are a user of, for example the shared plan `ekka.desk.ask.v1` with `--input question=...`. A desk you are not a user of refuses, by name |
+Check your EKKA email and organization. If the organization differs, use `ekka org switch` with the name
+your administrator gave you. Your personal login can also say it runs no Enclave. The server's service
+runs the Enclave for you.
 
-A desk change, and every job on a desk, is a plan run on the server's Enclave, so EKKA checks it at the moment it is
-asked for, records it and signs its receipts. Right after your first sign-in the server needs a moment to apply your
-access: if the first read says you are not a member of the desk backend's workspace, run it again after a minute.
+**2. Find your desk.**
 
-**Check the first job.** On a desk configured with the example's Claude API key, use the desk name your administrator
-assigned to you. For the guide's `developer` desk, run:
+```sh
+ekka desk list
+```
+
+Look for `desks/developer ready`. The list can also show other desks on this server. Use the desk assigned
+to you. If access was just granted and the backend refuses the first read, wait one minute and retry.
+If it still refuses, give the administrator your EKKA email, organization, and assigned desk name.
+
+**3. Run one job.** On the example's Claude desk, ask for a reply you can recognize:
 
 ```sh
 ekka plan run ekka.desk.ask.v1 --input desk=developer --input 'question=Reply with exactly DESK-CHECK-17.'
 ```
 
-The command prints a run ID. To check the outcome, run `ekka run show <run-id>`. A ready desk means its
-creation succeeded. This job also exercises the model connection. If the job fails and the run says the
-model provider rejected the configured key, send the **desk name and run ID** to the desk administrator.
-Keep the credential in your password manager.
+EKKA prints a run ID and waits for an outcome. Keep that ID. To check later, type `ekka run show`
+followed by the ID from your own run.
 
-**For the administrator on host 0.2.8 with EKKA 0.6.36:** if a wrong value was saved, repeating
-`desk create` keeps that value. This version cannot replace the saved value from the administrator's
-server login. For a successful job, this release also has a limit on reading the answer from a member's
-login (see [Not in this release](#not-in-this-release)). A completed run confirms execution; verifying the
-answer requires seeing the expected text.
+| What you see | What to do |
+|---|---|
+| EKKA refuses to start the plan | Send the exact refusal, organization, desk name, and plan name to the administrator. Check for a run ID before retrying. |
+| The run failed and the reason names a rejected model key | Give the administrator the desk name and run ID. They manage the provider credential. |
+| The run completed | The job finished. The expected answer is `DESK-CHECK-17`. On host 0.2.8 with EKKA 0.6.36, a member's login can see the outcome but cannot read the answer from this server setup. Verification stops here on this release. |
 
-When you are done on a shared server, sign out: `ekka logout`.
+When you finish using a shared server, run `ekka logout`.
 
 ## 10. Remove it
+
+For decommissioning, see [Remove the server’s desks](OPERATIONS.md#remove-the-servers-desks).
+
+<details>
+<summary>Uninstall commands and what they remove</summary>
 
 ```sh
 sudo ekka-desk-host uninstall            # stops and removes services and programs
@@ -403,18 +393,7 @@ sudo ekka-desk-host uninstall --purge    # also every desk, the data and the ser
 Without `--purge`, the Enclave, its keys, the gateway's state and every desk stay in `/var/lib/ekka-desk-host`, so a
 later install picks them up again.
 
-## A server that had an older install
-
-**Why:** an older install leaves one systemd entry behind after it is removed, and a monitor that counts failed
-units then reports a healthy server as broken.
-
-After the older install is removed by its own instructions and this guide's install says `ready`, clear that entry:
-
-```sh
-sudo systemctl reset-failed ekka-desks-loopback-repair.service
-```
-
-It changes only systemd's list of failed units. `systemctl --failed` should then show nothing of EKKA's.
+</details>
 
 ## Your organization's own connection profiles
 

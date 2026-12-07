@@ -64,7 +64,7 @@ request to api.anthropic.com ──▶ gateway swaps in the real key ──▶ A
 request to any other host     ──▶ no key, or refused by the desk's policy
 ```
 
-- Setting a key on a server installed with `ekka-desk-host` is not in this release ([Not in this release](SERVER.md#not-in-this-release)).
+- The [desk create step](SERVER.md#8-make-the-desks) can store a missing key. Host 0.2.8 with EKKA 0.6.36 cannot replace a saved key from a named server login.
 - `ekka desk profile show <profile>` prints where a key will be sent and which programs may use it. Those words come from the provider profile.
 - The gateway gives a key to a request only when the request goes to a host in that key's profile. So each profile lists only hosts its own vendor runs (this repository changes NVIDIA's Claude Code profile for exactly that reason; see [Provider profiles](../providers/README.md)).
 

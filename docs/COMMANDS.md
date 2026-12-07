@@ -12,9 +12,9 @@ It acts as root only from its root-owned copy, `/usr/local/libexec/ekka-desk-hos
 
 | Command | What it does |
 |---|---|
-| `sudo ekka-desk-host install --env <env> --org <organization id>` | Installs or updates everything on the server, then sets up EKKA's part with one sign-in. Safe to run again. `--no-setup` stops after the machine part. `--ekka <absolute path>` names the `ekka` to use on a Mac; a Linux server installs the `ekka` release this host pins. |
-| `ekka-desk-host status [--json]` | What the server observes, with a reason for each failure. Any user. |
-| `ekka-desk-host doctor [--json]` | Status, plus live checks that change nothing. Any user. |
+| `sudo ekka-desk-host install` | Install on a prepared server. Sign in when prompted and choose your organization. See the [existing-desk limits](SERVER.md#not-in-this-release) before running it again. |
+| `sudo ekka-desk-host status` | Read the host checks and the reason for each failure. Add `--json` for structured output. |
+| `sudo ekka-desk-host doctor` | Run the host checks and live diagnostics. |
 | `sudo ekka-desk-host uninstall` | Stops and removes the services and programs. Keeps the Enclave, its keys, the gateway's state and every desk. |
 | `sudo ekka-desk-host uninstall --purge` | Also removes every desk, the data, the records, the logs and the two service users. |
 | `ekka-desk-host version` | Its version. |
@@ -26,7 +26,7 @@ Each person runs these as themselves. Nobody needs `sudo`.
 | Command | What it does |
 |---|---|
 | `ekka login` | Sign in to EKKA. |
-| `ekka desk backend set /etc/ekka-desk-host/backend.json` | Point your `ekka` at this server's desks, once. |
+| `ekka whoami` | Check the signed-in email and organization. For normal server sign-in, follow the [developer walkthrough](SERVER.md#9-use-the-desks-as-yourself). |
 | `ekka desk backend show` | Which desks server your `ekka` uses, and how you sign in there. |
 | `ekka desk login` | Get an EKKA desk pass for the server's gateway. |
 | `ekka desk logout` | Remove your desk pass. |
@@ -45,12 +45,12 @@ policy and providers.
 | `ekka desk list` | The desks on the server. |
 | `ekka desk status <name>` | The desk's live state. While a change is still running, it says so. |
 | `ekka desk logs <name> [-f]` | A desk's recent log lines; `-f` follows them. |
-| `ekka desk create <name> ...` | Make a desk. It gets the server's desk image and policy. |
+| `ekka desk create -f team.toml --all` | Preview and create the desks in the file and assign their users. |
 | `ekka desk stop <name>` | Stop a desk. Its files stay. |
 | `ekka desk start <name>` | Start it again, and wait until it is ready. |
 | `ekka desk delete <name>` | Delete a desk and its work folder. |
 
-Install makes the first desk for you.
+Use `desk create` after install to make the first desk. Commands that require the Enclave’s local desk records, including `desk delete` on 0.6.36, are unavailable from a named server login.
 
 `ekka desk show <name>` (a desk's pins and required grant) and `ekka desk repin <name>` (approve the desk now holding
 a name, after it was replaced or its policy changed) read and write the Enclave's own desk records, in its home on
@@ -80,8 +80,8 @@ A *provider profile* says which programs on a desk may use a key, and which host
 | `ekka desk connections` | The keys your desks may use. Names only, never values. |
 | `ekka desk disconnect <name>` | Detach a key from every desk that uses it. |
 
-Setting a key on a server installed with `ekka-desk-host` is not in this release
-([Not in this release](SERVER.md#not-in-this-release)).
+The [create step](SERVER.md#8-make-the-desks) accepts a missing key through a hidden prompt. Replacing a
+saved key from a named server login is unavailable on EKKA 0.6.36.
 
 ## Files on a desk
 
@@ -99,7 +99,7 @@ Work on a desk is a *plan*: steps EKKA checks, runs on your Enclave, and signs.
 
 | Command | What it does |
 |---|---|
-| `ekka plan list` | The plans you can run. |
+| `ekka plan list` | Plans visible to your account. EKKA checks permission when you start work. |
 | `ekka plan run <plan> --input <key>=<value>` | Run a plan and wait for it. |
 | `ekka plan validate <file>` | Check a plan file; prints any grant it still needs. |
 | `ekka plan create <file>` | Create a plan from a file. |
