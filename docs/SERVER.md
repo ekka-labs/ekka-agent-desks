@@ -5,9 +5,9 @@
 Three commands, from a bare server to your team's desks:
 
 ```sh
-<the placement command in host/README.md>          # 1. place ekka-desk-host, checked (and your rule files)
-sudo ekka-desk-host install                         # 2. install, and sign in
-ekka desk create -f team.toml --all                 # 3. as yourself: every desk in your desk file, and its people
+curl -fsSL https://get.ekka.ai/desk-host/install.sh | sudo sh   # 1. place ekka-desk-host, checked
+sudo ekka-desk-host install                                     # 2. install, and sign in
+ekka desk create -f team.toml --all                             # 3. as yourself: every desk in your file, and its people
 ```
 
 Two programs do it:
@@ -54,9 +54,15 @@ missing. `ekka-desk-host` does not change SSH or the firewall.
 
 **Why:** `ekka-desk-host` acts as root, so it runs only from one root-owned copy that nobody else can change.
 
-Run the one placement command in [host/README.md](../host/README.md#place-it-once). It checks the release's sha256
-and its signature by this repository's release workflow before it installs the program. Run from anywhere else, the
-program refuses to act as root and prints the command.
+```sh
+curl -fsSL https://get.ekka.ai/desk-host/install.sh | sudo sh
+```
+
+It places the newest stable release, and says which one first. It checks the release's sha256 and its signature by
+this repository's release workflow before it places the program, and ends with `Next: sudo ekka-desk-host install`.
+To place one version, add `-s -- --version 0.2.7` after `sudo sh`. The script is public: read it first if you like,
+or place by hand with the block in [host/README.md](../host/README.md#on-a-linux-server), which makes the same
+checks. Run from anywhere else, the program refuses to act as root and prints the command.
 
 The same command links `/usr/local/sbin/ekka-desk-host` to the placed program. That folder is on sudo's path, so
 every later command is the short `sudo ekka-desk-host ...`. If something else already has that name, the placement

@@ -22,7 +22,7 @@ tag. Then it installs the program from those same bytes, atomically.
 
 ```sh
 /usr/bin/sudo /usr/bin/env -i PATH=/usr/bin:/bin HOME=/var/root /bin/sh -euc '
-v=0.2.6
+v=0.2.7
 L=/usr/local/libexec/ekka-desk-host
 for p in /usr /usr/local /usr/local/libexec "$L"; do
   [ -e "$p" ] || /bin/mkdir -m 0755 "$p"
@@ -51,17 +51,39 @@ cd /; /bin/rm -rf "$d"'
 
 ### On a Linux server
 
+One line:
+
+```sh
+curl -fsSL https://get.ekka.ai/desk-host/install.sh | sudo sh
+```
+
+It places the newest stable release and says which one first. To place one version, name it:
+
+```sh
+curl -fsSL https://get.ekka.ai/desk-host/install.sh | sudo sh -s -- --version 0.2.7
+```
+
+It ends with `Next: sudo ekka-desk-host install`. If that line is missing, the placement is not confirmed: run it
+again. Running it again is safe.
+
+The script is [`install.sh`](install.sh) in this folder, published with each release and signed by the release
+workflow. It is public and holds no secret; read it before you run it. It makes every check of the block below,
+and any check that fails stops it with nothing placed. The block is the same placement by hand, for when you want
+to see each step, or your organization does not pipe a script to a root shell.
+
+#### By hand
+
 The same checks, with Linux's own programs. It picks the build for this machine (`x86_64` or `aarch64`) and the
 cosign for it, and needs `curl`. It also links `/usr/local/sbin/ekka-desk-host` (on sudo's path) to the placed
 program, after checking that folder the same way, so `sudo ekka-desk-host` works by its short name. Anything else
 already at that name stops it.
 
-A release candidate is placed with the same block: set `v` to its version, for example `v=0.2.7-rc.1`. It is
+A release candidate is placed with the same block: set `v` to its version, for example `v=0.2.8-rc.1`. It is
 published as a pre-release, never as the latest, and the signature is checked against that candidate's own tag.
 
 ```sh
 /usr/bin/sudo /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root /bin/sh -euc '
-v=0.2.6
+v=0.2.7
 case "$(/usr/bin/uname -m)" in
   x86_64) t=x86_64-unknown-linux-musl; c=cosign-linux-amd64; s=c3b4f5410e608af03a5eb0aaac84a4313d8da131248e08ff1759ac70c79d1644 ;;
   aarch64) t=aarch64-unknown-linux-musl; c=cosign-linux-arm64; s=426193b4c5da4d4d643e822f48fe0cc8a476ca1782a272704831f5a0cef716d7 ;;

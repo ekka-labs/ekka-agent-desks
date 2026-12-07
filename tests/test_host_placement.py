@@ -68,7 +68,11 @@ class ShortNameLink(unittest.TestCase):
 class WholeBlock(unittest.TestCase):
     def test_the_whole_fenced_command_is_valid_shell_and_its_quoted_script_too(self):
         block = linux_block()
-        command = block.split("```sh\n", 1)[1].split("\n```", 1)[0]
+        # The section opens with the one-line placement; the block to place by hand is the fenced command that
+        # carries its own script.
+        fenced = [part.split("\n```", 1)[0] for part in block.split("```sh\n")[1:]]
+        command = next(c for c in fenced if "-euc '" in c)
+        self.assertIn("curl -fsSL https://get.ekka.ai/desk-host/install.sh | sudo sh", fenced[0])
         r = subprocess.run(["/bin/sh", "-n", "-c", command], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         script = command.split("-euc '", 1)[1]
