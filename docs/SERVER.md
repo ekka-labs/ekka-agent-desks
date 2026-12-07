@@ -444,7 +444,8 @@ Plainly, these are not part of this release on a Linux server:
 - **Reading the receipts or the answer of a run EKKA placed for you.** `ekka receipts show <run>` works for a run you
   made with a desk command, such as the create. For a job you start with `ekka plan run`, it is refused, and the
   answer stays in the Enclave's own store on the server.
-- **Why a job failed.** A failed job says only that it failed. The reason is in the server's own log.
+- **Full failure details.** `ekka run show <run-id>` can name the failed step and a reason such as a rejected
+  model key. The agent's full error text stays on the server.
 - **Running install again after your desks exist.** Once a desk create has raised the desks grant, install ends
   `not ready` ("Host setup keeps existing grants"), with or without a new rule file. Your desks keep working. Place
   every rule file before the first install, and do not upgrade a server that has desks until this is fixed.
