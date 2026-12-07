@@ -2,12 +2,9 @@
 
 [Back to the start](../README.md)
 
-This page describes the example setup plan: how it puts your repositories on a desk.
+This page describes an optional repository setup plan template. For the supported server setup, define repositories in the desk file and follow [Make the desks](SERVER.md#8-make-the-desks). That step handles missing provider keys.
 
-**Not in this release on a server installed with `ekka-desk-host`.** Install does not make the example plans, and it
-cannot connect a GitHub, Bitbucket or model key yet ([Not in this release](SERVER.md#not-in-this-release)). The plan
-templates are in this repository, in [`ekka/plans/`](../ekka/plans/), and the script it runs is
-[`desk/setup/desk-setup.sh`](../desk/setup/desk-setup.sh).
+The installer does not install these [plan templates](../ekka/plans/). The setup template runs [`desk-setup.sh`](../desk/setup/desk-setup.sh).
 
 ## What the setup plan does
 

@@ -7,16 +7,14 @@
 This repository holds `ekka-desk-host`, the program that installs EKKA desks on a server, and the desk base image
 every desk starts from. Desks run on [NVIDIA OpenShell](https://github.com/NVIDIA/OpenShell).
 
-[Install a server](docs/SERVER.md) · [How it works](docs/HOW-IT-WORKS.md) · [Security](docs/SECURITY.md)
+## Start here
 
-## Two programs
-
-| Program | Who runs it | What it does |
-|---|---|---|
-| `ekka` | every person, as themselves; and the server's Enclave | every EKKA command |
-| `ekka-desk-host` | the server's administrator, with `sudo` | installs, checks, upgrades and removes what runs on the server |
-
-That is the whole installation. Nothing on your server runs a shell script, Python or Compose from this repository.
+- **I have a desk.** SSH into the server, sign in with your EKKA account, and check the outcome of your first job.
+  Host 0.2.8 shows the run status; the answer text stays in the Enclave.
+  [Use your desk](docs/SERVER.md#9-use-the-desks-as-yourself)
+- **I am setting up a server.** Install the host, create one desk, and give a teammate access.
+  [Set up a server for your team](docs/SERVER.md)
+- **I need the architecture or security details.** [How it works](docs/HOW-IT-WORKS.md) · [Security](docs/SECURITY.md)
 
 ## What each part does
 
@@ -29,42 +27,9 @@ That is the whole installation. Nothing on your server runs a shell script, Pyth
 A **desk** is the agent's isolated workspace. A **plan** is the work it runs. A **grant** gives an agent permission
 to use a resource.
 
-## Get started
-
-You need:
-
-- An Ubuntu 24.04 server, x86_64 or aarch64, with Docker Engine, SSH and sudo. Start with 8 GB of memory and 50 GB
-  of disk.
-- An EKKA organization you own or administer.
-
-Then, on the server:
-
-1. Place `ekka-desk-host` with the one root command in [host/README.md](host/README.md#place-it-once). It checks the
-   release's sha256 and signature first.
-2. Install `ekka` from EKKA's signed release.
-3. Install everything with one command, and sign in once when it asks:
-
-   ```sh
-   sudo /usr/local/libexec/ekka-desk-host/ekka-desk-host install --env prod --org <organization id>
-   ```
-
-4. Check it, and use the desks as yourself:
-
-   ```sh
-   /usr/local/libexec/ekka-desk-host/ekka-desk-host status
-   ekka login
-   ekka desk backend set /etc/ekka-desk-host/backend.json
-   ekka desk login
-   ekka desk list
-   ```
-
-The **[server guide](docs/SERVER.md)** explains each step, and what is
-[not in this release](docs/SERVER.md#not-in-this-release).
-
 ## Scope and data handling
 
-Repository copies live on your server. The model provider receives the code context the agent sends. EKKA receives
-plan inputs and execution records, never your code or your keys. Read [security and data handling](docs/SECURITY.md)
+Repository copies live on your server. The model provider receives the code context the agent sends. EKKA receives plan inputs, including the question you type, and execution records. Keep source code and credentials out of the question. Read [security and data handling](docs/SECURITY.md)
 before using private code.
 
 ## Documentation

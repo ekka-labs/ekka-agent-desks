@@ -2,13 +2,9 @@
 
 [Back to the start](../README.md)
 
-This page describes the example ask plan: the agent reads the repositories on its desk and answers a question about
-them.
+This page describes the repository-specific ask template. The host installer does not install it. To run your first job as a member, use the [shared ask plan in the developer walkthrough](SERVER.md#9-use-the-desks-as-yourself). The walkthrough also explains which results a member can read on this release.
 
-**Not in this release on a server installed with `ekka-desk-host`.** Install does not make the example plans, it
-cannot connect a model key yet, and a person cannot read a run's answer on the server yet
-([Not in this release](SERVER.md#not-in-this-release)). The plan template is
-[`ekka/plans/ask.json`](../ekka/plans/ask.json).
+The template is [`ekka/plans/ask.json`](../ekka/plans/ask.json).
 
 ## What the ask plan does
 

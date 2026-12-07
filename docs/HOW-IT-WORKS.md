@@ -64,7 +64,7 @@ request to api.anthropic.com ──▶ gateway swaps in the real key ──▶ A
 request to any other host     ──▶ no key, or refused by the desk's policy
 ```
 
-- Setting a key on a server installed with `ekka-desk-host` is not in this release ([Not in this release](SERVER.md#not-in-this-release)).
+- The [desk create step](SERVER.md#8-make-the-desks) can store a missing key. Host 0.2.8 with EKKA 0.6.36 cannot replace a saved key from a named server login.
 - `ekka desk profile show <profile>` prints where a key will be sent and which programs may use it. Those words come from the provider profile.
 - The gateway gives a key to a request only when the request goes to a host in that key's profile. So each profile lists only hosts its own vendor runs (this repository changes NVIDIA's Claude Code profile for exactly that reason; see [Provider profiles](../providers/README.md)).
 
@@ -81,7 +81,7 @@ ekka plan run ekka.example.desk.ask.codeDesk.v1 --input question="..."     # the
 ```
 
 - **Prompts are versioned.** A plan names a prompt and its version (`desk-ask` and its version, in `ekka/plans/ask.json`). EKKA keeps the text; a version never changes. If the text the Enclave receives differs from its SHA-256, the job does not start.
-- **Grants say what an agent may touch.** Install creates one agent for desk work, the *desks agent*, with its grants: jobs on the first desk, read access to the backend adapter, and desk changes within the server's limits. Remove a grant, and what it allowed stops. Read grants with `ekka gate grant list`.
+- **Grants say what an agent may touch.** Install creates one agent for desk work, the *desks agent*, with grants for desk administration. The administrator creates the first desk from the team file and reviews the access changes in the preview. Remove a grant, and what it allowed stops. Read grants with `ekka gate grant list`.
 - **Decisions wait for a person.** A plan can stop and ask a person to decide before it continues. See them with `ekka decide list`, answer with `ekka decide answer`.
 - **Records are tamper-evident.** They are signed and chained, so any later change would show. Read one with `ekka receipts show <run>`; check the whole record with `ekka receipts verify`.
 
