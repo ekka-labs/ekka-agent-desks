@@ -328,6 +328,12 @@ It asks only for what it does not have yet:
   service, and written to the Enclave's vault once. It is never
   shown, never in the desk, and never sent to EKKA's servers. A key the vault already holds is not asked for again.
 
+For the shipped `claude-code` provider, paste the **full Anthropic API key** from your password manager at the
+hidden prompt. The secret starts with `sk-ant-`. Anthropic Console also shows a key ID starting with `apikey_`
+and a shortened preview containing `...`. Neither value authenticates a job. If you no longer have the full
+secret, [create a key in the intended Anthropic workspace](https://platform.claude.com/docs/en/get-api-key)
+and save it before you confirm the desk preview.
+
 For each desk it prints the result of each clone, for example `Repository repos/api: cloned`, and the run whose
 receipts record the change. It ends with one line naming what it made, for example `Made 2 desk(s): developer, review.` If one desk fails, it
 stops there, says which desks were made and which were not tried, and the same command again makes the rest and
@@ -366,6 +372,24 @@ ekka plan run <plan> --input desk=<desk>
 A desk change, and every job on a desk, is a plan run on the server's Enclave, so EKKA checks it at the moment it is
 asked for, records it and signs its receipts. Right after your first sign-in the server needs a moment to apply your
 access: if the first read says you are not a member of the desk backend's workspace, run it again after a minute.
+
+**Check the first job.** On a desk configured with the example's Claude API key, use the desk name your administrator
+assigned to you. For the guide's `developer` desk, run:
+
+```sh
+ekka plan run ekka.desk.ask.v1 --input desk=developer --input 'question=Reply with exactly DESK-CHECK-17.'
+```
+
+The command prints a run ID. To check the outcome, run `ekka run show <run-id>`. A ready desk means its
+creation succeeded. This job also exercises the model connection. If the job fails and the run says the
+model provider rejected the configured key, send the **desk name and run ID** to the desk administrator.
+Keep the credential in your password manager.
+
+**For the administrator on host 0.2.8 with EKKA 0.6.36:** if a wrong value was saved, repeating
+`desk create` keeps that value. This version cannot replace the saved value from the administrator's
+server login. For a successful job, this release also has a limit on reading the answer from a member's
+login (see [Not in this release](#not-in-this-release)). A completed run confirms execution; verifying the
+answer requires seeing the expected text.
 
 When you are done on a shared server, sign out: `ekka logout`.
 
