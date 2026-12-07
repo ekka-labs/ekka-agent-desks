@@ -60,7 +60,7 @@ curl -fsSL https://get.ekka.ai/desk-host/install.sh | sudo sh
 
 It places the newest stable release, and says which one first. It checks the release's sha256 and its signature by
 this repository's release workflow before it places the program, and ends with `Next: sudo ekka-desk-host install`.
-To place one version, add `-s -- --version 0.2.7` after `sudo sh`. The script is public: read it first if you like,
+To place one version, add `-s -- --version 0.2.8` after `sudo sh`. The script is public: read it first if you like,
 or place by hand with the block in [host/README.md](../host/README.md#on-a-linux-server), which makes the same
 checks. Run from anywhere else, the program refuses to act as root and prints the command.
 
@@ -421,8 +421,9 @@ Plainly, these are not part of this release on a Linux server:
   made with a desk command, such as the create. For a job you start with `ekka plan run`, it is refused, and the
   answer stays in the Enclave's own store on the server.
 - **Why a job failed.** A failed job says only that it failed. The reason is in the server's own log.
-- **Adding a rule file after your desks exist.** Install then ends `not ready` ("Host setup keeps existing grants").
-  Your desks keep working. Place every rule file before the first install.
+- **Running install again after your desks exist.** Once a desk create has raised the desks grant, install ends
+  `not ready` ("Host setup keeps existing grants"), with or without a new rule file. Your desks keep working. Place
+  every rule file before the first install, and do not upgrade a server that has desks until this is fixed.
 - **An install that leaves desks running.** Running install again restarts every desk. Run it when no desk is working.
 - **The desk file's `creators`.** It is recorded and not checked: any person allowed to run a desk create can make
   that kind.
