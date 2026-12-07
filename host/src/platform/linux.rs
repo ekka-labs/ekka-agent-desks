@@ -1531,14 +1531,17 @@ mod tests {
         assert!(read_installed_in(&dir, t.path(), uid).is_err(), "a folder anyone can write is refused");
     }
 
-    /// What the program prints when it refuses to run from anywhere but its root-owned copy is the README's command,
-    /// character for character: the guide and the program can never teach two different placements.
+    /// What the program prints when it refuses to run from anywhere but its root-owned copy is the README's command
+    /// for placing by hand, character for character: the guide and the program can never teach two different
+    /// placements. The README opens that section with the one-line script (`install.sh`), which makes the same
+    /// checks; the program prints the by-hand command because it names this exact version and needs no hosted script.
     #[test]
     fn the_printed_placement_command_is_the_readmes_word_for_word() {
         let readme = include_str!("../../README.md");
         let block = readme
             .split("### On a Linux server")
             .nth(1)
+            .and_then(|r| r.split("#### By hand").nth(1))
             .and_then(|r| r.split("```sh\n").nth(1))
             .and_then(|r| r.split("\n```").next())
             .expect("host/README.md has the Linux placement block");
