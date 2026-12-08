@@ -15,7 +15,7 @@ The example runs one Claude job without cloning any application code.
 | [Prepare the server and desk file](#1-choose-the-machine) | A named SSH login for each person and a desk file naming the developer |
 | [Install the host](#5-install) | The installer ends with `ready` |
 | [Create the desk](#8-make-the-desks) | `Made 1 desk(s): developer` and a line confirming who received access |
-| [Try a job as the developer](#9-use-the-desks-as-yourself) | A run ID and outcome. Version 0.2.8 has a [limit on reading the answer](#not-in-this-release) |
+| [Try a job as the developer](#9-use-the-desks-as-yourself) | A run ID, its outcome, and the answer read with `ekka run show --output` |
 
 ## 1. Choose the machine
 
@@ -305,19 +305,42 @@ ekka desk create -f team.toml --all
 
 1. **Review the preview.** For the one-desk example, expect `developer  add`, provider `claude-code`, and the
    developer's EKKA email. Check invitations and any permissions EKKA needs to add. Type `yes` when they match.
-2. **Enter the model key.** At the hidden prompt, paste the full Anthropic API key from your password manager.
-   It starts with `sk-ant-`. Anthropic Console also shows a key ID starting with `apikey_` and a preview containing
-   `...`. Neither authenticates a job. If you need a new secret, [create a workspace key](https://platform.claude.com/docs/en/get-api-key).
+2. **Enter the model key.** At the hidden prompt, paste the full API key from the Anthropic Console, from your
+   password manager. Do not paste the key's ID (it starts with `apikey_`), the Console's shortened preview (it
+   contains `...`), or a Claude sign-in or seat token. None of those authenticates a job. EKKA does not check that the
+   key is right when you paste it: a wrong one is accepted here, and the first job then fails with "the model provider
+   rejected the configured key". If you need a new secret, [create a workspace key](https://platform.claude.com/docs/en/get-api-key).
    EKKA asks once for a missing key and stores it in the Enclave's vault on your server.
 3. **Check the result.** Expect `Made 1 desk(s): developer` and a `People:` line confirming access.
    If your team file also configures repositories, check the clone result for each one.
-4. **Hand the desk to the developer.** Give them the SSH address, EKKA organization, desk name, and a contact for problems.
-   For example: “Alex, SSH to `alex@desks.example.com`, sign in to the `acme` organization, and use
-   `developer`. [Follow these three steps](https://github.com/ekka-labs/ekka-agent-desks/blob/main/docs/SERVER.md#9-use-the-desks-as-yourself). If a step fails, send me the message.”
+4. **Hand the desk to the developer.** Give them the SSH address, EKKA organization, desk name, a contact for problems,
+   and the link to [section 9](#9-use-the-desks-as-yourself). Copy that link from the page you are reading now, so the
+   developer follows the same version of this guide. For example: “Alex, SSH to `alex@desks.example.com`, sign in to
+   the `acme` organization, and use `developer`. Follow the four steps at <the section 9 link>. If a step fails, send
+   me the message.”
 
 If EKKA reports `DESK_GRANT_NEEDS_ADMIN`, an organization owner or administrator needs to approve the
-permissions listed in the preview. If a model key was entered incorrectly, host 0.2.8 with EKKA 0.6.36
-keeps the saved value on retry and cannot replace it from the administrator's server login.
+permissions listed in the preview.
+
+**Replacing a saved key.** A key that was entered wrongly, has expired, or must be rotated is replaced by an
+organization owner or administrator, from their own login on the server, with EKKA 0.6.37 or later:
+
+```sh
+ekka desk key set services/<service>
+```
+
+`<service>` is the key's name in the desk file, the part after `services/`. Paste the new key at the hidden prompt.
+EKKA gives it to every provider that uses that key and prints one line for each:
+
+| Line | Meaning |
+|---|---|
+| `provider <name>: updated` | that provider now has the new key |
+| `provider <name>: already current` | that provider already had this key; nothing changed |
+| `provider <name>: failed <code> (retry: ekka desk key set services/<service>)` | that provider still has the old key |
+
+The command succeeds only when every provider has the new key. If one failed, run the same command again with the
+same key: it updates only the providers that still have the old one. A member who is not an administrator is
+refused before the key is asked for. On EKKA 0.6.36 and earlier, a saved key cannot be replaced from a login on the server.
 
 Running the same command again changes only what differs in the file. With nothing changed, it changes nothing and
 asks nothing. To make one more desk of one kind:
@@ -331,7 +354,11 @@ taken out of `users` loses access to that kind's desks. No install and no servic
 
 ## 9. Use the desks as yourself
 
-On host 0.2.8, these steps let you run a job and check its status. The answer text stays in the Enclave.
+These steps let you ask the agent on your desk a question and read its answer. Reading the answer needs EKKA 0.6.37 or
+later; on 0.6.36 and earlier you can run the job and check its status, and the answer text stays in the Enclave.
+
+**Once per organization, an administrator** adds the question plan and its prompt. The two files and the seven
+commands are in [`examples/ask-a-desk`](../examples/ask-a-desk/README.md).
 
 Your administrator gives you an SSH address, the EKKA organization, and a desk name. The examples below use
 `alex@desks.example.com` and a desk named `developer`. Substitute your own values.
@@ -363,20 +390,33 @@ Look for `desks/developer ready`. The list can also show other desks on this ser
 to you. If access was just granted and the backend refuses the first read, wait one minute and retry.
 If it still refuses, give the administrator your EKKA email, organization, and assigned desk name.
 
-**3. Run one job.** On the example's Claude desk, ask for a reply you can recognize:
+**3. Ask one question.** On the example's Claude desk, ask for a reply you can recognize:
 
 ```sh
-ekka plan run ekka.desk.ask.v1 --input desk=developer --input 'question=Reply with exactly DESK-CHECK-17.'
+ekka plan run ekka.example.desk.question.v1 --input desk=developer --input 'question=Reply with exactly DESK-CHECK-17.'
 ```
 
-EKKA prints a run ID and waits for an outcome. Keep that ID. To check later, type `ekka run show`
-followed by the ID from your own run.
+EKKA prints a run ID and waits for an outcome. Keep the full ID. A question usually takes 15 to 30 seconds. To
+check later, type `ekka run show` followed by the ID. Its step line says `ask_result=answered`, or
+`ask_result=context_missing` when what the question needed is not on the desk.
 
 | What you see | What to do |
 |---|---|
-| EKKA refuses to start the plan | Send the exact refusal, organization, desk name, and plan name to the administrator. Check for a run ID before retrying. |
-| The run failed and the reason names a rejected model key | Give the administrator the desk name and run ID. They manage the provider credential. |
-| The run completed | The job finished. The expected answer is `DESK-CHECK-17`. On host 0.2.8 with EKKA 0.6.36, a member's login can see the outcome but cannot read the answer from this server setup. Verification stops here on this release. |
+| EKKA refuses to start the plan | Send the exact refusal, organization, desk name, and plan name to the administrator. Check for a run ID before retrying. If the plan is not found, the administrator has not added it yet. |
+| The run failed and the reason names a rejected model key | Give the administrator the desk name and run ID. They replace the key (section 8). |
+| The run completed | Read the answer (step 4). |
+
+**4. Read the answer.**
+
+```sh
+ekka run show --output <run-id>
+```
+
+Use the full run ID. For the question above, it prints exactly `DESK-CHECK-17`. A run with no answer, such as a
+failed one, says so and prints nothing.
+
+Anyone who may use a desk can read the answers of every run on it, not only their own. A person without access to
+that desk is refused, even an organization owner. Use separate desks for work others must not read.
 
 When you finish using a shared server, run `ekka logout`.
 
@@ -410,9 +450,9 @@ Plainly, these are not part of this release on a Linux server:
 
 - **Talking with a desk (`ekka desk chat`).** It is refused on a server: a conversation needs a door this setup does
   not open. Start work on a desk with `ekka plan run`.
-- **Reading the receipts or the answer of a run EKKA placed for you.** `ekka receipts show <run>` works for a run you
-  made with a desk command, such as the create. For a job you start with `ekka plan run`, it is refused, and the
-  answer stays in the Enclave's own store on the server.
+- **Reading the receipts of a run EKKA placed for you.** `ekka receipts show <run>` works for a run you made with a
+  desk command, such as the create. For a job you start with `ekka plan run`, it is refused. Its answer is readable
+  with `ekka run show --output` (section 9).
 - **Full failure details.** `ekka run show <run-id>` can name the failed step and a reason such as a rejected
   model key. The agent's full error text stays on the server.
 - **Running install again after your desks exist.** Once a desk create has raised the desks grant, install ends
