@@ -29,7 +29,7 @@ Root and people with sudo on the server remain trusted administrators. Prepare t
 
 The gateway stores connected keys outside the desk. For the shipped Anthropic profile, Claude Code sees a placeholder;
 the gateway supplies the key to its authorized request to `api.anthropic.com`. Provider profiles name the destinations
-and programs that may use each key. The [desk create step](SERVER.md#8-make-the-desks) can store a missing key. Host 0.2.8 with EKKA 0.6.36 cannot replace a saved key from a named server login.
+and programs that may use each key. The [desk create step](SERVER.md#8-make-the-desks) can store a missing key. From EKKA 0.6.37, an organization owner or administrator replaces a saved key from their own login on the server with `ekka desk key set services/<service>` (see [Replacing a saved key](SERVER.md#8-make-the-desks)); EKKA 0.6.36 and earlier cannot.
 
 Public GitHub repositories need no token. The shipped policy lets `git` clone and fetch over HTTPS and blocks Git push.
 The GitHub rule permits repository reads across GitHub; it is not a repository-specific allowlist.

@@ -50,7 +50,7 @@ policy and providers.
 | `ekka desk start <name>` | Start it again, and wait until it is ready. |
 | `ekka desk delete <name>` | Delete a desk and its work folder. |
 
-Use `desk create` after install to make the first desk. Commands that require the Enclave’s local desk records, including `desk delete` on 0.6.36, are unavailable from a named server login.
+Use `desk create` after install to make the first desk. Commands that require the Enclave’s local desk records, including `desk delete` on 0.6.37 and earlier, are unavailable from a named server login.
 
 `ekka desk show <name>` (a desk's pins and required grant) and `ekka desk repin <name>` (approve the desk now holding
 a name, after it was replaced or its policy changed) read and write the Enclave's own desk records, in its home on
@@ -80,8 +80,8 @@ A *provider profile* says which programs on a desk may use a key, and which host
 | `ekka desk connections` | The keys your desks may use. Names only, never values. |
 | `ekka desk disconnect <name>` | Detach a key from every desk that uses it. |
 
-The [create step](SERVER.md#8-make-the-desks) accepts a missing key through a hidden prompt. Replacing a
-saved key from a named server login is unavailable on EKKA 0.6.36.
+The [create step](SERVER.md#8-make-the-desks) accepts a missing key through a hidden prompt.
+From EKKA 0.6.37, an organization owner or administrator replaces a saved key from their own login on the server with `ekka desk key set services/<service>` (see [Replacing a saved key](SERVER.md#8-make-the-desks)); EKKA 0.6.36 and earlier cannot.
 
 ## Files on a desk
 

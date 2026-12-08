@@ -78,7 +78,7 @@ conversation. A laptop's download command against this server is refused by EKKA
 ## Connect a provider's key
 
 Use the [desk create step](SERVER.md#8-make-the-desks) to supply a missing provider key at a hidden prompt.
-On host 0.2.8 with EKKA 0.6.36, a named administrator cannot replace a saved key from their server login.
+From EKKA 0.6.37, an organization owner or administrator replaces a saved key from their own login on the server with `ekka desk key set services/<service>` (see [Replacing a saved key](SERVER.md#8-make-the-desks)); EKKA 0.6.36 and earlier cannot.
 
 ## Onboarding a project: the discovery window
 
