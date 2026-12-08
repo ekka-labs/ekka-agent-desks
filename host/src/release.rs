@@ -799,13 +799,13 @@ pub(crate) mod tests {
         );
         assert_eq!(desk.image_id, config, "this architecture's config");
         assert_eq!(p.meter_image, "", "a server has no meter");
-        // EKKA's ekka for this server: the archive get.ekka.ai publishes for v0.6.36 and this architecture.
+        // EKKA's ekka for this server: the archive get.ekka.ai publishes for v0.6.37 and this architecture.
         let ekka = p.ekka.as_ref().unwrap();
-        assert_eq!(ekka.version, "0.6.36");
+        assert_eq!(ekka.version, "0.6.37");
         let want = if ARCH == "x86_64" {
-            "68b2d307bcafefeb42d7a0ec2364ec4f7368ded1a6a208934266c58c7cb08ce0"
+            "8b2db365b1d6a1b39f07c6aa5ad79b3d4483cad291ab5db033b6a3692246c329"
         } else {
-            "88ab8eb42f325c4f2f34258f01ca2da62b762eb2ae87e3c5ac69e8226a982b33"
+            "e694bda5eaf21280bb192393c4e3590260fbddc23fce2555f4732c8e83eb861e"
         };
         assert_eq!(ekka.archive_sha256, want);
     }

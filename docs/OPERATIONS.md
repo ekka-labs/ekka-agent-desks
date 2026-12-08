@@ -50,7 +50,7 @@ were created, correct the reported problem before retrying.
 
 ## Upgrades
 
-On host 0.2.8, install restarts existing desks. Once a desk create has raised the desk grant, install can
+On host 0.2.9 and earlier, install restarts existing desks. Once a desk create has raised the desk grant, install can
 also end `not ready`. Defer upgrades of servers with desks until that limitation is resolved.
 See the [server guide](SERVER.md#not-in-this-release).
 

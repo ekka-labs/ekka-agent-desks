@@ -5,7 +5,7 @@
 **Already have a desk?** Go straight to [Use the desks as yourself](#9-use-the-desks-as-yourself).
 You need your own SSH login, your EKKA account, and the name of the desk your administrator assigned to you.
 
-**Setting up a new server?** This walkthrough covers host 0.2.8 with EKKA 0.6.36. It takes you from a fresh Ubuntu machine to one desk named `developer`.
+**Setting up a new server?** This walkthrough covers host 0.2.9 with EKKA 0.6.37. It takes you from a fresh Ubuntu machine to one desk named `developer`.
 You need sudo on the server and an owner or administrator account in your EKKA organization.
 Have the developer's EKKA email, a private Git repository for your desk file, and a full Anthropic API key ready.
 The example runs one Claude job without cloning any application code.
@@ -51,7 +51,7 @@ missing. `ekka-desk-host` does not change SSH or the firewall.
 curl -fsSL https://get.ekka.ai/desk-host/install.sh | sudo sh
 ```
 
-This places the latest stable release and prints its version. To reproduce this walkthrough with host 0.2.8, append `-s -- --version 0.2.8` after `sudo sh`. It checks the release's sha256 and its signature by
+This places the latest stable release and prints its version. To reproduce this walkthrough with host 0.2.9, append `-s -- --version 0.2.9` after `sudo sh`. It checks the release's sha256 and its signature by
 this repository's release workflow before it places the program, and ends with `Next: sudo ekka-desk-host install`.
 The script is public: read it first if you like,
 or place by hand with the block in [host/README.md](../host/README.md#on-a-linux-server), which makes the same
@@ -150,7 +150,7 @@ ready
 ```
 
 If the initial installation stops before any desk exists, read the reason and correct it before retrying.
-On host 0.2.8, rerunning install restarts desks and can end `not ready` after a desk grant has been raised.
+On host 0.2.9 and earlier, rerunning install restarts desks and can end `not ready` after a desk grant has been raised.
 For an existing server, start with the status check below.
 
 A server's Enclave, gateway and `desks` agent are production class. EKKA sends production work only to production
@@ -278,7 +278,7 @@ through EKKA's `github` rule, and is smaller.
 | `[providers.<name>]` `credentials` | yes, for each provider | a table of `<credential> = "vault:services/<name>"`, or `{}` for a provider that takes no key. One key per service: providers that share a service share its key |
 | `[providers.<name>]` `missing` | no | `"prompt"`: when the vault holds no key for this provider's service, the create asks for it once, at a hidden prompt (section 8). Without it, a missing key stops the create, which names the key |
 | `[desks.<kind>]` | at least one kind | the kind's name: 1 to 41 lowercase letters, digits and hyphens, starting with a letter |
-| `creators` | yes | EKKA emails of the intended creators. Version 0.2.8 records this field; the desk grant controls who can create a desk. |
+| `creators` | yes | EKKA emails of the intended creators. Version 0.2.9 records this field; the desk grant controls who can create a desk. |
 | `users` | yes | EKKA sign-in emails of the people who may use desks of this kind |
 | `providers` | yes | names from `[providers]` |
 | `image`, `resources` | no | the kind's own tables, written as the project's; used instead of the project's table, the whole table |
