@@ -50,8 +50,13 @@ were created, correct the reported problem before retrying.
 
 ## Upgrades
 
-On host 0.2.9 and earlier, install restarts existing desks. Once a desk create has raised the desk grant, install can
-also end `not ready`. Defer upgrades of servers with desks until that limitation is resolved.
+Install restarts existing desks: run it when no desk is working.
+
+From host 0.2.10 (EKKA 0.6.38), install keeps a desks grant that a desk create raised, and loads any new rule file
+placed in `/etc/ekka-desk-host/profiles/`. It writes, reads back and removes nothing in that grant. It ends `ready`
+only if this server's own default desk create still passes the grant. If not, it ends `not ready` with
+`DESK_GRANT_KEPT_CANNOT_SERVE` and the reason, and an administrator runs `ekka desk grant update`. Your desks keep
+working either way. Host 0.2.9 and earlier ended `not ready` once a desk create had raised the grant.
 See the [server guide](SERVER.md#not-in-this-release).
 
 ## What is exposed, and to whom
