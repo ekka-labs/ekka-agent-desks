@@ -2,17 +2,17 @@
 
 [Back to the start](../README.md)
 
-This page describes the repository-specific ask template. The host installer does not install it. To run your first job as a member, use the [shared ask plan in the developer walkthrough](SERVER.md#9-use-the-desks-as-yourself). The walkthrough also explains which results a member can read on this release.
+This page describes the repository-specific ask template. The host installer does not install it. To run your first job as a member, use the [shared ask workflow in the developer walkthrough](SERVER.md#9-use-the-desks-as-yourself). The walkthrough also explains which results a member can read on this release.
 
 The template is [`ekka/plans/ask.json`](../ekka/plans/ask.json).
 
-## What the ask plan does
+## What the ask workflow does
 
 **Why:** the answer comes from the code on the desk, at a known commit, not from what a model remembers. Repository
 files stay on the desk. The selected model provider receives the code context the agent sends for inference; EKKA's
 control plane does not receive your repository.
 
-Each desk has its own ask plan, `ekka.example.desk.ask.<desk>.v1`, with the desk name in camelCase. It takes one
+Each desk has its own ask workflow, `ekka.example.desk.ask.<desk>.v1`, with the desk name in camelCase. It takes one
 input, the question:
 
 ```sh
@@ -20,7 +20,7 @@ ekka plan run ekka.example.desk.ask.codeDesk.v1 \
   --input question="How does a user reset their password, from the request to the email? Cite the files and lines."
 ```
 
-The plan name without a version runs its newest version. Each run writes its answer once, and the Enclave collects it
+The workflow name without a version runs its newest version. Each run writes its answer once, and the Enclave collects it
 with that run, so two people asking get two answers. The run succeeds only when the Enclave collected an answer file.
 
 The answer names the repository and commit it read, and points to files and lines. Check a cited file and line

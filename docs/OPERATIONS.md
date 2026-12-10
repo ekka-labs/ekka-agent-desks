@@ -57,7 +57,7 @@ placed in `/etc/ekka-desk-host/profiles/`. It writes, reads back and removes not
 only if this server's own default desk create still passes the grant. If not, it ends `not ready` with
 `DESK_GRANT_KEPT_CANNOT_SERVE` and the reason, and an administrator runs `ekka desk grant update`. Your desks keep
 working either way. Host 0.2.9 and earlier ended `not ready` once a desk create had raised the grant.
-See the [server guide](SERVER.md#not-in-this-release).
+See the [server guide](SERVER.md#coming-in-later-releases).
 
 ## What is exposed, and to whom
 
@@ -87,8 +87,8 @@ From EKKA 0.6.37, an organization owner or administrator replaces a saved key fr
 
 ## Onboarding a project: the discovery window
 
-Not in this release, nor are project desks and private registries. See
-[Not in this release](SERVER.md#not-in-this-release).
+The discovery window, project desks and private registries come in a later release. See
+[Coming in later releases](SERVER.md#coming-in-later-releases).
 
 ## The published desk image
 

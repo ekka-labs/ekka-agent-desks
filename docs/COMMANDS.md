@@ -12,7 +12,7 @@ It acts as root only from its root-owned copy, `/usr/local/libexec/ekka-desk-hos
 
 | Command | What it does |
 |---|---|
-| `sudo ekka-desk-host install` | Install on a prepared server. Sign in when prompted and choose your organization. See the [existing-desk limits](SERVER.md#not-in-this-release) before running it again. |
+| `sudo ekka-desk-host install` | Install on a prepared server. Sign in when prompted and choose your organization. See the [notes on existing desks](SERVER.md#coming-in-later-releases) before running it again. |
 | `sudo ekka-desk-host status` | Read the host checks and the reason for each failure. Add `--json` for structured output. |
 | `sudo ekka-desk-host doctor` | Run the host checks and live diagnostics. |
 | `sudo ekka-desk-host uninstall` | Stops and removes the services and programs. Keeps the Enclave, its keys, the gateway's state and every desk. |
@@ -33,10 +33,10 @@ Each person runs these as themselves. Nobody needs `sudo`.
 
 ## Desks
 
-A desk change runs a plan through the server's Enclave, so EKKA checks it and records it. `status` and
+A desk change runs a workflow through the server's Enclave, so EKKA checks it and records it. `status` and
 `policy show` run `ekka.desk.read.v2`. `create`, `delete`, `stop`, `start`, `policy set`, `allow`, `deny` and
-`disconnect` run `ekka.desk.write.v2`. Only an organization owner or administrator may run either plan. Each
-plan calls the API gate of the Enclave its run is placed on, so one pair serves every desk server of the
+`disconnect` run `ekka.desk.write.v2`. Only an organization owner or administrator may run either workflow. Each
+workflow calls the API gate of the Enclave its run is placed on, so one pair serves every desk server of the
 organization. The backend adapter then checks each change against the server's limits: the allowed image,
 policy and providers.
 
@@ -91,18 +91,19 @@ Nothing runs in a desk outside EKKA, and nothing copies files into or out of one
 |---|---|
 | `ekka desk upload <name> <local> [<folder>]` | Refused. Put the files in the repository the desk clones. |
 | `ekka desk download <name> <path> [<folder>]` | Refused. |
-| `ekka desk shell <name> [-- <command>]` | Not a command: `ekka` answers "unrecognized subcommand". To work with a desk's agent, run a plan whose job step names the desk. |
+| `ekka desk shell <name> [-- <command>]` | Not a command: `ekka` answers "unrecognized subcommand". To work with a desk's agent, run a workflow whose job step names the desk. |
 
-## Plans, grants and records
+## Workflows, grants and records
 
-Work on a desk is a *plan*: steps EKKA checks, runs on your Enclave, and signs.
+Work on a desk is a *workflow*: steps EKKA checks, runs on your Enclave, and signs. In commands and files it is
+called a `plan`.
 
 | Command | What it does |
 |---|---|
-| `ekka plan list` | Plans visible to your account. EKKA checks permission when you start work. |
-| `ekka plan run <plan> --input <key>=<value>` | Run a plan and wait for it. |
-| `ekka plan validate <file>` | Check a plan file; prints any grant it still needs. |
-| `ekka plan create <file>` | Create a plan from a file. |
+| `ekka plan list` | Workflows visible to your account. EKKA checks permission when you start work. |
+| `ekka plan run <plan> --input <key>=<value>` | Run a workflow and wait for it. |
+| `ekka plan validate <file>` | Check a workflow file; prints any grant it still needs. |
+| `ekka plan create <file>` | Create a workflow from a file. |
 | `ekka gate grant list` | The grants your organization has issued. |
 | `ekka gate grant revoke <id>` | Take one back. |
 | `ekka decide list` | The decisions waiting on you. |
@@ -117,5 +118,5 @@ Work on a desk is a *plan*: steps EKKA checks, runs on your Enclave, and signs.
 
 `ekka run show --output <run-id>` shows a run's answer from the Enclave's own store. That store is on the server, and
 only the Enclave's service user can read it. Reading it as a person is not in this release
-([Not in this release](SERVER.md#not-in-this-release)). This setup serves no downloads to laptops
+([Coming in later releases](SERVER.md#coming-in-later-releases)). This setup serves no downloads to laptops
 ([No remote door](OPERATIONS.md#no-remote-door)).

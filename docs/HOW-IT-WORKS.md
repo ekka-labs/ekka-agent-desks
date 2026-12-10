@@ -25,10 +25,10 @@ The roles are simple. **People** set desks up, connect the company's keys, give 
 | **Desk** | A workspace OpenShell isolates for one agent's job, with the repositories it needs. The agent works here, and only here. | your machine |
 | **Gateway** | NVIDIA's OpenShell gateway. It creates desks, holds your keys and enforces each desk's network policy. | your machine |
 | **Enclave** | EKKA's counterpart on your machine, there to keep your data private. It carries out the work EKKA's cloud allowed, holds secrets in its own vault, and answers OpenShell before every action that matters. | your machine |
-| **EKKA cloud** | Decides: checks each step of a plan against your grants, keeps the prompts, and signs the record. It never needs your code or your keys. | EKKA |
+| **EKKA cloud** | Decides: checks each step of a workflow against your grants, keeps the prompts, and signs the record. It never needs your code or your keys. | EKKA |
 | **Desk pass** | A short-lived pass EKKA issues to a person for one gateway. It is how a person signs in to the gateway; there is no password store on your machine. | EKKA |
 
-Repository copies and provider credentials are held on your server. The model provider receives the code context sent by the agent. EKKA's cloud receives the plan, run inputs such as your question, decisions, and execution records.
+Your code, provider keys and answers stay on your server. The agent shares code context with the model provider you choose. EKKA's cloud handles what governs the work: the workflow and the inputs that start it, decisions, and the signed record.
 
 ## Every OpenShell action EKKA checks
 
@@ -80,9 +80,9 @@ ekka plan run ekka.example.desk.ask.codeDesk.v1 --input question="..."     # the
   6. EKKA signs the record: who asked, which plan and prompt, which desk, what came back
 ```
 
-- **Prompts are versioned.** A plan names a prompt and its version (`desk-ask` and its version, in `ekka/plans/ask.json`). EKKA keeps the text; a version never changes. If the text the Enclave receives differs from its SHA-256, the job does not start.
+- **Prompts are versioned.** A workflow names a prompt and its version (`desk-ask` and its version, in `ekka/plans/ask.json`). EKKA keeps the text; a version never changes. If the text the Enclave receives differs from its SHA-256, the job does not start.
 - **Grants say what an agent may touch.** Install creates one agent for desk work, the *desks agent*, with grants for desk administration. The administrator creates the first desk from the team file and reviews the access changes in the preview. Remove a grant, and what it allowed stops. Read grants with `ekka gate grant list`.
-- **Decisions wait for a person.** A plan can stop and ask a person to decide before it continues. See them with `ekka decide list`, answer with `ekka decide answer`.
+- **Decisions wait for a person.** A workflow can stop and ask a person to decide before it continues. See them with `ekka decide list`, answer with `ekka decide answer`.
 - **Records are tamper-evident.** They are signed and chained, so any later change would show. Read one with `ekka receipts show <run>`; check the whole record with `ekka receipts verify`.
 
 ## What a desk can reach

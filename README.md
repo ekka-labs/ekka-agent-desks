@@ -21,24 +21,25 @@ every desk starts from. Desks run on [NVIDIA OpenShell](https://github.com/NVIDI
 | Part | Responsibility |
 |---|---|
 | **NVIDIA OpenShell** | Isolates the agent's workspace, enforces its network policy, and supplies keys to allowed requests. |
-| **EKKA** | Checks permission for each plan step and desk change, runs approved work through its Enclave on your server, and signs the record. |
+| **EKKA** | Checks permission for each workflow step and desk change, runs approved work through its Enclave on your server, and signs the record. |
 | **This repository** | `ekka-desk-host`, the desk base image, the desk policy, and the provider profiles. |
 
-A **desk** is the agent's isolated workspace. A **plan** is the work it runs. A **grant** gives an agent permission
-to use a resource.
+A **desk** is the agent's isolated workspace. A **workflow** is the work it runs (in commands and files it is
+called a `plan`). A **grant** gives an agent permission to use a resource.
 
 ## Scope and data handling
 
-Repository copies live on your server. The model provider receives the code context the agent sends. EKKA receives plan inputs, including the question you type, and execution records. Keep source code and credentials out of the question. Read [security and data handling](docs/SECURITY.md)
-before using private code.
+Your code, keys and answers stay on your server. The agent shares code context with the model provider you choose,
+and EKKA handles the instructions that start each workflow and its signed record. Ask about the work in plain words:
+the code and its keys are already where the agent needs them. For the full picture, read [security and data handling](docs/SECURITY.md).
 
 ## Documentation
 
 | Guide | What you will learn |
 |---|---|
 | [Install a server](docs/SERVER.md) | Prepare the machine, install, check it, and use desks as yourself. |
-| [Set up repositories](docs/SET-UP-YOUR-DESK.md) | What the example setup plan does on a desk. |
-| [Ask your code](docs/ASK-YOUR-CODE.md) | What the example ask plan does, and what it keeps. |
+| [Set up repositories](docs/SET-UP-YOUR-DESK.md) | What the example setup workflow does on a desk. |
+| [Ask your code](docs/ASK-YOUR-CODE.md) | What the example ask workflow does, and what it keeps. |
 | [How it works](docs/HOW-IT-WORKS.md) | The components, the checks, and how a job runs. |
 | [Command reference](docs/COMMANDS.md) | `ekka-desk-host` and `ekka` desk commands. |
 | [Operations](docs/OPERATIONS.md) | What runs, where things are, upgrades, and troubleshooting. |
