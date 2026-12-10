@@ -7,10 +7,10 @@ the machine. This page describes a server installed with `ekka-desk-host`.
 
 ## Permissions and desk changes
 
-- **Job permission:** EKKA checks each plan step against the executing agent's grant before it runs.
-- **Administration:** a desk change runs as a governed plan through the Enclave and the backend adapter. EKKA signs the
+- **Job permission:** EKKA checks each workflow step against the executing agent's grant before it runs.
+- **Administration:** a desk change runs as a governed workflow through the Enclave and the backend adapter. EKKA signs the
   authorization for the request; the adapter checks it against its limits, including the allowed image, policy and
-  provider digests. Only an organization owner or administrator may run the desk write plan.
+  provider digests. Only an organization owner or administrator may run the desk write workflow.
 - **Separate identities:** the Enclave's job identity runs approved work. The adapter uses its own key for authorized
   desk changes. A person signs in to the gateway with an EKKA desk pass, issued by EKKA for this server's gateway.
   There is no password store and no sign-in service on the server.
@@ -53,7 +53,7 @@ describes what remains.
 |---|---|
 | Repository files | Your server; relevant code context goes to your selected model provider for inference |
 | Connected API keys | The OpenShell gateway on your server; supplied to authorized provider requests |
-| Question and other run inputs | EKKA, as part of the plan |
+| Question and other run inputs | EKKA, as part of the workflow |
 | Answer file | The desk, and the Enclave's local run store on your server |
 | Run evidence | Signed instructions, requester identity, outcome and output digests in the run's records |
 | Optional requester name/email snapshot | Retained in local receipts and exports; it grants no authority |

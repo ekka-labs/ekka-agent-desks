@@ -11,9 +11,9 @@ everything else.
 - [Use your assigned desk](SERVER.md#9-use-the-desks-as-yourself) if you have a server login and want to run a first job.
 
 The [repository setup template](SET-UP-YOUR-DESK.md) and [repository question template](ASK-YOUR-CODE.md)
-are additional examples for plan authors.
+are additional examples for workflow authors.
 
-What this release does not do yet is listed in [Not in this release](SERVER.md#not-in-this-release).
+What comes next is listed in [Coming in later releases](SERVER.md#coming-in-later-releases).
 
 ## Understand the integration
 
@@ -32,9 +32,9 @@ What this release does not do yet is listed in [Not in this release](SERVER.md#n
 
 ## Where data goes
 
-Repository copies stay on your server. The model provider receives the code context sent by the agent. EKKA receives
-plan inputs, including questions, and execution records. See [security and data](SECURITY.md) before connecting
-private repositories.
+Your code, keys and answers stay on your server. The agent shares code context with the model provider you choose,
+and EKKA handles the instructions that start each workflow and its signed record. For the full picture, see
+[security and data](SECURITY.md).
 
 ## Source and licenses
 

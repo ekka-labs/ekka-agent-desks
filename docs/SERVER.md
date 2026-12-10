@@ -137,7 +137,7 @@ afterwards with no second sign-in (section 8).
 4. Pulls the desk image by the digest pinned in [`deploy/pins.json`](../deploy/pins.json).
 5. Makes the installation's own certificate authority and the gateway's certificate, for `127.0.0.1` only.
 6. Enrolls the Enclave in your organization, registers the gateway with EKKA and sets it up, and makes the `desks`
-   agent and its desk administration plans. It makes no desk: desks come from your desk file (section 8). It loads each rule file you placed (section 4).
+   agent and its desk administration workflows. It makes no desk: desks come from your desk file (section 8). It loads each rule file you placed (section 4).
 7. Starts three systemd services, `ekka-enclave`, `ekka-gateway` and `ekka-backend`. The Enclave keeps only its own
    identity; your sign-in stays yours, in your home.
 
@@ -357,7 +357,7 @@ taken out of `users` loses access to that kind's desks. No install and no servic
 These steps let you ask the agent on your desk a question and read its answer. Reading the answer needs EKKA 0.6.37 or
 later; on 0.6.36 and earlier you can run the job and check its status, and the answer text stays in the Enclave.
 
-**Once per organization, an administrator** adds the question plan and its prompt. The two files and the seven
+**Once per organization, an administrator** adds the question workflow and its prompt. The two files and the seven
 commands are in [`examples/ask-a-desk`](../examples/ask-a-desk/README.md).
 
 Your administrator gives you an SSH address, the EKKA organization, and a desk name. The examples below use
@@ -402,7 +402,7 @@ check later, type `ekka run show` followed by the ID. Its step line says `ask_re
 
 | What you see | What to do |
 |---|---|
-| EKKA refuses to start the plan | Send the exact refusal, organization, desk name, and plan name to the administrator. Check for a run ID before retrying. If the plan is not found, the administrator has not added it yet. |
+| EKKA refuses to start the workflow | Send the exact refusal, organization, desk name, and workflow name to the administrator. Check for a run ID before retrying. If the workflow is not found, the administrator has not added it yet. |
 | The run failed and the reason names a rejected model key | Give the administrator the desk name and run ID. They replace the key (section 8). |
 | The run completed | Read the answer (step 4). |
 
@@ -444,9 +444,9 @@ Keep each rule in the same repository as the desk file, at `rules/<name>.yaml`, 
 - A rule is a plain file (a link is refused), at most 64 KiB. Its `id` is its file name, and the name may not be one
   EKKA ships, such as `github`.
 
-## Not in this release
+## Coming in later releases
 
-Plainly, these are not part of this release on a Linux server:
+These are on the way for Linux servers. Where this release already has another way to do it, it is shown:
 
 - **Talking with a desk (`ekka desk chat`).** It is refused on a server: a conversation needs a door this setup does
   not open. Start work on a desk with `ekka plan run`.
