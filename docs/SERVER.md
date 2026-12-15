@@ -5,7 +5,7 @@
 **Already have a desk?** Go straight to [Use the desks as yourself](#9-use-the-desks-as-yourself).
 You need your own SSH login, your EKKA account, and the name of the desk your administrator assigned to you.
 
-**Setting up a new server?** This walkthrough covers host 0.2.10 with EKKA 0.6.38. It takes you from a fresh Ubuntu machine to one desk named `developer`.
+**Setting up a new server?** This walkthrough covers host 0.2.11 with EKKA 0.6.39. It takes you from a fresh Ubuntu machine to one desk named `developer`.
 You need sudo on the server and an owner or administrator account in your EKKA organization.
 Have the developer's EKKA email, a private Git repository for your desk file, and a full Anthropic API key ready.
 The example runs one Claude job without cloning any application code.
@@ -51,7 +51,7 @@ missing. `ekka-desk-host` does not change SSH or the firewall.
 curl -fsSL https://get.ekka.ai/desk-host/install.sh | sudo sh
 ```
 
-This places the latest stable release and prints its version. To reproduce this walkthrough with host 0.2.10, append `-s -- --version 0.2.10` after `sudo sh`. It checks the release's sha256 and its signature by
+This places the latest stable release and prints its version. To reproduce this walkthrough with host 0.2.11, append `-s -- --version 0.2.11` after `sudo sh`. It checks the release's sha256 and its signature by
 this repository's release workflow before it places the program, and ends with `Next: sudo ekka-desk-host install`.
 The script is public: read it first if you like,
 or place by hand with the block in [host/README.md](../host/README.md#on-a-linux-server), which makes the same
@@ -273,15 +273,16 @@ through EKKA's `github` rule, and is smaller.
 | `[policy]` `read`, `write` | no | leave them empty, `[]` |
 | `[resources]` `cpus`, `memory_mib`, `max_sessions` | yes, unless every kind has its own `resources` | CPUs 1 to 256; memory 256 to 4194304 MiB; jobs at once 1 to 32 |
 | `[grant]` `scope` | yes | `"this-desk"` |
-| `[grant]` `job_agents` | yes | must include `"desks"` |
+| `[grant]` `job_agents` | yes | the agents whose workflows may run jobs on the desks: 1 to 16 agent codes, each once. `"desks"` is your organization's own desks agent; `ekka desk ask` and `ekka desk chat` are its workflows |
 | `[providers.<name>]` `profile` | yes, for each provider | `"ekka:<name>"` for a rule EKKA ships (`claude-code`, `codex`, `github`, `bitbucket`, `npm-registries`), or `"repo:rules/<name>.yaml"` for your organization's own rule (below) |
 | `[providers.<name>]` `credentials` | yes, for each provider | a table of `<credential> = "vault:services/<name>"`, or `{}` for a provider that takes no key. One key per service: providers that share a service share its key |
 | `[providers.<name>]` `missing` | no | `"prompt"`: when the vault holds no key for this provider's service, the create asks for it once, at a hidden prompt (section 8). Without it, a missing key stops the create, which names the key |
 | `[desks.<kind>]` | at least one kind | the kind's name: 1 to 41 lowercase letters, digits and hyphens, starting with a letter |
-| `creators` | yes | EKKA emails of the intended creators. Version 0.2.10 records this field; the desk grant controls who can create a desk. |
+| `creators` | yes | EKKA emails of the intended creators. Version 0.2.11 records this field; the desk grant controls who can create a desk. |
 | `users` | yes | EKKA sign-in emails of the people who may use desks of this kind |
 | `providers` | yes | names from `[providers]` |
 | `image`, `resources` | no | the kind's own tables, written as the project's; used instead of the project's table, the whole table |
+| `job_agents` | no | the kind's own list, written as the project's; used instead of the project's list, the whole list (from EKKA 0.6.39) |
 | `repos` | no | a list of `{ name, url, branch, provider }`. `url` is HTTPS with no user or password in it. `provider` must be in this kind's `providers` |
 
 **Name each provider after its rule.** Write `[providers.claude-code]` for `ekka:claude-code`, and
@@ -289,6 +290,26 @@ through EKKA's `github` rule, and is smaller.
 
 **One Git connection per host in a kind.** A kind may not attach two providers that reach the same Git host. For
 example, `developer` above cannot have both `github` and `github-push`.
+
+**Who may run jobs on a desk.** A workflow belongs to an agent, and it can run a job on a desk only when that agent
+holds a job grant on the desk. The create gives that grant to the agents in `job_agents`, and to no other agent.
+Most desks name `"desks"`, so that `ekka desk ask` and `ekka desk chat` work on them. A desk that should run only
+the workflows of one agent names that agent in its kind, and leaves `"desks"` out:
+
+```toml
+[desks.checks]
+creators = ["admin@example.com"]
+users = ["admin@example.com"]
+providers = ["github"]
+job_agents = ["desk-check"]   # only this agent's workflows run jobs here
+```
+
+On that desk `ekka desk ask` is refused with `desk_not_granted`, for every user. The create says what it did:
+`Jobs: this desk may run work for desk-check (added).` It ends no grant. If another agent already holds a job grant
+on the desk, the create names it and prints the command an owner or admin ends it with. An agent code your
+organization does not have stops the create after the desk is made, with `DESK_JOBS_NOT_GRANTED`, and no agent is
+granted; correct the file and run the same command again. Before EKKA 0.6.39 the list had to include `"desks"`, and
+only that agent was granted.
 
 **The file never holds a key.** Anything shaped like a key, or a URL with a user or password in it, is refused, also
 in a comment. Keys are typed once, at a hidden prompt, and kept in the Enclave's vault (section 8).

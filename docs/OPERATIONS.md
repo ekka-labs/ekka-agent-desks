@@ -57,6 +57,12 @@ placed in `/etc/ekka-desk-host/profiles/`. It writes, reads back and removes not
 only if this server's own default desk create still passes the grant. If not, it ends `not ready` with
 `DESK_GRANT_KEPT_CANNOT_SERVE` and the reason, and an administrator runs `ekka desk grant update`. Your desks keep
 working either way. Host 0.2.9 and earlier ended `not ready` once a desk create had raised the grant.
+
+From host 0.2.11 (EKKA 0.6.39), the desk file names the agents whose workflows may run jobs on each desk, and a desk
+kind may name its own (see the [server guide](SERVER.md), "Who may run jobs on a desk"). An upgrade changes no job
+grant: a desk made before keeps the grants it has, so the desks agent can still run jobs on it. To end that on one
+desk, an owner or admin finds the grant with `ekka gate grant list` (capability `job.run`, resource `desks/<desk>`)
+and runs `ekka gate grant revoke <grant id>`. After that `ekka desk ask` is refused on that desk.
 See the [server guide](SERVER.md#coming-in-later-releases).
 
 ## What is exposed, and to whom
