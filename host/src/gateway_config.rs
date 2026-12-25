@@ -222,6 +222,14 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_day_of_desk_jobs_fits_the_gateways_records() {
+        let (_, _, text) = render_sample();
+        let t: Table = text.parse().unwrap();
+        let limit = get(&t, &["openshell", "gateway", "mutation_admission_limit_per_caller"]).unwrap().as_integer();
+        assert_eq!(limit, Some(20000));
+    }
+
+    #[test]
     fn every_governed_binding_of_the_template_is_kept() {
         let (_, _, text) = render_sample();
         let got: Table = text.parse().unwrap();

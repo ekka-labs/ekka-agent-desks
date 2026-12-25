@@ -11,6 +11,8 @@ bind_address = "0.0.0.0:8080"
 health_bind_address = "0.0.0.0:8081"
 compute_driver = "docker"
 policy_validation_failure_mode = "fail_closed"
+mutation_admission_limit_per_caller = 20000        # one record per desk job, kept 24 hours, all desks together. At
+                                                   # OpenShell's own 1000 a busy server refuses every job for a day
 guest_tls_ca = "/tls/ca.crt"                       # what desk supervisors trust for the gateway (CA only)
 
 [openshell.gateway.tls]
