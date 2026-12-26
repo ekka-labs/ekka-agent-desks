@@ -19,7 +19,31 @@ use crate::platform::os::{
     Layout, CA_CERT, GATEWAY_PORT, HEALTH_PORT, JWT_KID, JWT_PUBLIC, JWT_SIGNING, LEAF_CERT, LEAF_KEY,
 };
 use crate::release::Pins;
-use crate::tls::GATEWAY_IP;
+use crate::tls::{GATEWAY_IP, STEP_HOOK_PORT};
+
+/// The step hook's name in a desk's policy and in this file, and the audience its callers' tokens are for.
+const STEP_HOOK: &str = "ekka-step";
+const STEP_HOOK_AUDIENCE: &str = "urn:openshell:extension:middleware:ekka-step";
+
+fn step_hook_endpoint() -> String {
+    format!("https://{GATEWAY_IP}:{STEP_HOOK_PORT}")
+}
+
+/// The one registration of the Enclave's step hook: HTTP requests, before any credential is added. The gateway
+/// asks the hook about itself when it starts, over TLS this installation's CA vouches for, and does not start when
+/// it is not there.
+fn step_hook_registration(ca: &Path) -> Table {
+    let mut m = Table::new();
+    m.insert("name".into(), STEP_HOOK.into());
+    m.insert("grpc_endpoint".into(), step_hook_endpoint().into());
+    m.insert("tls_ca_cert_path".into(), path(ca));
+    m.insert("audience".into(), STEP_HOOK_AUDIENCE.into());
+    m.insert("max_payload_bytes".into(), Value::Integer(4096));
+    m.insert("timeout".into(), "2s".into());
+    m.insert("binding_policy".into(), "exact".into());
+    m.insert("bindings".into(), Value::Array(vec!["http_request_pre_credentials".into()]));
+    m
+}
 
 const HEADER: &str = "# Written by ekka-desk-host from deploy/gateway/gateway.toml.template. Do not edit: install \
 writes it again.\n# The governed bindings are the template's; this file changes only addresses, paths and sign-in.\n";
@@ -39,8 +63,8 @@ fn path(p: &Path) -> Value {
     Value::String(p.display().to_string())
 }
 
-/// The gateway's configuration for this installation.
-pub fn render(l: &Layout, oidc: &Gateway, docker_socket: &Path, pins: &Pins) -> Result<String> {
+/// The gateway's configuration for this installation, with the Enclave's step hook registered when `step_hook`.
+pub fn render(l: &Layout, oidc: &Gateway, docker_socket: &Path, pins: &Pins, step_hook: bool) -> Result<String> {
     let mut t: Table = kit::GATEWAY_TEMPLATE.parse().map_err(|e| failed(format!("the gateway template: {e}")))?;
     let tls = l.tls_dir();
     {
@@ -93,6 +117,11 @@ pub fn render(l: &Layout, oidc: &Gateway, docker_socket: &Path, pins: &Pins) -> 
         i.as_table_mut()
             .ok_or_else(|| failed("the gateway template has an interceptor that is not a table"))?
             .insert("grpc_endpoint".into(), endpoint.clone().into());
+    }
+    if step_hook {
+        let mut supervisor = Table::new();
+        supervisor.insert("middleware".into(), Value::Array(vec![step_hook_registration(&tls.join(CA_CERT)).into()]));
+        table(&mut t, &["openshell"])?.insert("supervisor".into(), supervisor.into());
     }
     let found = findings(&t);
     if !found.is_empty() {
@@ -182,6 +211,17 @@ pub fn findings(t: &Table) -> Vec<String> {
             bad("an interceptor is reached over something other than a local socket");
         }
     }
+    // What decides which requests leave a desk: only this installation's Enclave, reached exactly as registered.
+    // Any other key (an insecure transport, say) or value is a finding, not only the ones known to be bad today.
+    match get(t, &["openshell", "supervisor", "middleware"]) {
+        None => {}
+        Some(m) => {
+            let ca = get(t, &[gw[0], gw[1], "guest_tls_ca"]).and_then(Value::as_str).unwrap_or("");
+            if m.as_array().map(Vec::as_slice) != Some(&[step_hook_registration(Path::new(ca)).into()]) {
+                bad("[[openshell.supervisor.middleware]] is not exactly the Enclave's step hook as install registers it");
+            }
+        }
+    }
     out
 }
 
@@ -200,11 +240,15 @@ mod tests {
     use std::path::PathBuf;
 
     fn render_sample() -> (Layout, Gateway, String) {
+        sample(false)
+    }
+
+    fn sample(step_hook: bool) -> (Layout, Gateway, String) {
         let l = Layout::system(501, PathBuf::from("/Users/dev"));
         let p = Profile::parse(&crate::identity::tests::sample()).unwrap();
         let id = crate::registration::Registration::from_answer(p.registration.as_ref().unwrap()).unwrap().gateway_id;
         let g = crate::identity::gateway_oidc("prod", &p.org, &id).unwrap();
-        let text = render(&l, &g, &l.docker_socket(), &Pins::embedded().unwrap()).unwrap();
+        let text = render(&l, &g, &l.docker_socket(), &Pins::embedded().unwrap(), step_hook).unwrap();
         (l, g, text)
     }
 
@@ -324,5 +368,35 @@ mod tests {
         let f = findings(&t);
         assert!(f.iter().any(|x| x.contains("not https")) && f.iter().any(|x| x.contains("insecure_http")), "{f:?}");
         assert!(f.iter().any(|x| x.contains("operator certificate")), "{f:?}");
+    }
+
+    #[test]
+    fn the_step_hook_is_registered_only_when_on_and_only_as_install_writes_it() {
+        assert!(!sample(false).2.contains("middleware"), "off: nothing about it");
+        let (l, _, text) = sample(true);
+        let t: Table = text.parse().unwrap();
+        let m = get(&t, &["openshell", "supervisor", "middleware"]).unwrap().as_array().unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0]["grpc_endpoint"].as_str(), Some("https://127.0.0.1:8082"));
+        assert_eq!(m[0]["tls_ca_cert_path"].as_str(), Some(l.tls_dir().join("ca.crt").to_str().unwrap()));
+        assert!(findings(&t).is_empty(), "{:?}", findings(&t));
+        // The rest of the file is what it is without the hook.
+        let mut rest = t.clone();
+        table(&mut rest, &["openshell"]).unwrap().remove("supervisor");
+        assert_eq!(rest, sample(false).2.parse::<Table>().unwrap());
+
+        for (from, to) in [
+            ("https://127.0.0.1:8082", "http://127.0.0.1:8082"),
+            ("https://127.0.0.1:8082", "https://10.0.0.7:8082"),
+            ("middleware:ekka-step", "middleware:another"),
+            ("binding_policy = \"exact\"", "binding_policy = \"discover\""),
+            ("timeout = \"2s\"", "timeout = \"2s\"\nallow_insecure_transport = true"),
+            ("name = \"ekka-step\"", "name = \"another\""),
+        ] {
+            let planted = text.replacen(from, to, 1);
+            assert_ne!(planted, text, "{from}");
+            let f = findings_of_text(&planted);
+            assert!(f.iter().any(|x| x.contains("step hook")), "{to}: {f:?}");
+        }
     }
 }

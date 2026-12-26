@@ -10,6 +10,9 @@ mod apply;
 mod binding;
 mod bootstrap;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
+mod desk_purge;
+mod desks;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod docker_install;
 mod ekka;
 mod error;
@@ -62,7 +65,7 @@ const HELP: &str =
     "ekka-desk-host: installs and checks one EKKA desk server on Linux. With `ekka`, it is one of the two
 programs an EKKA server runs: no shell script, no Python, no Compose.
 
-  sudo ekka-desk-host install [--env <env>] [--org <slug or id>] [--admin-email <address>] [--local-build <dir>] [--no-setup] [--no-docker-install] [--sessions-revoked]
+  sudo ekka-desk-host install [--env <env>] [--org <slug or id>] [--admin-email <address>] [--local-build <dir>] [--no-setup] [--no-docker-install] [--sessions-revoked] [--step-hook on|off]
       Signs you in as the person who ran sudo. Install uses the organization where you are an owner or admin.
       If you manage several, choose one or pass --org. A retry uses the reserved organization and environment.
       A new server uses prod. Direct root sign-in uses a temporary private home.
@@ -70,6 +73,10 @@ programs an EKKA server runs: no shell script, no Python, no Compose.
       --no-setup stops after the machine part. --no-docker-install requires an existing Engine.
       --sessions-revoked: an earlier root sign-in did not finish and its session may still be live. Revoke at Govern
       every session of the account it used, then pass this so install removes that sign-in's local record.
+      --step-hook on: the Enclave serves the step hook on 127.0.0.1:8082 and the gateway registers it, so a desk
+      whose policy names ekka-step has each web request checked. Off unless asked for; kept until changed. The
+      gateway then starts only while the Enclave runs. The installed ekka must know the hook. It does not by itself
+      make a job need a grant.
       --local-build <dir> (--env dev only) installs the builds <dir>/local-build.json names, by their sha256.
 
   Who may read the desks is Govern's: an owner or admin runs `ekka desk access add <email>` (or `remove`), on
@@ -149,6 +156,14 @@ fn parse_install_for(args: &[String], server: bool) -> Result<install::Args> {
             "--desk-cpu-millicores" => a.cpu_millicores = Some(number(args, &mut i, "--desk-cpu-millicores")?),
             "--desk-memory-mib" => a.memory_mib = Some(number(args, &mut i, "--desk-memory-mib")?),
             "--rotate-ca" => a.rotate_ca = true,
+            "--step-hook" => {
+                a.step_hook = Some(match value(args, &mut i, "--step-hook")?.as_str() {
+                    "on" if !server => return Err(refused(tls::NO_STEP_HOOK_ON_A_MAC)),
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(usage("--step-hook takes on or off")),
+                })
+            }
             "--rotate-adapter-key" => a.rotate_adapter_key = true,
             "--local-build" => a.local_build = Some(PathBuf::from(value(args, &mut i, "--local-build")?)),
             "--raise-ceiling" => a.raise_ceiling = true,

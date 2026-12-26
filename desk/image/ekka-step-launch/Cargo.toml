@@ -1,0 +1,21 @@
+[package]
+name = "ekka-step-launch"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "A desk's protected launcher: one governed job's identity, alive above everything the job runs"
+publish = false
+
+# No standard library: the desk image holds one copy per launcher, so each is a few kilobytes.
+[dependencies]
+libc = { version = "0.2", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

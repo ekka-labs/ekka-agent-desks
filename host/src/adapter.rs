@@ -99,6 +99,9 @@ pub struct ExecutorSettings {
     /// SHA-256 over every `EKKA_OPENSHELL_EXECUTOR_*` key and `EKKA_DESKS_AUTO`, each with the value the Enclave
     /// reads (the last line), in key order. Install restarts a running Enclave when this changes.
     pub digest: String,
+    /// It checks each step against its grant (`EKKA_OPENSHELL_EXECUTOR_STEP_GRANTS=enforce`), which it does in the
+    /// step hook: without the hook it does not start.
+    pub enforces_steps: bool,
 }
 
 /// The executor settings in `enclave.env` text.
@@ -114,6 +117,7 @@ pub fn executor_settings(text: &str) -> ExecutorSettings {
     ExecutorSettings {
         gateway: env_value(text, "EKKA_OPENSHELL_EXECUTOR_GATEWAY_ID"),
         digest: crate::util::sha256_hex(basis.as_bytes()),
+        enforces_steps: env_value(text, "EKKA_OPENSHELL_EXECUTOR_STEP_GRANTS").as_deref() == Some("enforce"),
     }
 }
 

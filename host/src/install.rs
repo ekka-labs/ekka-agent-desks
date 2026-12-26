@@ -18,6 +18,7 @@ use crate::adapter::{self, AdapterInputs};
 use crate::adapter_key;
 use crate::apply::{self, Ctx, Owners, RootPlan, PLAN_SCHEMA};
 use crate::binding::{Binding, Want};
+use crate::desks::{self, Machine};
 use crate::error::{failed, refused, usage, Result};
 use crate::fsx::Owner;
 use crate::identity::{self, Profile};
@@ -41,6 +42,8 @@ pub struct Args {
     pub cpu_millicores: Option<u64>,
     pub memory_mib: Option<u64>,
     pub rotate_ca: bool,
+    /// Serve the step hook and register it with the gateway, or stop both; `None` keeps what is there.
+    pub step_hook: Option<bool>,
     pub raise_ceiling: bool,
     /// Replace the adapter's signing key, which is otherwise never replaced; the new one must be registered.
     pub rotate_adapter_key: bool,
@@ -712,6 +715,28 @@ pub fn run_with_docker_authority(
         owner_uid: if local.as_ref().is_some_and(|build| build.ekka.is_some()) { local_owner(&user) } else { 0 },
         bytes: None,
     });
+    let asks = if cfg!(target_os = "linux") { l.current_bin("ekka") } else { ekka.clone() };
+    let machine = desks::Host::new(&docker, &l, (user.uid, user.gid), asks, &want.env);
+    let desks_note = l.desks_note();
+    let mut note = desks::Note::read(&desks_note, record_owner)?;
+    let keeps_registration = match (&registration, Binding::read(&l.binding())?) {
+        (Some(r), Some(b)) => r.verify(&b).is_ok(),
+        _ => false,
+    };
+    let hook_there = std::fs::symlink_metadata(l.tls_dir().join(tls::STEP_HOOK_META)).is_ok();
+    // A gateway without a registration is stopped below whatever its desks do, and it starts them again when it is
+    // registered. They need the hook then, so it is not removed now unless there is no desk.
+    let no_desks = || machine.desks().is_ok_and(|d| d.is_empty());
+    let hook = hook_plan(args.step_hook, hook_there, note.hook_off.is_some(), || keeps_registration || no_desks());
+    let enclave_env = adapter::enclave_env_path(&l, &want.env);
+    hook_not_needed(hook, adapter::read_executor_settings(&enclave_env)?.as_ref(), &enclave_env)?;
+    if hook == Hook::KeptForNow {
+        out.pending.push(
+            "the step hook was not removed: the gateway has no registration for this installation. Register it (ekka \
+             desk setup), stop every desk with `ekka desk stop`, then run install --step-hook off again"
+                .into(),
+        );
+    }
     let plan = RootPlan {
         schema: PLAN_SCHEMA.into(),
         want: want.clone(),
@@ -721,6 +746,7 @@ pub fn run_with_docker_authority(
         registration: registration.clone(),
         adapter: adapter_inputs,
         rotate_ca: args.rotate_ca,
+        step_hook: if hook == Hook::KeptForNow { None } else { args.step_hook },
         raise_ceiling: args.raise_ceiling,
         rotate_adapter_key: args.rotate_adapter_key,
         local_build: local.clone(),
@@ -733,6 +759,14 @@ pub fn run_with_docker_authority(
     let release_before = std::fs::read_link(l.opt().join("current")).ok();
     let mut check = Ctx::check();
     apply::root_apply(&plan, &l, owners, &pins, &roots, &mut check)?;
+    // What follows may restart the gateway, and a restart at the wrong moment costs a desk (`desks`): looked at now,
+    // while a refusal still changes nothing. A gateway that lost its registration is stopped whatever its desks do:
+    // one that trusts what it no longer may is worse than a desk that does not come back.
+    let marker = l.run_dir().join(crate::registration::RESTART_PENDING);
+    let restart_ahead = !check.changes.is_empty() || note.restart_owed || read_pending(&marker, user.uid)?.is_some();
+    if keeps_registration {
+        before_root_step(hook, restart_ahead, &machine, &mut note, &desks_note)?;
+    }
     // What the adapter last started on, read now and removed once the dry run has passed, before anything it reads can
     // change. Only a new process writes it again (below), so an install stopped in between, or a reboot that starts
     // the adapter on files this install changed, leaves no record, and the next install restarts the adapter.
@@ -751,6 +785,11 @@ pub fn run_with_docker_authority(
             say(format!("to do as root: {c}"));
         }
         out.changes.extend(root_step(&plan, &l, owners, &pins, &roots, server.map(|(lock, _)| lock))?);
+    }
+    // The settings have the hook, whatever an earlier install was about to do: a restart onto them is an ordinary one.
+    if hook == Hook::There && note.hook_off.take().is_some() {
+        note.restart_owed = true;
+        note.write(&desks_note)?;
     }
     // A new release (a new gateway, adapter or ekka) is started on: every service restarts onto it below.
     let release_changed = std::fs::read_link(l.opt().join("current")).ok() != release_before;
@@ -812,9 +851,9 @@ pub fn run_with_docker_authority(
         env: &want.env,
         gateway_key_b64: &key_b64,
         installation_id: &binding.installation_id,
+        step_hook: tls::step_hook_env(&l.tls_dir())?,
     };
     // A restart (or stop) the root step asked for, now or in an earlier install that did not finish it.
-    let marker = l.run_dir().join(crate::registration::RESTART_PENDING);
     let mut pending: Option<RestartPending> = read_pending(&marker, user.uid)?;
     if !registered {
         // Not registered, or not this installation's: never leave a gateway running on an old configuration.
@@ -822,6 +861,10 @@ pub fn run_with_docker_authority(
         let stop = RestartPending::new(true, String::new());
         let state = os::service_state(user.uid, LABEL_GATEWAY);
         if gateway_action(false, &state, false, false) == GatewayAction::Unload || pending.is_some() {
+            // Never put off: its trust is gone. A desk this can cost is named instead.
+            if let Some(why) = machine.desks().ok().and_then(|d| desks::unsafe_now(&d, &desks::Work::NoEnclave)) {
+                out.pending.push(format!("the gateway was stopped without a registration, although {why}"));
+            }
             if finish(&launchd, &stop, Duration::from_secs(30))? {
                 out.changes.push("stopped the gateway: it has no registration for this installation".into());
                 if let Some(p) = pending.take() {
@@ -883,6 +926,13 @@ pub fn run_with_docker_authority(
             EnclaveAction::Keep => {}
         }
         let answers = wait_for_interceptor(&l.interceptor_socket(), Duration::from_secs(60));
+        // The gateway does not start while a hook it registers is not there.
+        let hook_on = std::fs::symlink_metadata(l.tls_dir().join(tls::STEP_HOOK_META)).is_ok();
+        let hook_answers = !hook_on || {
+            let ca = std::fs::read(l.tls_dir().join(os::CA_CERT)).unwrap_or_default();
+            let at = std::net::SocketAddr::from((tls::GATEWAY_IP, tls::STEP_HOOK_PORT));
+            wait_for("the step hook", Duration::from_secs(30), |_| tls::probe(at, "127.0.0.1", &ca).is_ok())
+        };
         let applied = if let (Some((held, _)), Some(digest)) = (server, settings) {
             // Startup writes the executor settings. Record the digest it actually loaded.
             let applied = adapter::read_executor_settings(&adapter::enclave_env_path(&l, &want.env))?;
@@ -913,14 +963,33 @@ pub fn run_with_docker_authority(
                 "the gateway waits for the Enclave's interceptor, which did not answer; see {}",
                 l.logs().join("enclave.log").display()
             ));
+        } else if !hook_answers {
+            out.pending.push(format!(
+                "the gateway waits for the Enclave's step hook, which did not answer on 127.0.0.1:{}; see {}. An ekka \
+                 that does not know the hook cannot serve it: run install --step-hook off, or install a newer ekka",
+                tls::STEP_HOOK_PORT,
+                l.logs().join("enclave.log").display()
+            ));
         } else if registered {
             say("the Enclave's interceptor answers");
             let state = os::service_state(user.uid, LABEL_GATEWAY);
-            match gateway_action(true, &state, changed[LABEL_GATEWAY], pending.is_some()) {
+            // A restart an earlier install put off, or did not get to, is as good as a changed unit.
+            let gateway_changed = changed[LABEL_GATEWAY] || note.restart_owed;
+            let mut action = gateway_action(true, &state, gateway_changed, pending.is_some());
+            let restarts = action == GatewayAction::Reload
+                || (action == GatewayAction::Start && start_restarts(gateway_changed, pending.is_some()));
+            let mut put_off = None;
+            if restarts && desks::gateway_runs(user.uid) {
+                put_off = desks::hold_for_restart(&machine, &mut note, &desks_note)?;
+                if put_off.is_some() {
+                    action = GatewayAction::Keep;
+                }
+            }
+            match action {
                 GatewayAction::Start => {
                     // Starting leaves a running process as it is. One running on the old trust (on a server, running
                     // though not enabled at boot) is restarted, and the marker clears only for a new process.
-                    let restart = start_restarts(changed[LABEL_GATEWAY], pending.is_some());
+                    let restart = start_restarts(gateway_changed, pending.is_some());
                     os::bootstrap(user.uid, LABEL_GATEWAY, &l.plist(LABEL_GATEWAY), restart)?;
                     if pending.is_some()
                         && wait_for("the gateway", Duration::from_secs(30), |_| {
@@ -947,7 +1016,14 @@ pub fn run_with_docker_authority(
                 }
                 GatewayAction::Unload | GatewayAction::Keep => {}
             }
-            if pending.is_some() {
+            let is_new = put_off.is_none() && restarted(&state, &os::service_state(user.uid, LABEL_GATEWAY));
+            if is_new && note.restart_owed {
+                note.restart_owed = false;
+                note.write(&desks_note)?;
+            }
+            if let Some(why) = put_off {
+                out.pending.push(format!("the gateway was not restarted and runs on what it read before: {why}"));
+            } else if pending.is_some() || note.restart_owed || (note.hook_off.is_some() && !is_new) {
                 out.pending.push(
                     "the gateway: the service manager did not confirm its restart; install finishes it next time"
                         .into(),
@@ -957,6 +1033,19 @@ pub fn run_with_docker_authority(
             let addr = std::net::SocketAddr::from((tls::GATEWAY_IP, os::GATEWAY_PORT));
             if wait_for("the gateway", Duration::from_secs(60), |_| tls::probe(addr, tls::GATEWAY_DNS, &ca).is_ok()) {
                 say("the gateway answers with verified TLS on 127.0.0.1");
+                let wait = if is_new { desks::RESTARTED } else { desks::NOT_RESTARTED };
+                out.pending.extend(desks::after_restart(&machine, &mut note, &desks_note, wait)?);
+                // A new gateway answers on settings without the hook: only now is the removal over.
+                if is_new && note.hook_off.take().is_some() {
+                    note.write(&desks_note)?;
+                }
+                let there = machine.desks()?;
+                if let Some(line) = desks::not_running(&there) {
+                    say(line);
+                }
+                if !there.is_empty() && machine.told()?.is_none() {
+                    say("not checked: the gateway's log does not show its last start, so a desk it refuses is not named");
+                }
                 if plan.adapter.is_some() {
                     // The adapter reads its service file, configuration, release, CA, trust bundle and signing key
                     // only when it starts. One running on others is restarted, whether they changed now or in an
@@ -1167,6 +1256,63 @@ fn start_restarts(unit_changed: bool, restart_pending: bool) -> bool {
     unit_changed || restart_pending
 }
 
+/// What this install does with the gateway's step hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hook {
+    /// Not in the settings, before or after, and no gateway may still run with it.
+    Never,
+    /// In the settings when this install ends.
+    There,
+    /// Taken out now, or by an earlier install that did not get to a gateway without it.
+    Removed,
+    /// Asked to be taken out, which must wait.
+    KeptForNow,
+}
+
+/// `asked` is the option, `there` whether the settings have the hook, and `owed` an earlier removal that is not over
+/// (`desks::HookOff`): a later install without the option goes on with that one under the same rule.
+fn hook_plan(asked: Option<bool>, there: bool, owed: bool, may_remove: impl FnOnce() -> bool) -> Hook {
+    match (asked.unwrap_or(there), there || owed) {
+        (true, _) => Hook::There,
+        (false, false) => Hook::Never,
+        (false, true) if there && !may_remove() => Hook::KeptForNow,
+        (false, true) => Hook::Removed,
+    }
+}
+
+/// Refuses an install that would leave an Enclave that enforces step grants without the hook it does that in: the
+/// Enclave does not start then, and neither the gateway nor any desk without it.
+fn hook_not_needed(hook: Hook, enclave: Option<&adapter::ExecutorSettings>, file: &Path) -> Result<()> {
+    if hook == Hook::There || !enclave.is_some_and(|e| e.enforces_steps) {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "the Enclave enforces step grants (EKKA_OPENSHELL_EXECUTOR_STEP_GRANTS=enforce in {}) and does not start without \
+         the step hook. Run install --step-hook on to keep the hook. To remove it, turn enforcement off first: take \
+         that line out and restart the Enclave. The hook and its settings were not changed",
+        file.display()
+    )))
+}
+
+/// The last word before the first change, on a gateway that keeps its registration: an error here leaves everything
+/// as it was.
+pub(crate) fn before_root_step(
+    hook: Hook,
+    restart_ahead: bool,
+    m: &dyn desks::Machine,
+    note: &mut desks::Note,
+    path: &Path,
+) -> Result<()> {
+    if hook == Hook::Removed {
+        desks::before_hook_removal(m, note, path)?;
+        say("the gateway is stopped, and no desk runs, while its step hook is removed: this install starts it again. If \
+             install ends before that, run it again");
+    } else if restart_ahead && m.gateway_runs() {
+        desks::check_before_changes(m)?;
+    }
+    Ok(())
+}
+
 /// Whether the adapter is (re)started: its unit or configuration changed in this install, or what it last started on
 /// (`started_on`, recorded once a new adapter answered) is not what is there now (`adapter::started_digest`). The
 /// second covers an install that wrote the new files and stopped before it restarted the adapter. With no record it
@@ -1196,9 +1342,16 @@ pub(crate) fn read_digest_record(path: &Path, owner: u32) -> Option<String> {
 /// Writes the record whole: a new file beside it, with `mode`, renamed over it, so a link in its place is replaced rather
 /// than followed.
 pub(crate) fn write_digest_record(path: &Path, digest: &str, mode: u32) -> std::io::Result<()> {
+    write_record(path, digest, mode)
+}
+
+/// `write_digest_record`, for a record of any one line.
+pub(crate) fn write_record(path: &Path, line: &str, mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("sha256.new");
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".new");
+    let tmp = PathBuf::from(tmp);
     match std::fs::remove_file(&tmp) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -1206,7 +1359,7 @@ pub(crate) fn write_digest_record(path: &Path, digest: &str, mode: u32) -> std::
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
     // The mode exactly, whatever the umask: the Enclave's user reads the adapter's record.
     f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    f.write_all(format!("{digest}\n").as_bytes())?;
+    f.write_all(format!("{line}\n").as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)
 }
@@ -1829,6 +1982,7 @@ mod tests {
             env: "prod",
             gateway_key_b64: "AAAA",
             installation_id: &b.installation_id,
+            step_hook: vec![],
         };
         let labels = |plan: &RootPlan, registered| -> Vec<&str> {
             services(&r.layout, &inputs, registered, plan).iter().map(|a| a.label).collect()
@@ -1854,5 +2008,41 @@ mod tests {
         root_apply(&r.plan, &r.layout, owners, &r.pins, &r.roots, &mut Ctx::apply()).unwrap();
         assert!(r.layout.adapter_config().is_file());
         assert_eq!(labels(&r.plan, true), [LABEL_ENCLAVE, LABEL_GATEWAY, LABEL_BACKEND]);
+    }
+
+    #[test]
+    fn an_enclave_that_enforces_never_ends_an_install_without_the_hook() {
+        let enforces = adapter::executor_settings(
+            "EKKA_OPENSHELL_EXECUTOR_STEP_GRANTS=off\n EKKA_OPENSHELL_EXECUTOR_STEP_GRANTS = enforce \n",
+        );
+        let file = Path::new("/x/enclave.env");
+        // Removed now or by an install that did not finish, asked for and put off, or missing already.
+        for hook in [Hook::Removed, Hook::KeptForNow, Hook::Never] {
+            let e = hook_not_needed(hook, Some(&enforces), file).unwrap_err().to_string();
+            assert!(e.contains("--step-hook on") && e.contains("/x/enclave.env"), "{hook:?}: {e}");
+            for text in
+                ["", "EKKA_OPENSHELL_EXECUTOR_STEP_GRANTS=off\n", "#EKKA_OPENSHELL_EXECUTOR_STEP_GRANTS=enforce\n"]
+            {
+                hook_not_needed(hook, Some(&adapter::executor_settings(text)), file).unwrap();
+            }
+            hook_not_needed(hook, None, file).unwrap();
+        }
+        hook_not_needed(Hook::There, Some(&enforces), file).unwrap();
+    }
+
+    #[test]
+    fn a_hook_removal_is_kept_through_installs_that_do_not_ask_for_it() {
+        let no = || false;
+        let yes = || true;
+        assert_eq!(hook_plan(None, false, false, no), Hook::Never);
+        assert_eq!(hook_plan(Some(false), false, false, no), Hook::Never);
+        assert_eq!(hook_plan(Some(false), true, false, yes), Hook::Removed);
+        // The settings lost the hook in an install that did not finish: a plain one goes on under the same rule.
+        assert_eq!(hook_plan(None, false, true, no), Hook::Removed);
+        // It stopped before the settings changed: they still have the hook, and nothing is removed.
+        assert_eq!(hook_plan(None, true, true, no), Hook::There);
+        assert_eq!(hook_plan(Some(true), false, true, no), Hook::There);
+        // No registration, and desks that need the hook when there is one again.
+        assert_eq!(hook_plan(Some(false), true, false, no), Hook::KeptForNow);
     }
 }

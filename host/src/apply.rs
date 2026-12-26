@@ -284,6 +284,10 @@ pub struct RootPlan {
     /// Replace an installation CA whose key is no longer root's alone, and the gateway certificate with it.
     #[serde(default)]
     pub rotate_ca: bool,
+    /// Serve the step hook and register it with the gateway, or stop both. `None` keeps what is there; a new
+    /// installation has none.
+    #[serde(default)]
+    pub step_hook: Option<bool>,
     /// Allow the desk CPU or memory ceiling to go up (it may always go down); recorded when used.
     #[serde(default)]
     pub raise_ceiling: bool,
@@ -321,6 +325,11 @@ impl RootPlan {
             return Err(refused(
                 "the root plan names an ekka to install; on a Mac root installs none. Nothing was changed",
             ));
+        }
+        // On a Mac desk supervisors reach host services through Docker Desktop's bridge, and the hook has not been
+        // proven there.
+        if cfg!(target_os = "macos") && self.step_hook == Some(true) {
+            return Err(refused(tls::NO_STEP_HOOK_ON_A_MAC));
         }
         // A Mac's root step reads a local build as the developer who ran sudo (`Owners::dev`), never as an owner the
         // plan names: another account's program, read as root, would be published in the release for everyone.
@@ -850,29 +859,42 @@ pub fn root_apply_with_lock(
     if ctx.checking() && ca_pem.is_none() && exists(tls.as_ref(), CA_KEY)? {
         ctx.note(format!("restore {}", tls_path.join(CA_CERT).display()));
     }
-    let meta: Option<LeafMeta> =
-        read(tls.as_ref(), LEAF_META, 64 * 1024)?.and_then(|m| serde_json::from_slice(&m).ok());
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let renew = match &ca_pem {
-        None => true,
-        Some(pem) => {
-            LeafMeta::needs_renewal(meta.as_ref(), pem, now)
-                || !exists(tls.as_ref(), LEAF_KEY)?
-                || read(tls.as_ref(), LEAF_CERT, 64 * 1024)?.is_none_or(|leaf| !tls::leaf_chains_to(&leaf, pem))
+    let step_hook = plan.step_hook.map_or_else(|| exists(tls.as_ref(), tls::STEP_HOOK_META), Ok)?;
+    let hook = [tls::STEP_HOOK_KEY, tls::STEP_HOOK_CERT, tls::STEP_HOOK_META];
+    // The gateway's certificate, its key the gateway's; and the step hook's, its key the Enclave's.
+    let gateway_leaf = ([LEAF_KEY, LEAF_CERT, LEAF_META], owners.gateway, "the gateway certificate");
+    let hook_leaf = step_hook.then_some((hook, dev, "the step hook's certificate"));
+    for ([key_name, cert_name, meta_name], owner, what) in std::iter::once(gateway_leaf).chain(hook_leaf) {
+        let meta: Option<LeafMeta> =
+            read(tls.as_ref(), meta_name, 64 * 1024)?.and_then(|m| serde_json::from_slice(&m).ok());
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let renew = match &ca_pem {
+            None => true,
+            Some(pem) => {
+                LeafMeta::needs_renewal(meta.as_ref(), pem, now)
+                    || !exists(tls.as_ref(), key_name)?
+                    || read(tls.as_ref(), cert_name, 64 * 1024)?.is_none_or(|leaf| !tls::leaf_chains_to(&leaf, pem))
+            }
+        };
+        if !renew {
+            continue;
         }
-    };
-    if renew {
         match (&ca, &ca_pem) {
             (Some(ca), Some(pem)) if !ctx.checking() => {
                 let pem_text = std::str::from_utf8(pem).map_err(|_| refused("the CA certificate is not PEM"))?;
                 let (cert, key, meta) = ca.leaf(pem_text)?;
-                ctx.file(tls.as_ref(), &tls_path, LEAF_KEY, key.as_bytes(), 0o600, owners.gateway)?;
-                ctx.file(tls.as_ref(), &tls_path, LEAF_CERT, cert.as_bytes(), 0o644, root)?;
+                ctx.file(tls.as_ref(), &tls_path, key_name, key.as_bytes(), 0o600, owner)?;
+                ctx.file(tls.as_ref(), &tls_path, cert_name, cert.as_bytes(), 0o644, root)?;
                 let mut m = serde_json::to_vec_pretty(&meta).map_err(|e| failed(e.to_string()))?;
                 m.push(b'\n');
-                ctx.file(tls.as_ref(), &tls_path, LEAF_META, &m, 0o644, root)?;
+                ctx.file(tls.as_ref(), &tls_path, meta_name, &m, 0o644, root)?;
             }
-            _ => ctx.note(format!("make the gateway certificate in {}", tls_path.display())),
+            _ => ctx.note(format!("make {what} in {}", tls_path.display())),
+        }
+    }
+    if !step_hook {
+        for name in hook {
+            ctx.remove(tls.as_ref(), &tls_path, name)?;
         }
     }
     let jwt_path = l.jwt_dir();
@@ -912,7 +934,7 @@ pub fn root_apply_with_lock(
     // configuration is removed, so an old one is never left in place.
     match plan.registration.as_ref().map(|r| r.verify(&binding).map(|oidc| (r, oidc))) {
         Some(Ok((r, oidc))) => {
-            let gateway_toml = gateway_config::render(l, &oidc, &l.docker_socket(), pins)?;
+            let gateway_toml = gateway_config::render(l, &oidc, &l.docker_socket(), pins, step_hook)?;
             ctx.file(dfd.as_ref(), &d, registration::RECORD, &registration::Record::of(r).bytes(), 0o644, root)?;
             #[cfg(test)]
             if !ctx.checking() && tests::CRASH_AFTER_RECORD.with(|c| c.get()) {
@@ -1116,6 +1138,7 @@ pub(crate) mod tests {
             registration: None,
             adapter: None,
             rotate_ca: false,
+            step_hook: None,
             raise_ceiling: false,
             rotate_adapter_key: false,
             local_build: None,
@@ -2442,5 +2465,61 @@ pub(crate) mod tests {
         let mut again = Ctx::apply();
         root_apply(&r.plan, &r.layout, owners, &r.pins, &r.roots, &mut again).unwrap();
         assert!(again.changes.is_empty(), "{:?}", again.changes);
+    }
+
+    /// Off until asked for, kept until changed, renewed with the CA, and gone without a trace when turned off.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_step_hook_is_off_until_asked_for_and_its_key_is_the_enclaves() {
+        let mut r = rig();
+        registered(&mut r, owners());
+        let t = r.layout.tls_dir();
+        let apply = |r: &Rig, ctx: &mut Ctx| root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, ctx).unwrap();
+        let config = |r: &Rig| std::fs::read_to_string(r.layout.gateway_toml()).unwrap();
+        let env = || tls::step_hook_env(&t).unwrap();
+        let before = config(&r);
+        assert!(!t.join(tls::STEP_HOOK_META).exists() && !before.contains("ekka-step") && env().is_empty());
+
+        r.plan.step_hook = Some(true);
+        apply(&r, &mut Ctx::apply());
+        assert!(config(&r).contains("ekka-step"));
+        let mode = |f: &str| std::fs::metadata(t.join(f)).unwrap().mode() & 0o777;
+        assert_eq!((mode(tls::STEP_HOOK_KEY), mode(tls::STEP_HOOK_CERT)), (0o600, 0o644));
+        let read = |f: &str| std::fs::read(t.join(f)).unwrap();
+        assert!(tls::leaf_chains_to(&read(tls::STEP_HOOK_CERT), &read(CA_CERT)));
+        assert_ne!(read(tls::STEP_HOOK_KEY), read(LEAF_KEY), "a key of its own");
+        assert_ne!(read(tls::STEP_HOOK_KEY), read(CA_KEY));
+        assert_eq!(env().len(), 4);
+
+        // Not named again: kept, and nothing changes.
+        r.plan.step_hook = None;
+        let mut again = Ctx::apply();
+        apply(&r, &mut again);
+        assert!(again.changes.is_empty(), "{:?}", again.changes);
+
+        // A new CA makes a new certificate, and the Enclave's service with it.
+        let old = env();
+        r.plan.rotate_ca = true;
+        apply(&r, &mut Ctx::apply());
+        r.plan.rotate_ca = false;
+        assert!(tls::leaf_chains_to(&read(tls::STEP_HOOK_CERT), &read(CA_CERT)));
+        assert_ne!(env(), old, "the Enclave restarts on the new certificate");
+
+        r.plan.step_hook = Some(false);
+        apply(&r, &mut Ctx::apply());
+        for f in [tls::STEP_HOOK_KEY, tls::STEP_HOOK_CERT, tls::STEP_HOOK_META] {
+            assert!(!t.join(f).exists(), "{f}");
+        }
+        assert!(!config(&r).contains("ekka-step") && env().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_step_hook_is_refused_on_a_mac_before_anything_changes() {
+        let mut r = rig();
+        r.plan.step_hook = Some(true);
+        let e = root_apply(&r.plan, &r.layout, owners(), &r.pins, &r.roots, &mut Ctx::apply()).unwrap_err();
+        assert!(e.reason.contains("Linux server"), "{e}");
+        assert!(!r.layout.d().exists());
     }
 }
