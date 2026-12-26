@@ -113,6 +113,10 @@ impl Layout {
     pub fn adapter_started_record(&self) -> PathBuf {
         self.run_dir().join("adapter-started.sha256")
     }
+    /// What a gateway restart still owes the desks (`desks::Note`), beside the adapter's record.
+    pub fn desks_note(&self) -> PathBuf {
+        self.run_dir().join("desks-restart.json")
+    }
     pub fn backend_socket_dir(&self) -> PathBuf {
         self.run_dir().join("backend")
     }
@@ -271,6 +275,8 @@ pub struct ServiceInputs<'a> {
     pub gateway_key_b64: &'a str,
     /// This installation's id: the adapter's subject is `adapter/<installation id>`, as Govern issues it.
     pub installation_id: &'a str,
+    /// The step hook's settings (`tls::step_hook_env`): none when it is off, as it always is on a Mac.
+    pub step_hook: Vec<(String, String)>,
 }
 
 fn s(p: impl AsRef<Path>) -> String {
@@ -295,6 +301,7 @@ pub fn enclave_agent(l: &Layout, i: &ServiceInputs) -> Agent {
     // The one caller the interceptor lets create a desk: the adapter, by the subject Govern gives this
     // installation's adapter. Derived, never configured.
     env.push(("EKKA_OPENSHELL_BACKEND_SUBJECT".into(), format!("user:oidc:adapter/{}", i.installation_id)));
+    env.extend(i.step_hook.iter().cloned());
     // No executor keys here, and so no EKKA_DESKS_AUTO: `ekka desk setup --this-mac` writes them into the Enclave's
     // own enclave.env (its EKKA desk pass for the registered gateway), and install reads them back from there.
     Agent {
@@ -736,6 +743,7 @@ mod tests {
             env: "prod",
             gateway_key_b64: "AAAA",
             installation_id: INSTALLATION,
+            step_hook: vec![],
         }
     }
 

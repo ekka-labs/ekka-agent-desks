@@ -1,8 +1,8 @@
 {
   "package": "@ekka-ai/contracts",
-  "version": "0.89.0",
-  "tag": "v0.89.0",
-  "note": "Copied from the 0.89.0 release commit before its tag was cut; when v0.89.0 is tagged, check these hashes against it.",
+  "version": "0.91.0",
+  "tag": "v0.91.0",
+  "note": "Copied from the published v0.91.0 tag.",
   "files": {
     "backend/adapter-config.v1.schema.json": "c4bbe89a4ba8d73f0a627b7b3ed6ebd5cc179cc26a4d3bcb312d3f6a38ad3971",
     "backend/operations.json": "3dd6a96dfa8d5bf168ff8fe11b62c01ce7c43f98093167e4979856deb8853aa5",
@@ -21,7 +21,7 @@
     "backend/samples/settle-marker.json": "ff6620074338539528708fc0a02ac6b26de7b1568cf86846f997072c19e99f41",
     "backend/settle-hold.v1.schema.json": "d40204a2fa44cebf80c42506d61363ac34e5319c9c69a652a390aa5b2e8e8e2c",
     "backend/settle-marker.v1.schema.json": "afb6b55d23d4b109bbaeafadb64161105243027693a0a24470e6cf4aff67abf0",
-    "governance/grant-constraints/desks.v1.schema.json": "ae167a09f36a65206e97f6e6846ea18828d968d996ad74c4bdde337e11d27e04",
+    "governance/grant-constraints/desks.v1.schema.json": "aeba5ee7136528295f51b01302996a56a8e6fea1142c531b5a0c882b48b64fc2",
     "governance/grant-constraints/samples/desks.v1.discovery.json": "16a3b1d9de9a4c8a449589ef7ee1ab9e0e4981672e6ffe77ec52098ac32b3e45",
     "governance/grant-constraints/samples/desks.v1.json": "03777a293152a5eecaca5c48ab60f25d9a902d4600b49c84b90debe50dcd80bc"
   }

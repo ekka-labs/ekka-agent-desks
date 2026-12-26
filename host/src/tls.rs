@@ -6,6 +6,12 @@
 //! Enclave and the adapter reach it); its key belongs to the developer, who runs the gateway. The Enclave trusts
 //! the system's public roots plus this CA (one bundle), so Govern and the gateway are both verified. The gateway
 //! signs its own tokens with an Ed25519 key the Enclave pins.
+//!
+//! With `install --step-hook on` (off unless asked for) the same CA signs one more certificate, with a key of its
+//! own, for the Enclave's step hook: the service the gateway and every desk supervisor ask before a request leaves a
+//! desk whose policy names it. The key is the Enclave user's; the CA's key stays with root. The two certificates
+//! carry the same two names, so what tells the services apart is the address and the audience each caller's token is
+//! for, never the name.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
@@ -32,6 +38,35 @@ use crate::util::{hex, random_bytes, sha256_hex};
 pub use crate::platform::os::GATEWAY_DNS;
 /// The address host clients use: numeric IPv4, never `localhost` (which macOS resolves to ::1 first).
 pub const GATEWAY_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
+/// Where the Enclave serves the step hook, on `GATEWAY_IP`.
+pub const STEP_HOOK_PORT: u16 = 8082;
+/// The step hook's certificate, its key and what the certificate says. The last one being there is what "on" means.
+pub const STEP_HOOK_CERT: &str = "step-hook.crt";
+pub const STEP_HOOK_KEY: &str = "step-hook.key";
+pub const STEP_HOOK_META: &str = "step-hook.json";
+
+/// What install says to `--step-hook on` on a Mac.
+pub const NO_STEP_HOOK_ON_A_MAC: &str = "the step hook is for a Linux server in this release: on a Mac desks reach \
+     this machine through Docker Desktop's bridge, where the hook has not been proven. Nothing was changed";
+
+/// The Enclave's step hook settings, for its service: none when the hook is off. The certificate is read once, at
+/// start, so its digest is in the service's environment too: a renewed certificate is a changed service, which
+/// install restarts.
+pub fn step_hook_env(tls_dir: &std::path::Path) -> Result<Vec<(String, String)>> {
+    let file = |name: &str| tls_dir.join(name);
+    if std::fs::symlink_metadata(file(STEP_HOOK_META)).is_err() {
+        return Ok(Vec::new());
+    }
+    let cert = std::fs::read(file(STEP_HOOK_CERT))
+        .map_err(|e| failed(format!("reading {}: {e}", file(STEP_HOOK_CERT).display())))?;
+    Ok(vec![
+        ("EKKA_OPENSHELL_STEP_HOOK_LISTEN".into(), format!("{GATEWAY_IP}:{STEP_HOOK_PORT}")),
+        ("EKKA_OPENSHELL_STEP_HOOK_CERT_PEM_PATH".into(), file(STEP_HOOK_CERT).display().to_string()),
+        ("EKKA_OPENSHELL_STEP_HOOK_KEY_PEM_PATH".into(), file(STEP_HOOK_KEY).display().to_string()),
+        ("STEP_HOOK_CERT_SHA256".into(), sha256_hex(&cert)),
+    ])
+}
+
 const CA_DAYS: i64 = 1826;
 const LEAF_DAYS: i64 = 365;
 /// A certificate this close to its end is made again.
@@ -88,7 +123,7 @@ impl Ca {
         self.signer.pem()
     }
 
-    /// A new gateway certificate: (certificate PEM, key PEM, what it says).
+    /// A new certificate for one service, the gateway or the step hook: (certificate PEM, key PEM, what it says).
     pub fn leaf(&self, ca_cert_pem: &str) -> Result<(String, String, LeafMeta)> {
         let now = OffsetDateTime::now_utc();
         let mut p = CertificateParams::new(Vec::<String>::new()).map_err(rc("the gateway certificate"))?;

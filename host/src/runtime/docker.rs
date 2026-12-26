@@ -240,21 +240,46 @@ impl Docker {
         }
     }
 
-    /// Removes every container (running or not) with the label `key=value`, by force. Returns how many.
-    #[cfg(target_os = "linux")]
-    pub fn remove_labelled(&self, key: &str, value: &str) -> Result<usize> {
+    /// Every container (running or not) with the label `key=value`, as Docker lists it.
+    pub fn labelled(&self, key: &str, value: &str) -> Result<Value> {
         let filters = serde_json::json!({"label": [format!("{key}={value}")]}).to_string();
         let (status, v) =
             self.json("GET", &format!("/containers/json?all=true&filters={}", query_escape(&filters)), None)?;
         if status != 200 {
             return Err(Self::fail("list containers", status, &v));
         }
-        let ids: Vec<String> =
-            v.as_array().into_iter().flatten().filter_map(|c| c["Id"].as_str().map(str::to_string)).collect();
-        for id in &ids {
-            self.remove(id)?;
+        Ok(v)
+    }
+
+    /// Every volume with the label `key=value`. Docker answers 200 with a warning when a volume driver did not: that
+    /// list may be short, so it is an error here.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn labelled_volumes(&self, key: &str, value: &str) -> Result<Value> {
+        let filters = json!({"label": [format!("{key}={value}")]}).to_string();
+        let (status, mut v) = self.json("GET", &format!("/volumes?filters={}", query_escape(&filters)), None)?;
+        if status != 200 {
+            return Err(Self::fail("list volumes", status, &v));
         }
-        Ok(ids.len())
+        match &v["Warnings"] {
+            Value::Null => {}
+            Value::Array(w) if w.is_empty() => {}
+            _ => return Err(failed("Docker's list of volumes may be incomplete: it came with a warning")),
+        }
+        match v.get_mut("Volumes").map(Value::take) {
+            // How Docker writes an empty list.
+            Some(Value::Null) => Ok(json!([])),
+            Some(list) => Ok(list),
+            None => Err(failed("Docker's list of volumes is not one")),
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn remove_volume(&self, name: &str) -> Result<()> {
+        let (status, v) = self.json("DELETE", &format!("/volumes/{}", query_escape(name)), None)?;
+        match status {
+            204 | 404 => Ok(()),
+            s => Err(Self::fail("remove a volume", s, &v)),
+        }
     }
 
     /// The bytes of the one regular file at `path` inside a (stopped) container.

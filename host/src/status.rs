@@ -314,6 +314,19 @@ fn check_tls(l: &Layout, owners: Owners) -> Check {
                     "the gateway certificate is missing, near its end, or not from this CA: run install again".into()
                 );
             }
+            // The step hook's, when it is on.
+            if std::fs::symlink_metadata(t.join(tls::STEP_HOOK_META)).is_ok() {
+                expect(&t.join(tls::STEP_HOOK_META), 0, 0o644)?;
+                expect(&t.join(tls::STEP_HOOK_KEY), owners.dev.uid, 0o600)?;
+                expect(&t.join(tls::STEP_HOOK_CERT), 0, 0o644)?;
+                let meta: Option<LeafMeta> =
+                    std::fs::read(t.join(tls::STEP_HOOK_META)).ok().and_then(|m| serde_json::from_slice(&m).ok());
+                if LeafMeta::needs_renewal(meta.as_ref(), &ca, now) {
+                    return Err(
+                        "the step hook's certificate is near its end or not from this CA: run install again".into()
+                    );
+                }
+            }
             Ok(())
         })(),
     )
@@ -759,6 +772,16 @@ fn live_checks(l: &Layout, adapter: bool, server: bool, groups: Option<(u32, u32
             probe.map_err(|e| format!("{}. Check the gateway service and its certificate.", e.reason))
         });
         names.push(from(id, result));
+    }
+    // The step hook, when it is on: it answers with this installation's certificate. Whether a desk's requests reach
+    // it is the Enclave's to say, from the calls it has seen.
+    if std::fs::symlink_metadata(l.tls_dir().join(tls::STEP_HOOK_META)).is_ok() {
+        let at = SocketAddr::from((GATEWAY_IP, tls::STEP_HOOK_PORT));
+        let answers = ca.as_ref().map_err(Clone::clone).and_then(|ca| {
+            tls::probe(at, "127.0.0.1", ca)
+                .map_err(|e| format!("{}. Check the Enclave: it serves the step hook.", e.reason))
+        });
+        checks.push(from("step_hook", answers));
     }
     checks.push(from("gateway_tls", names.iter().find_map(|c| c.reason.clone()).map_or(Ok(()), Err)));
     if server {

@@ -19,6 +19,8 @@ FROM rust:1.92-bookworm@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e73886629
 RUN apt-get update && apt-get install -y --no-install-recommends musl-tools && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY ekka-desk-init/ .
+# ekka-step-launch, the desk's protected launcher, built the same way (its own folder below says what it is for).
+COPY ekka-step-launch/ /step-launch/
 ARG TARGETARCH
 RUN set -eu; \
     case "$TARGETARCH" in \
@@ -28,7 +30,10 @@ RUN set -eu; \
     esac; \
     rustup target add "$target"; \
     cargo build --release --locked --target "$target"; \
-    cp "target/$target/release/ekka-desk-init" /ekka-desk-init
+    cp "target/$target/release/ekka-desk-init" /ekka-desk-init; \
+    cd /step-launch; \
+    cargo build --release --locked --target "$target"; \
+    cp "target/$target/release/ekka-step-launch" /ekka-step-launch
 
 # Node 24 LTS on Debian trixie, pinned by digest. Node 20 reached end of life in April
 # 2026, and bookworm's GLIBC 2.36 cannot start binaries built on current Ubuntu (APM 0.35.0 needs 2.38). A tag alone
@@ -108,6 +113,25 @@ COPY managed-settings.json /etc/claude-code/managed-settings.json
 # its services. EKKA's backend adapter names this path; a desk with no services never runs it.
 COPY --from=init /ekka-desk-init /usr/local/bin/ekka-desk-init
 RUN chown root:root /usr/local/bin/ekka-desk-init && chmod 0755 /usr/local/bin/ekka-desk-init
+
+# The desk's protected launchers: 256 copies of one program, each in its own root-owned folder that nobody can write.
+# The Enclave gives each governed job one of them, never the same one twice on a desk, so a desk runs up to 256 such
+# jobs before it is made again. The names are the Enclave's own rule (the first 32 hex digits of the SHA-256 of
+# "ekka.step-launch.v1:<number>"), and it uses a desk's launchers only when it finds exactly these, unchanged. A desk
+# whose policy does not let it read this folder runs no governed job.
+COPY --from=init /ekka-step-launch /tmp/ekka-step-launch
+RUN set -eu; \
+    root=/opt/ekka/step-launch; n=0; \
+    install -d -o root -g root -m 0755 /opt/ekka "$root"; \
+    while [ "$n" -lt 256 ]; do \
+      id=$(printf 'ekka.step-launch.v1:%s' "$n" | sha256sum | cut -c1-32); \
+      install -d -o root -g root -m 0755 "$root/$id"; \
+      install -o root -g root -m 0555 /tmp/ekka-step-launch "$root/$id/launcher"; \
+      chmod 0555 "$root/$id"; \
+      n=$((n + 1)); \
+    done; \
+    rm /tmp/ekka-step-launch; \
+    [ "$(find "$root" -type f -name launcher -user root -perm 0555 -links 1 | wc -l)" -eq 256 ]
 
 # /sandbox itself is the default workspace; the Docker driver creates it and
 # owns it to the sandbox identity. The two folders under it are ours.

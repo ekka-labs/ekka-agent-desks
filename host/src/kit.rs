@@ -77,6 +77,26 @@ mod tests {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
     }
 
+    /// `policy.protected.json` is the baseline plus the launcher folder and the step hook, over every host the baseline
+    /// opens, and nothing else.
+    #[test]
+    fn the_protected_policy_is_the_baseline_plus_the_step_hook() {
+        let mut want: serde_json::Value = serde_json::from_slice(BASELINE_POLICY).unwrap();
+        let hosts: Vec<serde_json::Value> = want["networkPolicies"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|r| r["endpoints"].as_array().unwrap().iter().map(|e| e["host"].clone()))
+            .collect();
+        want["filesystem"]["readOnly"].as_array_mut().unwrap().push("/opt/ekka/step-launch".into());
+        want["networkMiddlewares"] = serde_json::json!({ "ekka_step": {
+            "name": "ekka-step", "middleware": "ekka-step", "order": 10, "onError": "fail_closed",
+            "endpoints": { "include": hosts },
+        }});
+        let shipped = std::fs::read(repo().join("desk/policy.protected.json")).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&shipped).unwrap(), want);
+    }
+
     #[test]
     fn every_shipped_profile_is_embedded_and_matches_its_pin() {
         let mut on_disk: Vec<String> = std::fs::read_dir(repo().join("providers"))

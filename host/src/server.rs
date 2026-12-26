@@ -32,6 +32,9 @@ fn sudo_user() -> Result<Option<os::User>> {
 
 /// Stops and removes the services and the programs. With `purge`, also every desk, the data, the records, the
 /// logs and the service users. Returns what it did.
+///
+/// A purge removes the desks before anything a second purge needs: an error up to there leaves this program, the
+/// units, the records and the Enclave's identity in place, and the same command goes on from it.
 pub fn uninstall(purge: bool) -> Result<Vec<String>> {
     if rustix::process::geteuid().as_raw() != 0 {
         return Err(refused("run uninstall with sudo"));
@@ -40,12 +43,40 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
     // What install made outside its own folders is decided from its record, read and checked before anything is
     // stopped or removed: a record that cannot be trusted stops purge here, with everything still in place.
     let purging = if purge { Some(purge_plan(&l)?) } else { None };
+    // Without purge every desk is kept, and a gateway stopped at the wrong moment costs one (`desks`).
+    let user = os::user_by_name(os::SERVICE_USER)?;
+    if let Some(user) = user.filter(|u| !purge && crate::desks::gateway_runs(u.uid)) {
+        let docker = crate::runtime::docker::Docker::new(&l.docker_socket());
+        let env = crate::binding::Binding::read(&l.binding())?.map_or_else(|| "prod".into(), |b| b.env);
+        let asks = l.current_bin("ekka");
+        let machine = crate::desks::Host::new(&docker, &l, (user.uid, user.gid), asks, &env);
+        crate::desks::check_before_changes(&machine)?;
+    }
+    let docker = crate::runtime::docker::Docker::new(&l.docker_socket());
+    let desks = if purge { desks_to_purge(&l, &docker).map_err(|e| nothing_changed(&e))? } else { Desks::None(None) };
     let mut done = Vec::new();
     for label in [LABEL_BACKEND, LABEL_GATEWAY, LABEL_ENCLAVE] {
         if os::service_state(0, label).loaded || os::service_state(0, label).running {
             os::bootout(0, label)?;
             done.push(format!("stopped {label}"));
         }
+    }
+    if let Desks::None(Some(why)) = &desks {
+        done.push((*why).into());
+    }
+    if let Desks::Ours = &desks {
+        let removed = remove_desks(&docker).map_err(|e| {
+            failed(format!(
+                "the desks were not all removed, and their files may still be on this {}: {}. The services are stopped. \
+                 This installation's records are kept, so run `sudo {} uninstall --purge` again once that is solved",
+                os::MACHINE,
+                e.reason,
+                os::HOST_BINARY
+            ))
+        })?;
+        done.push(format!("removed {}: Docker shows none left", removed.counts()));
+    }
+    for label in [LABEL_BACKEND, LABEL_GATEWAY, LABEL_ENCLAVE] {
         if os::remove_unit(&l.plist(label))? {
             done.push(format!("removed {}", l.plist(label).display()));
         }
@@ -65,12 +96,6 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
         ));
         return Ok(done);
     };
-    let docker = crate::runtime::docker::Docker::new(&l.docker_socket());
-    match docker.remove_labelled("openshell.sandbox_namespace", os::GATEWAY_NAME) {
-        Ok(n) if n > 0 => done.push(format!("removed {n} desk containers")),
-        Ok(_) => {}
-        Err(e) => done.push(format!("desk containers were not removed: {}", e.reason)),
-    }
     // In the shared /etc folders, only the files install wrote; each folder goes only when nothing else is in it.
     let backend = l.person_backend();
     let backend_dir = backend.parent().expect("an absolute path");
@@ -127,6 +152,59 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
         ));
     }
     Ok(done)
+}
+
+fn nothing_changed(e: &crate::error::Error) -> crate::error::Error {
+    refused(format!("{}. Nothing was changed", e.reason))
+}
+
+/// What purge does about desks.
+enum Desks {
+    /// This installation's: removed, and Docker asked again.
+    Ours,
+    /// None to remove, and how that is known.
+    None(Option<&'static str>),
+}
+
+/// Before purge stops anything: whether there are desks of this installation to remove. The label names the gateway,
+/// and every installation's has the same name, so only a binding (this machine's record of its installation) makes
+/// what carries it ours. Without one, purge goes on only when Docker shows nothing, or was never there.
+fn desks_to_purge(l: &Layout, docker: &crate::runtime::docker::Docker) -> Result<Desks> {
+    let ours = crate::binding::Binding::read(&l.binding())?.is_some();
+    if !ours && std::fs::symlink_metadata(l.docker_socket()).is_err() {
+        // Docker that is only stopped still holds its containers, and a unit is written only after the record.
+        let trace = [l.top.join("var/lib/docker"), l.plist(LABEL_GATEWAY)]
+            .into_iter()
+            .find(|p| !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound));
+        return match trace {
+            Some(p) => Err(refused(format!(
+                "Docker does not run and this {} has no record of its installation, but {} is there, so desks may be \
+                 too. Start Docker, then purge again",
+                os::MACHINE,
+                p.display()
+            ))),
+            None => Ok(Desks::None(Some("no desks: this install stopped before Docker was there"))),
+        };
+    }
+    let found = crate::desk_purge::inventory(docker, os::GATEWAY_NAME)
+        .map_err(|e| failed(format!("cannot tell which desks are on this {}: {}", os::MACHINE, e.reason)))?;
+    if !ours && !found.is_empty() {
+        return Err(refused(format!(
+            "Docker shows {}, but this {} has no record of the installation that made them, so they are not removed. \
+             If they are yours to delete, remove them with docker, then purge again",
+            found.counts(),
+            os::MACHINE
+        )));
+    }
+    Ok(if ours { Desks::Ours } else { Desks::None(Some("Docker shows no desks")) })
+}
+
+/// Removes them with the gateway stopped: a running one could make a desk after the list was read.
+fn remove_desks(docker: &crate::runtime::docker::Docker) -> Result<crate::desk_purge::Found> {
+    if crate::desks::gateway_runs(0) {
+        return Err(failed("the gateway still runs, or something else listens on its port"));
+    }
+    crate::desk_purge::remove(docker, os::GATEWAY_NAME)
 }
 
 /// What purge removes outside install's own folders, decided before anything changes.
