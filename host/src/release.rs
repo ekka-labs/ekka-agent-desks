@@ -762,50 +762,50 @@ pub(crate) mod tests {
         let (archive, config) = if ARCH == "x86_64" {
             (
                 "c32085d64ccef037121c0e87bee1a57d6e886d77f77bb8b260cb08f0a6cce6a3",
-                "sha256:dbcff46b6d06a99315dbd1ff29ebb953e2b9ceac4094e09eded4452551677075",
+                "sha256:1c00ce7f8b7a50bd49140edf8117fcde673e2cb0319f972ef7af8d123eb52674",
             )
         } else {
             (
                 "a41701c2dc7ac1aba13b0d48678dcb95090055aa42a2103b2ae712fb79338b1a",
-                "sha256:c6964529d18e27f96213607d267446702790f99578803a6ca00fab109e566636",
+                "sha256:bb00be9bcceeebe7f1bdd3cc510bb8fe4846c2192b7cd5414fcfe80c3b8a2e9b",
             )
         };
         assert_eq!(p.gateway.archive_sha256, archive);
         // EKKA's backend adapter for this server: ekka-backend's signed v0.1.10 release archive for this architecture.
         let a = p.adapter.as_ref().expect("the Linux adapter is pinned");
-        assert_eq!(p.adapter_version.as_deref(), Some("0.1.10"));
+        assert_eq!(p.adapter_version.as_deref(), Some("0.1.11"));
         let (adapter_archive, adapter_binary) = if ARCH == "x86_64" {
             (
-                "89db3d44c91fe59bbe57edf21833eb7d431f4717c100ae698dab9d4135e739e0",
-                "e521724f81f07ace53fddd205d917fc2b9e38adc4cea58ac42e3e3a20e9afb53",
+                "c33479337a88d3fbea87d1404c13bfee9d140ab8613290a8079a16fc18193baf",
+                "f8a61a12b9afa3860234a18e0fa240c3033c50385c937466b294e0fc54fff82f",
             )
         } else {
             (
-                "c8aa3b5c529954a6c43a1d39038a852f9bd8ab536103050fde4b7db85a5b3f27",
-                "678d080e4b3ba58dc4161b940cceb83b88eb2688e8049053aa57f3cdd3300041",
+                "c76fa67bc659bcf574ee3e9ee50c3aa03cc30321c1335cad2c7b2b81dcc07ef0",
+                "559eb06e6080eae73b832550358ba0e7c445bc655554a6802e259a8d1d2f849b",
             )
         };
         assert_eq!(a.archive_sha256, adapter_archive);
         assert_eq!(a.binary_sha256, adapter_binary);
         assert_eq!(
             a.archive_url,
-            format!("https://github.com/ekka-labs/ekka-backend/releases/download/v0.1.10/{}", adapter_asset())
+            format!("https://github.com/ekka-labs/ekka-backend/releases/download/v0.1.11/{}", adapter_asset())
         );
         let desk = p.desk_image.as_ref().unwrap();
         assert_eq!(
             desk.image,
-            "ghcr.io/ekka-labs/ekka-desk@sha256:81ab2ca93a0ef7eae9ab51a3fc9207813d3d35af595c29521c020577c2b6ba1b",
+            "ghcr.io/ekka-labs/ekka-desk@sha256:10c0c32d8374affe98109e297aa771ffb4abbf3f5455dc686fe21c7f0019c7be",
             "the same signed index as the Mac's"
         );
         assert_eq!(desk.image_id, config, "this architecture's config");
         assert_eq!(p.meter_image, "", "a server has no meter");
-        // EKKA's ekka for this server: the archive get.ekka.ai publishes for v0.6.39 and this architecture.
+        // EKKA's ekka for this server: the archive get.ekka.ai publishes for v0.6.40 and this architecture.
         let ekka = p.ekka.as_ref().unwrap();
-        assert_eq!(ekka.version, "0.6.39");
+        assert_eq!(ekka.version, "0.6.40");
         let want = if ARCH == "x86_64" {
-            "ab9c0e436b22cba60fc208654d8d91f29e14cc5e6b26416599898579cdc87dc1"
+            "196a0fb50726bb7c980e071967ed78babe71469efee3017a80e84adfb2d6f531"
         } else {
-            "575fc6531af11d0eb5a4005abdafdf8dab3e71fc04b58412fd35842ec2c79ae3"
+            "5a8493ef2274a921a50f9bebb3335a3b3cf67bf4170914d5adc2cec835935e2c"
         };
         assert_eq!(ekka.archive_sha256, want);
     }
@@ -820,13 +820,13 @@ pub(crate) mod tests {
         assert!(p.adapter.is_none(), "the Darwin adapter is not published yet; pin it when it is");
         assert_eq!(p.adapter_version, None);
         assert!(p.ekka.is_none(), "a Mac checks the ekka its developer installed; only a server pins one");
-        // The kit's v0.1.0 desk image: its index, and the linux/arm64 image's config.
+        // The kit's v0.2.0 desk image: its index, and the linux/arm64 image's config.
         let desk = p.desk_image.as_ref().unwrap();
         assert_eq!(
             desk.image,
-            "ghcr.io/ekka-labs/ekka-desk@sha256:81ab2ca93a0ef7eae9ab51a3fc9207813d3d35af595c29521c020577c2b6ba1b"
+            "ghcr.io/ekka-labs/ekka-desk@sha256:10c0c32d8374affe98109e297aa771ffb4abbf3f5455dc686fe21c7f0019c7be"
         );
-        assert_eq!(desk.image_id, "sha256:c6964529d18e27f96213607d267446702790f99578803a6ca00fab109e566636");
+        assert_eq!(desk.image_id, "sha256:bb00be9bcceeebe7f1bdd3cc510bb8fe4846c2192b7cd5414fcfe80c3b8a2e9b");
         assert_eq!(
             p.meter_image,
             "docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"

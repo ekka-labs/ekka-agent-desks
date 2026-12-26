@@ -52,10 +52,34 @@ were created, correct the reported problem before retrying.
 
 Install restarts existing desks: run it when no desk is working.
 
+Restarting the gateway while a desk is starting can leave that desk unusable for good: OpenShell 0.1.9 then refuses to
+stop, start or delete it, and no supported step repairs it. So install checks first, and again just before the restart:
+
+- **Install stops and changes nothing** when a desk is part way through a start or a stop, when work holds a desk
+  (`ekka desk locks`), or when the Enclave cannot say whether work holds one. The message names the desk. `uninstall`
+  without `--purge` checks the same.
+- `install --step-hook off` also refuses while any desk runs. Stop each one with `ekka desk stop` first, while the
+  gateway runs. Install then stops the gateway before it changes a setting, and starts it at the end. If the install
+  ends before that, the gateway stays stopped, also after a server restart: run install again.
+- Install refuses to end without the step hook while the Enclave enforces step grants, because the Enclave does not start
+  without it. The message names the setting.
+- If the state changes during the install, the gateway keeps running with its old settings and install ends
+  `not ready`. Run install again when the desk is ready.
+- After a restart, install waits for the desks that ran before. It ends `not ready` and names each one that did not
+  come back, or that the gateway now refuses to handle.
+- A desk that was not running stays as it was. Install lists it, and `ready` says nothing about it: check it with
+  `ekka desk status <name>`.
+
+If a desk still shows as starting after ten minutes, do not restart the gateway or the server. Leave everything as it
+is and ask EKKA for help.
+
+These checks protect only the installs that have them. An older release restarts the gateway without looking, and so do
+a server restart and `systemctl restart ekka-gateway`. Install does not repair a desk that is already unusable.
+
 From host 0.2.10 (EKKA 0.6.38), install keeps a desks grant that a desk create raised, and loads any new rule file
 placed in `/etc/ekka-desk-host/profiles/`. It writes, reads back and removes nothing in that grant. It ends `ready`
 only if this server's own default desk create still passes the grant. If not, it ends `not ready` with
-`DESK_GRANT_KEPT_CANNOT_SERVE` and the reason, and an administrator runs `ekka desk grant update`. Your desks keep
+`DESK_GRANT_KEPT_CANNOT_SERVE` and the reason, and an administrator approves the change as shown below. Your desks keep
 working either way. Host 0.2.9 and earlier ended `not ready` once a desk create had raised the grant.
 
 From host 0.2.11 (EKKA 0.6.39), the desk file names the agents whose workflows may run jobs on each desk, and a desk
@@ -65,6 +89,81 @@ desk, an owner or admin finds the grant with `ekka gate grant list` (capability 
 and runs `ekka gate grant revoke <grant id>`. After that `ekka desk ask` is refused on that desk.
 See the [server guide](SERVER.md#coming-in-later-releases).
 
+From host 0.2.12 (EKKA 0.6.40), the server's Enclave can trust EKKA's certificate authorities as well as EKKA's current
+certificate. A new server does this from its first install. **A server installed with an earlier host needs one more
+step after the upgrade.** `ready` does not say whether it was done. Without it, the Enclave cannot connect after EKKA
+replaces its certificate, and no job runs on the server's desks. Do it before February 2027.
+
+### During the upgrade to 0.2.12: approve the new desk image
+
+Host 0.2.12 brings a new desk image, and only an administrator can allow it. Until then install ends `not ready` with
+`DESK_GRANT_KEPT_CANNOT_SERVE (image_not_allowed)`. Existing desks keep running and keep their image and files.
+
+You need sudo on the server and an EKKA account that is an owner or administrator of the organization. These commands
+run as the Enclave's own user. From your own login the same command stops with `this machine is not set up as an
+Enclave yet`.
+
+1. Sign in, then see the change. The second command shows it and asks: answer anything but `yes` to change nothing.
+
+   ```sh
+   cd /
+   sudo runuser -u ekka -- env HOME=/var/lib/ekka-desk-host/run EKKA_HOME=/var/lib/ekka-desk-host/enclave \
+     /usr/local/bin/ekka --env prod login
+   sudo runuser -u ekka -- env HOME=/var/lib/ekka-desk-host/run EKKA_HOME=/var/lib/ekka-desk-host/enclave \
+     /usr/local/bin/ekka --env prod desk grant update
+   ```
+
+2. Read every line before you answer `yes`. `image_digests` must change to
+   `sha256:10c0c32d8374affe98109e297aa771ffb4abbf3f5455dc686fe21c7f0019c7be`. The update can also add
+   providers and hosts that this server offers and your grant did not have. If you do not want one of them, do not
+   approve, and ask EKKA for help.
+3. Sign out there, so that your session does not stay in the Enclave's folder, and install again:
+
+   ```sh
+   sudo runuser -u ekka -- env HOME=/var/lib/ekka-desk-host/run EKKA_HOME=/var/lib/ekka-desk-host/enclave \
+     /usr/local/bin/ekka --env prod logout
+   sudo ekka-desk-host install
+   ```
+
+   It must end `ready`. Then update the certificate trust, below.
+
+### After the upgrade to 0.2.12: update the Enclave's certificate trust
+
+You need sudo on the server. Do it when no desk is working: jobs wait while the Enclave is stopped. The desks, their
+files and the Enclave's identity stay as they are.
+
+1. Check that `sudo ekka-desk-host status` ends `ready` and `ekka --version` says 0.6.40.
+2. Stop the Enclave's service:
+
+   ```sh
+   sudo systemctl stop ekka-enclave
+   ```
+
+3. See the change. This writes nothing:
+
+   ```sh
+   cd /
+   sudo runuser -u ekka -- env HOME=/var/lib/ekka-desk-host/run EKKA_HOME=/var/lib/ekka-desk-host/enclave \
+     /usr/local/bin/ekka --env prod enclave repin
+   ```
+
+   It must name `https://govern.ekka.ai/` and say `validated handshake`. `root pins` shows `none` as the old value and 4
+   root keys as the new one. It ends with `Nothing was written` and exit code 64, which is expected here. If it says
+   anything else, change nothing, start the service again and ask EKKA for help.
+4. Approve the change: run the same command with `--yes` at the end. It keeps the old settings file beside the new one.
+5. Run the command of step 3 again. It must say `Already pinned to exactly these`.
+6. Start the service, not `ekka enclave start`, and check it:
+
+   ```sh
+   sudo systemctl start ekka-enclave
+   sudo ekka-desk-host status
+   ```
+
+   The server must also be online in `ekka --env prod enclave list`.
+
+Do not install an older host while a desk uses a policy that names `ekka-step` (see [the step hook](#the-step-hook-off)):
+an older release cannot run that desk, and the desk can become unusable for good. Ask EKKA first.
+
 ## What is exposed, and to whom
 
 Nothing EKKA runs listens on a public address.
@@ -73,11 +172,43 @@ Nothing EKKA runs listens on a public address.
 |---|---|---|
 | The gateway | `127.0.0.1:8080`, TLS with the installation's own CA | desk supervisors on this machine, and `ekka` on this machine |
 | The gateway's health check | `127.0.0.1:8081` | health checks on this machine |
+| The Enclave's step hook, only after `install --step-hook on` | `127.0.0.1:8082`, TLS with a certificate of its own from the same CA | the gateway and the desk supervisors, each with a pass the gateway signs |
 | The Enclave's interceptor | a Unix socket in `/var/lib/ekka-desk-host/interceptor/`, group `ekka-gateway` only | the gateway, before every action it checks |
 | The adapter | a Unix socket in `/var/lib/ekka-desk-host/run/backend/` | the Enclave |
 
 A person signs in to the gateway with an EKKA desk pass from EKKA. There is no password store and no sign-in page on
 the server. Each desk's programs reach the network only as the desk's OpenShell policy allows.
+
+### The step hook (off)
+
+`sudo ekka-desk-host install --step-hook on` makes the Enclave serve one more check, the step hook, and registers it
+with the gateway as `ekka-step`. A desk whose policy names it asks the Enclave before each web request leaves the desk,
+and the Enclave answers from the signed step the job runs under. `--step-hook off` removes the registration, the
+certificate and its key. An install without the option keeps what is there. A Mac refuses the option.
+
+A desk whose policy names the hook does not start while the hook is off: `ekka desk start` is refused
+(`BACKEND_REFUSED`) and the desk stays stopped, with its files. `install --step-hook on` brings the hook back, and the
+desk then starts. This needs an `ekka-backend` that checks it. An older one sends the start, which then never ends.
+
+Leave it off unless EKKA asks you to turn it on. The programs and the desk image that host 0.2.12 installs support it. It
+also needs a desk policy that names `ekka-step`. It does not turn the per-step limits on by itself.
+
+The policy is `desk/policy.protected.json`: the shipped policy plus the launcher folder, read-only, and the hook. It is
+a project policy like any other, so it takes the project steps below and the grant must list its digest. Before that:
+
+1. In `networkMiddlewares.ekka_step.endpoints.include`, list every host the desk can reach: the policy's own and each
+   host its providers add. A desk with a host the hook does not cover is refused when it is made.
+2. Change nothing else in that entry. Another name, order, failure mode, setting or second entry is refused.
+
+A running desk keeps its hook: no edit adds, removes or weakens it, and each edit of such a desk needs a policy the
+grant already lists. After an edit no job runs for two minutes. After the Enclave restarts, restart the desk
+(`ekka desk stop`, `ekka desk start`).
+
+If the gateway is killed, not stopped, its desks may stay down with "sandbox runtime is already bound" in its log,
+with or without the hook. `ekka desk stop <name>`, then `ekka desk start <name>`, brings a desk back.
+
+With it on, the gateway starts only while the Enclave answers the hook; systemd tries again every 5 seconds. If the
+Enclave stops, requests from desks that name the hook are refused until it is back; other desks are not affected.
 
 ### No remote door
 
@@ -129,6 +260,14 @@ digest names the image, not the recipe.
 `sudo ekka-desk-host uninstall` stops and removes the services and the programs, and keeps the Enclave, its keys, the
 gateway's state and every desk. `sudo ekka-desk-host uninstall --purge` also removes every desk, the data, the
 records, the logs and the two service users. A purge cannot be undone.
+
+A purge asks Docker for this server's desks before it stops anything, removes their containers and volumes, and asks
+again. It says how many desks it removed, and ends without an error only when Docker shows none left.
+
+If Docker does not answer, or its answer is incomplete or names something that may not be a desk of this server, the
+purge changes nothing and says why. If a removal fails, the services stay stopped and the server's records are kept. In
+both cases solve what the message names, then run the same command again. A purge does not remove the server's Enclave
+from your organization.
 
 ## When something fails
 
