@@ -77,6 +77,10 @@ Three systemd services, each one program as its own user ([Operations](OPERATION
   are refused.
 - **Nothing EKKA runs listens on a public address.** The gateway listens on `127.0.0.1:8080`, with TLS from the
   installation's own certificate authority, made for `127.0.0.1` only.
+- **The step hook is off unless install is told `--step-hook on`.** Then the Enclave also listens on `127.0.0.1:8082`,
+  TLS only, with its own certificate and key. The key is readable by the `ekka` user only, and neither the Enclave nor a
+  desk ever holds the key of the installation's certificate authority. The hook answers only callers with a pass signed
+  by this gateway. It reads the address of a request and which program sent it, never its body.
 - **A server is production class.** EKKA sends production work only to production Enclaves.
 
 ## Supply chain

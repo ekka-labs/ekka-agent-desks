@@ -89,9 +89,9 @@
       "image": "docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
     },
     "desk_image": {
-      "about": "The kit's v0.1.0 desk image, published and signed keyless by .github/workflows/desk-image.yml: its multi-platform index by digest, and image_id the linux/arm64 image's config digest. CI's pins job checks that the index is signed by this kit's release workflow on a version tag and that image_id is its linux/arm64 config. The host accepts the pulled image when Docker names it by either digest, and records the one Docker reports.",
-      "image": "ghcr.io/ekka-labs/ekka-desk@sha256:81ab2ca93a0ef7eae9ab51a3fc9207813d3d35af595c29521c020577c2b6ba1b",
-      "image_id": "sha256:c6964529d18e27f96213607d267446702790f99578803a6ca00fab109e566636"
+      "about": "The kit's v0.2.0 desk image, published and signed keyless by .github/workflows/desk-image.yml: its multi-platform index by digest, and image_id the linux/arm64 image's config digest. CI's pins job checks that the index is signed by this kit's release workflow on a version tag and that image_id is its linux/arm64 config. The host accepts the pulled image when Docker names it by either digest, and records the one Docker reports.",
+      "image": "ghcr.io/ekka-labs/ekka-desk@sha256:10c0c32d8374affe98109e297aa771ffb4abbf3f5455dc686fe21c7f0019c7be",
+      "image_id": "sha256:bb00be9bcceeebe7f1bdd3cc510bb8fe4846c2192b7cd5414fcfe80c3b8a2e9b"
     }
   },
   "linux": {
@@ -99,8 +99,8 @@
     "x86_64": {
       "ekka": {
         "about": "EKKA's ekka for this server, from get.ekka.ai/runner: the archive must hash to archive_sha256, match the release manifest, and be signed by ekka-runner's release workflow for exactly v<version>.",
-        "version": "0.6.39",
-        "archive_sha256": "ab9c0e436b22cba60fc208654d8d91f29e14cc5e6b26416599898579cdc87dc1"
+        "version": "0.6.40",
+        "archive_sha256": "196a0fb50726bb7c980e071967ed78babe71469efee3017a80e84adfb2d6f531"
       },
       "gateway": {
         "release_asset": "openshell-gateway-x86_64-unknown-linux-gnu.tar.gz",
@@ -112,24 +112,24 @@
       "ekka_backend": {
         "about": "EKKA's backend adapter for this server: ekka-backend's release archive for v<version>. CI checks it is listed in the release's checksum file and signed by ekka-backend's release workflow for exactly that tag; install checks archive_sha256 and binary_sha256.",
         "release": "https://github.com/ekka-labs/ekka-backend/releases/download",
-        "version": "0.1.10",
+        "version": "0.1.11",
         "release_asset": "ekka-backend-x86_64-unknown-linux-musl.tar.gz",
         "release_checksums": "ekka-backend-checksums-sha256.txt",
-        "archive_sha256": "89db3d44c91fe59bbe57edf21833eb7d431f4717c100ae698dab9d4135e739e0",
+        "archive_sha256": "c33479337a88d3fbea87d1404c13bfee9d140ab8613290a8079a16fc18193baf",
         "binary": "ekka-backend",
-        "binary_sha256": "e521724f81f07ace53fddd205d917fc2b9e38adc4cea58ac42e3e3a20e9afb53"
+        "binary_sha256": "f8a61a12b9afa3860234a18e0fa240c3033c50385c937466b294e0fc54fff82f"
       },
       "desk_image": {
-        "about": "The kit's v0.1.0 desk image (the same signed index as macos.desk_image); image_id is its linux/amd64 config digest.",
-        "image": "ghcr.io/ekka-labs/ekka-desk@sha256:81ab2ca93a0ef7eae9ab51a3fc9207813d3d35af595c29521c020577c2b6ba1b",
-        "image_id": "sha256:dbcff46b6d06a99315dbd1ff29ebb953e2b9ceac4094e09eded4452551677075"
+        "about": "The kit's v0.2.0 desk image (the same signed index as macos.desk_image); image_id is its linux/amd64 config digest.",
+        "image": "ghcr.io/ekka-labs/ekka-desk@sha256:10c0c32d8374affe98109e297aa771ffb4abbf3f5455dc686fe21c7f0019c7be",
+        "image_id": "sha256:1c00ce7f8b7a50bd49140edf8117fcde673e2cb0319f972ef7af8d123eb52674"
       }
     },
     "aarch64": {
       "ekka": {
         "about": "EKKA's ekka for this server, from get.ekka.ai/runner: the archive must hash to archive_sha256, match the release manifest, and be signed by ekka-runner's release workflow for exactly v<version>.",
-        "version": "0.6.39",
-        "archive_sha256": "575fc6531af11d0eb5a4005abdafdf8dab3e71fc04b58412fd35842ec2c79ae3"
+        "version": "0.6.40",
+        "archive_sha256": "5a8493ef2274a921a50f9bebb3335a3b3cf67bf4170914d5adc2cec835935e2c"
       },
       "gateway": {
         "release_asset": "openshell-gateway-aarch64-unknown-linux-gnu.tar.gz",
@@ -141,17 +141,17 @@
       "ekka_backend": {
         "about": "EKKA's backend adapter for this server: ekka-backend's release archive for v<version>. CI checks it is listed in the release's checksum file and signed by ekka-backend's release workflow for exactly that tag; install checks archive_sha256 and binary_sha256.",
         "release": "https://github.com/ekka-labs/ekka-backend/releases/download",
-        "version": "0.1.10",
+        "version": "0.1.11",
         "release_asset": "ekka-backend-aarch64-unknown-linux-musl.tar.gz",
         "release_checksums": "ekka-backend-checksums-sha256.txt",
-        "archive_sha256": "c8aa3b5c529954a6c43a1d39038a852f9bd8ab536103050fde4b7db85a5b3f27",
+        "archive_sha256": "c76fa67bc659bcf574ee3e9ee50c3aa03cc30321c1335cad2c7b2b81dcc07ef0",
         "binary": "ekka-backend",
-        "binary_sha256": "678d080e4b3ba58dc4161b940cceb83b88eb2688e8049053aa57f3cdd3300041"
+        "binary_sha256": "559eb06e6080eae73b832550358ba0e7c445bc655554a6802e259a8d1d2f849b"
       },
       "desk_image": {
-        "about": "The kit's v0.1.0 desk image; image_id is its linux/arm64 config digest.",
-        "image": "ghcr.io/ekka-labs/ekka-desk@sha256:81ab2ca93a0ef7eae9ab51a3fc9207813d3d35af595c29521c020577c2b6ba1b",
-        "image_id": "sha256:c6964529d18e27f96213607d267446702790f99578803a6ca00fab109e566636"
+        "about": "The kit's v0.2.0 desk image; image_id is its linux/arm64 config digest.",
+        "image": "ghcr.io/ekka-labs/ekka-desk@sha256:10c0c32d8374affe98109e297aa771ffb4abbf3f5455dc686fe21c7f0019c7be",
+        "image_id": "sha256:bb00be9bcceeebe7f1bdd3cc510bb8fe4846c2192b7cd5414fcfe80c3b8a2e9b"
       }
     }
   }
