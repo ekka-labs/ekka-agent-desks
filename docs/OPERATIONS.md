@@ -57,7 +57,8 @@ stop, start or delete it, and no supported step repairs it. So install checks fi
 
 - **Install stops and changes nothing** when a desk is part way through a start or a stop, when work holds a desk
   (`ekka desk locks`), or when the Enclave cannot say whether work holds one. The message names the desk. `uninstall`
-  without `--purge` checks the same.
+  without `--purge` checks the same. If the job that holds the desk has already failed, see
+  [A desk stays held after its job ended](#a-desk-stays-held-after-its-job-ended).
 - `install --step-hook off` also refuses while any desk runs. Stop each one with `ekka desk stop` first, while the
   gateway runs. Install then stops the gateway before it changes a setting, and starts it at the end. If the install
   ends before that, the gateway stays stopped, also after a server restart: run install again.
@@ -197,8 +198,11 @@ files and the Enclave's identity stay as they are.
 
    The server must also be online in `ekka --env prod enclave list`.
 
-Do not install an older host while a desk uses a policy that names `ekka-step` (see [the step hook](#the-step-hook-off)):
-an older release cannot run that desk, and the desk can become unusable for good. Ask EKKA first.
+**Do not go back to an older host without asking EKKA first.** EKKA 0.6.39 and earlier do not start with the settings
+that `ekka enclave repin` writes, so the server's Enclave would stay down.
+
+Also, do not install an older host while a desk uses a policy that names `ekka-step` (see [the step hook](#the-step-hook-off)):
+an older release cannot run that desk, and the desk can become unusable for good.
 
 ## What is exposed, and to whom
 
@@ -311,6 +315,34 @@ from your organization.
 2. Run `sudo ekka-desk-host doctor` for live checks.
 3. Read the service's log in `/var/log/ekka-desk-host/`.
 4. Follow the remedy for that failure. Before rerunning install, check the [existing-desk limitation](#upgrades).
+
+### A desk stays held after its job ended
+
+When EKKA loses contact with a job, it cannot know whether the agent still works. The run then fails with
+`JOB_OUTCOME_UNKNOWN`, and the desk stays held: it takes no new job, and install refuses. `ekka desk locks` names the
+desk and the attempt that holds it.
+
+**From host 0.2.12 (EKKA 0.6.40)**, an administrator of the organization frees it on the server. This ends whatever still
+runs on that desk. The desk keeps its files.
+
+1. Run each command below as the Enclave's own user, with this at its start:
+
+   ```sh
+   cd /
+   sudo runuser -u ekka -- env HOME=/var/lib/ekka-desk-host/run EKKA_HOME=/var/lib/ekka-desk-host/enclave \
+     /usr/local/bin/ekka --env prod desk locks
+   ```
+
+   The next steps show only the part after `--env prod`.
+2. Sign in: `login --email <your email> --no-browser`. Open the link in your mail, and check that the code is the same.
+3. Stop the desk: `desk stop <desk>`. It stays held. If EKKA answers `DESK_BUSY`, a job on it may still be running: wait
+   for that job.
+4. Release the job, with the attempt that `desk locks` named: `desk recover <desk> --attempt <attempt>`.
+5. Start the desk: `desk start <desk>`.
+6. Sign out: `logout`.
+
+**On host 0.2.11 and earlier**, `ekka desk stop` refuses a held desk, and install refuses too. Do not stop the desk's
+container or restart the gateway yourself: a desk can become unusable for good. Ask EKKA for help.
 
 When you report a problem, include the command, what you expected, what happened, and the run ID if there is one.
 Remove API keys, passwords and tokens from anything you share.
