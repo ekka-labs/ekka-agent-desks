@@ -99,33 +99,69 @@ replaces its certificate, and no job runs on the server's desks. Do it before Fe
 Host 0.2.12 brings a new desk image, and only an administrator can allow it. Until then install ends `not ready` with
 `DESK_GRANT_KEPT_CANNOT_SERVE (image_not_allowed)`. Existing desks keep running and keep their image and files.
 
-You need sudo on the server and an EKKA account that is an owner or administrator of the organization. These commands
-run as the Enclave's own user. From your own login the same command stops with `this machine is not set up as an
-Enclave yet`.
+**Do not use `ekka desk grant update` for this.** It writes the desks grant again from this server's own records. What a
+desk create added is not in those records: your own desk images, and a larger CPU or memory limit for a desk.
+Desks that need them can then be refused. Messages from install and `ekka` may still name that command.
 
-1. Sign in, then see the change. The second command shows it and asks: answer anything but `yes` to change nothing.
+Make one small desk on the new image instead. Its create only adds to the grant. You need an EKKA account that is an
+owner or administrator of the organization, and room for one more desk.
 
-   ```sh
-   cd /
-   sudo runuser -u ekka -- env HOME=/var/lib/ekka-desk-host/run EKKA_HOME=/var/lib/ekka-desk-host/enclave \
-     /usr/local/bin/ekka --env prod login
-   sudo runuser -u ekka -- env HOME=/var/lib/ekka-desk-host/run EKKA_HOME=/var/lib/ekka-desk-host/enclave \
-     /usr/local/bin/ekka --env prod desk grant update
+1. Beside your desk file, write a second file, for example `new-image.toml`. Give the desk a name that is not in use, and
+   use one provider that is already connected on this server: copy its `[providers.…]` table from your desk file. This
+   example uses `claude-code`:
+
+   ```toml
+   schema = "ekka.desk/v2"
+   project = "acme"
+
+   [image]
+   ref = "ekka:desk"
+   signed_by = "ekka:publisher"
+
+   [policy]
+   base = "ekka:baseline"
+   read = []
+   write = []
+
+   [resources]
+   cpus = 1
+   memory_mib = 1024
+   max_sessions = 1
+
+   [grant]
+   scope = "this-desk"
+   job_agents = ["desks"]
+
+   [providers.claude-code]
+   profile = "ekka:claude-code"
+   credentials = { api_key = "vault:services/anthropic" }
+
+   [desks.new-image]
+   creators = ["admin@example.com"]
+   users = ["admin@example.com"]
+   providers = ["claude-code"]
    ```
 
-2. Read every line before you answer `yes`. `image_digests` must change to
-   `sha256:10c0c32d8374affe98109e297aa771ffb4abbf3f5455dc686fe21c7f0019c7be`. The update can also add
-   providers and hosts that this server offers and your grant did not have. If you do not want one of them, do not
-   approve, and ask EKKA for help.
-3. Sign out there, so that your session does not stay in the Enclave's folder, and install again:
+   Keep it a separate file. In your existing file, a desk with `ref = "ekka:desk"` now means the new image, so EKKA
+   refuses the whole file (`DESK_EXISTS_OTHERWISE`) while the desk made from it has the old one.
+2. Run this from your own login on the server, in that folder:
 
    ```sh
-   sudo runuser -u ekka -- env HOME=/var/lib/ekka-desk-host/run EKKA_HOME=/var/lib/ekka-desk-host/enclave \
-     /usr/local/bin/ekka --env prod logout
+   ekka --env prod desk create -f new-image.toml --all
+   ```
+
+   Before you type `yes`, read the lines that begin with `desks grant`. There must be one, and it must be
+   `allow the image sha256:10c0c32d8374affe98109e297aa771ffb4abbf3f5455dc686fe21c7f0019c7be`.
+   If there is another one, type `no` and ask EKKA for help.
+3. Install again:
+
+   ```sh
    sudo ekka-desk-host install
    ```
 
    It must end `ready`. Then update the certificate trust, below.
+
+If you already ran `ekka desk grant update` and a desk is now refused, ask EKKA for help before you change anything else.
 
 ### After the upgrade to 0.2.12: update the Enclave's certificate trust
 
