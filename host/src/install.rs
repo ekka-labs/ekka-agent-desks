@@ -1139,6 +1139,17 @@ pub fn run_with_docker_authority(
             Ok(None) => {}
             Err(e) => out.pending.push(format!("this server's Enclave id for people on it: {}", e.reason)),
         }
+        match crate::logs::limit(&l, owners.root) {
+            Ok((file, change)) => {
+                written.push(file);
+                out.changes.extend(change);
+            }
+            Err(e) => out.pending.push(format!("the size limit of the logs: {}", e.reason)),
+        }
+        match crate::logs::cut(&l.logs()) {
+            Ok(cut) => out.changes.extend(cut),
+            Err(e) => out.pending.push(format!("the size limit of the logs: {}", e.reason)),
+        }
         os::record_installed_files(&written)?;
     }
 

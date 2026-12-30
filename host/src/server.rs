@@ -101,6 +101,7 @@ pub fn uninstall(purge: bool) -> Result<Vec<String>> {
     let backend_dir = backend.parent().expect("an absolute path");
     remove_our_files(backend_dir, &l.top, 0, &["backend.json", "enclave-id"], &rec, &mut done)?;
     remove_our_files(&l.top.join(os::ADAPTER_BASELINE_DIR), &l.top, 0, &[crate::records::BASELINE], &rec, &mut done)?;
+    remove_our_files(&l.top.join("etc/logrotate.d"), &l.top, 0, &[crate::logs::RULE], &rec, &mut done)?;
     // Install's own folders, but not yet `D`: it holds install's record, which goes last, so a purge that stops
     // before every account is gone can be run again and still knows them.
     remove_paths(&[l.records(), l.logs(), l.top.join("var/cache/ekka-desk-host")], &mut done)?;

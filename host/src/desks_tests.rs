@@ -111,6 +111,13 @@ fn the_log_counts_only_from_the_last_start_and_only_the_gateways_own_lines() {
     assert!(long.len() as u64 > LOG_END);
     std::fs::write(&p, &long).unwrap();
     assert_eq!(super::told(&p).unwrap().unwrap().stuck.len(), 1);
+    // Rotated since the last start: the start is in the newest old file, and what came later in the log.
+    std::fs::write(d.path().join("gateway.log.1"), log(&[START, &stuck(A)])).unwrap();
+    std::fs::write(&p, log(&[&stuck(B)])).unwrap();
+    assert_eq!(super::told(&p).unwrap().unwrap().stuck, BTreeSet::from([A.to_string(), B.to_string()]));
+    // A start in the log itself is the last one, whatever the old file says.
+    std::fs::write(&p, log(&[START, &stuck(B)])).unwrap();
+    assert_eq!(super::told(&p).unwrap().unwrap().stuck, BTreeSet::from([B.to_string()]));
     let link = d.path().join("link");
     std::os::unix::fs::symlink(&p, &link).unwrap();
     assert!(super::told(&link).is_err());
