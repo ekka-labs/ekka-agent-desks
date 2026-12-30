@@ -95,6 +95,11 @@ certificate. A new server does this from its first install. **A server installed
 step after the upgrade.** `ready` does not say whether it was done. Without it, the Enclave cannot connect after EKKA
 replaces its certificate, and no job runs on the server's desks. Do it before February 2027.
 
+From host 0.2.13 (EKKA 0.6.41), a desk whose memory holds only old file cache takes new jobs again, and an organization
+owner or administrator can connect and remove an API on the server from their own login. An upgrade from 0.2.12 needs no
+extra step. Start it when no job runs: the desks restart and keep their files. From 0.2.11 or earlier, do the two steps
+below as well.
+
 ### During the upgrade to 0.2.12: approve the new desk image
 
 Host 0.2.12 brings a new desk image, and only an administrator can allow it. Until then install ends `not ready` with
