@@ -64,36 +64,6 @@
                     "partial",
                     "failed"
                   ]
-                },
-                "cloned": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 1000
-                },
-                "updated": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 1000
-                },
-                "reset": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 1000
-                },
-                "skipped": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 1000
-                },
-                "failed": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 1000
-                },
-                "reused": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 1000
                 }
               },
               "required": [
