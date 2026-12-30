@@ -34,8 +34,8 @@ Each person runs these as themselves. Nobody needs `sudo`.
 ## Desks
 
 A desk change runs a workflow through the server's Enclave, so EKKA checks it and records it. `status` and
-`policy show` run `ekka.desk.read.v2`. `create`, `delete`, `stop`, `start`, `policy set`, `allow`, `deny` and
-`disconnect` run `ekka.desk.write.v2`. Only an organization owner or administrator may run either workflow. Each
+`policy show` run `ekka.desk.read.v3`. `create`, `delete`, `stop`, `start`, `policy set`, `allow`, `deny` and
+`disconnect` run `ekka.desk.write.v3`. Only an organization owner or administrator may run either workflow. Each
 workflow calls the API gate of the Enclave its run is placed on, so one pair serves every desk server of the
 organization. The backend adapter then checks each change against the server's limits: the allowed image,
 policy and providers.
