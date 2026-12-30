@@ -75,9 +75,6 @@
                     "context_missing",
                     "failed"
                   ]
-                },
-                "working_tree_changed": {
-                  "type": "boolean"
                 }
               },
               "required": [

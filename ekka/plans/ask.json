@@ -65,19 +65,6 @@
                 "answer": {
                   "type": "string",
                   "pattern": "^sha256:[0-9a-f]{64}$"
-                },
-                "repos_reset": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 1000
-                },
-                "files_discarded": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 100000
-                },
-                "working_tree_changed": {
-                  "type": "boolean"
                 }
               },
               "required": [
