@@ -117,6 +117,10 @@ impl Layout {
     pub fn desks_note(&self) -> PathBuf {
         self.run_dir().join("desks-restart.json")
     }
+    /// There from before install changes what root owns until every service was seen on it (`install::release_changed`).
+    pub fn unfinished_install(&self) -> PathBuf {
+        self.run_dir().join("install-unfinished")
+    }
     pub fn backend_socket_dir(&self) -> PathBuf {
         self.run_dir().join("backend")
     }

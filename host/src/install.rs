@@ -757,13 +757,16 @@ pub fn run_with_docker_authority(
     let roots = std::fs::read(crate::net::system_roots_path())
         .map_err(|e| failed(format!("reading the system's public roots: {e}")))?;
     let release_before = std::fs::read_link(l.opt().join("current")).ok();
+    let unfinished = l.unfinished_install();
+    let cut_off = is_there(&unfinished)?;
     let mut check = Ctx::check();
     apply::root_apply(&plan, &l, owners, &pins, &roots, &mut check)?;
     // What follows may restart the gateway, and a restart at the wrong moment costs a desk (`desks`): looked at now,
     // while a refusal still changes nothing. A gateway that lost its registration is stopped whatever its desks do:
     // one that trusts what it no longer may is worse than a desk that does not come back.
     let marker = l.run_dir().join(crate::registration::RESTART_PENDING);
-    let restart_ahead = !check.changes.is_empty() || note.restart_owed || read_pending(&marker, user.uid)?.is_some();
+    let restart_ahead =
+        !check.changes.is_empty() || cut_off || note.restart_owed || read_pending(&marker, user.uid)?.is_some();
     if keeps_registration {
         before_root_step(hook, restart_ahead, &machine, &mut note, &desks_note)?;
     }
@@ -784,6 +787,7 @@ pub fn run_with_docker_authority(
         for c in &check.changes {
             say(format!("to do as root: {c}"));
         }
+        mark_unfinished(&unfinished)?;
         out.changes.extend(root_step(&plan, &l, owners, &pins, &roots, server.map(|(lock, _)| lock))?);
     }
     // The settings have the hook, whatever an earlier install was about to do: a restart onto them is an ordinary one.
@@ -792,7 +796,16 @@ pub fn run_with_docker_authority(
         note.write(&desks_note)?;
     }
     // A new release (a new gateway, adapter or ekka) is started on: every service restarts onto it below.
-    let release_changed = std::fs::read_link(l.opt().join("current")).ok() != release_before;
+    let release_changed = release_changed(
+        cut_off,
+        release_before.as_deref(),
+        std::fs::read_link(l.opt().join("current")).ok().as_deref(),
+    );
+    if cut_off {
+        say("an earlier install was cut off: every service restarts, so that none keeps running an old program");
+    }
+    // Whether every service was seen on what this install put there. Until then the next install restarts them all.
+    let mut all_started = true;
     let binding = Binding::read(&l.binding())?.ok_or_else(|| failed("the root step left no binding"))?;
     // The same check root made: only this installation's registration makes a gateway.
     let registered = match registration.as_ref().map(|r| r.verify(&binding)) {
@@ -926,6 +939,8 @@ pub fn run_with_docker_authority(
             EnclaveAction::Keep => {}
         }
         let answers = wait_for_interceptor(&l.interceptor_socket(), Duration::from_secs(60));
+        // An old process can answer too.
+        let enclave_is_new = !release_changed || restarted(&state, &os::service_state(user.uid, LABEL_ENCLAVE));
         // The gateway does not start while a hook it registers is not there.
         let hook_on = std::fs::symlink_metadata(l.tls_dir().join(tls::STEP_HOOK_META)).is_ok();
         let hook_answers = !hook_on || {
@@ -933,6 +948,7 @@ pub fn run_with_docker_authority(
             let at = std::net::SocketAddr::from((tls::GATEWAY_IP, tls::STEP_HOOK_PORT));
             wait_for("the step hook", Duration::from_secs(30), |_| tls::probe(at, "127.0.0.1", &ca).is_ok())
         };
+        all_started = answers && hook_answers && enclave_is_new;
         let applied = if let (Some((held, _)), Some(digest)) = (server, settings) {
             // Startup writes the executor settings. Record the digest it actually loaded.
             let applied = adapter::read_executor_settings(&adapter::enclave_env_path(&l, &want.env))?;
@@ -1017,6 +1033,8 @@ pub fn run_with_docker_authority(
                 GatewayAction::Unload | GatewayAction::Keep => {}
             }
             let is_new = put_off.is_none() && restarted(&state, &os::service_state(user.uid, LABEL_GATEWAY));
+            // A restart that was put off is kept in the note of its own.
+            all_started &= !release_changed || is_new || put_off.is_some();
             if is_new && note.restart_owed {
                 note.restart_owed = false;
                 note.write(&desks_note)?;
@@ -1103,6 +1121,15 @@ pub fn run_with_docker_authority(
         }
     }
 
+    if all_started {
+        match std::fs::remove_file(&unfinished) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => out
+                .pending
+                .push(format!("removing {}: {e}; the next install restarts every service again", unfinished.display())),
+            _ => {}
+        }
+    }
+
     if cfg!(target_os = "macos") {
         println!("== the memory meter");
         out.changes.extend(meter::replace(&docker, &pins.meter_image)?);
@@ -1167,6 +1194,30 @@ pub fn run_with_docker_authority(
         )),
     }
     Ok(out)
+}
+
+/// Whether the services must restart onto the release. An install that was cut off after it switched `current` left old
+/// programs running, and the next one finds the release already there: comparing the link alone says "no change".
+fn release_changed(cut_off: bool, before: Option<&Path>, now: Option<&Path>) -> bool {
+    cut_off || before != now
+}
+
+/// Says that an install began. A first install has no folder for it yet, and no old program that could keep running.
+fn mark_unfinished(path: &Path) -> Result<()> {
+    if !is_there(path.parent().unwrap_or(path))? {
+        return Ok(());
+    }
+    write_record(path, "install did not finish", 0o600)
+        .map_err(|e| failed(format!("writing {} before anything changes: {e}", path.display())))
+}
+
+/// Only "not there" is absence: a marker that cannot be looked at stops install while nothing changed.
+fn is_there(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(failed(format!("looking for {}: {e}", path.display()))),
+    }
 }
 
 /// What keeps desk jobs off, if anything: the Enclave's executor runs jobs only with its EKKA desk pass for this
@@ -1378,6 +1429,23 @@ pub(crate) fn write_record(path: &Path, line: &str, mode: u32) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An install cut off between the switch of `current` and the restarts: the next one sees the same release before
+    /// and after, and must restart all the same.
+    #[test]
+    fn an_install_after_one_that_was_cut_off_restarts_every_service() {
+        let t = tempfile::tempdir().unwrap();
+        let (marker, old, new) =
+            (t.path().join("install-unfinished"), Path::new("releases/a"), Path::new("releases/b"));
+        assert!(!is_there(&marker).unwrap());
+        assert!(release_changed(false, Some(old), Some(new)), "an upgrade");
+        assert!(!release_changed(false, Some(new), Some(new)), "nothing new and nothing unfinished: no restart");
+        mark_unfinished(&t.path().join("first install/install-unfinished")).unwrap();
+        mark_unfinished(&marker).unwrap();
+        assert!(release_changed(is_there(&marker).unwrap(), Some(new), Some(new)), "the cut off one");
+        assert!(release_changed(true, Some(old), Some(old)), "also when it went back to the old release");
+        assert!(is_there(&marker.join("x")).is_err(), "what cannot be looked at is not absent");
+    }
 
     // Install publishes the enrolled Enclave's id for people, readable by anyone, refreshed on
     // a new enrollment, and never for an Enclave of another organization.
