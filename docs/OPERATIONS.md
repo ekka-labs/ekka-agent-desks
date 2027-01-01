@@ -67,6 +67,8 @@ stop, start or delete it, and no supported step repairs it. So install checks fi
   without it. The message names the setting.
 - If the state changes during the install, the gateway keeps running with its old settings and install ends
   `not ready`. Run install again when the desk is ready.
+- If an install is cut off, for example by a lost connection, run install again. It restarts every service, so that none
+  keeps running an old program.
 - After a restart, install waits for the desks that ran before. It ends `not ready` and names each one that did not
   come back, or that the gateway now refuses to handle.
 - A desk that was not running stays as it was. Install lists it, and `ready` says nothing about it: check it with
