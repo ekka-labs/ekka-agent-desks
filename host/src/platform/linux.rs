@@ -878,6 +878,9 @@ pub fn gateway_agent(l: &Layout) -> Agent {
         env: vec![
             ("OPENSHELL_GATEWAY_CONFIG".into(), s(l.gateway_toml())),
             ("OPENSHELL_TELEMETRY_ENABLED".into(), "false".into()),
+            // Not one line for each request: the Enclave asks for the state of its desks all day, and these lines were
+            // almost the whole log. Sign-ins, refusals, warnings and errors are written elsewhere and stay.
+            ("RUST_LOG".into(), "info,openshell_server::multiplex=warn".into()),
             ("OPENSHELL_DB_URL".into(), l.gateway_db_url()),
             ("HOME".into(), s(&g)),
             ("XDG_CONFIG_HOME".into(), s(g.join("config"))),

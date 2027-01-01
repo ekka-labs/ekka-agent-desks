@@ -210,8 +210,19 @@ const LOG_END: u64 = 4 * 1024 * 1024;
 const MAX_LOG: u64 = 256 * 1024 * 1024;
 
 /// Reads the gateway's log from its last start. `None` when the log does not hold that start: then it says nothing
-/// either way.
+/// either way. A log that was rotated since then goes on from its newest old file (`<log>.1`).
 pub fn told(log: &Path) -> Result<Option<Told>> {
+    let Some((now, found)) = end_of(log, "")? else { return Ok(None) };
+    if found.is_some() {
+        return Ok(found);
+    }
+    let mut old = log.as_os_str().to_owned();
+    old.push(".1");
+    Ok(end_of(Path::new(&old), &now)?.and_then(|(_, found)| found))
+}
+
+/// The end of `log` with `after` behind it, and what it tells: as much of the end as holds the last start.
+fn end_of(log: &Path, after: &str) -> Result<Option<(String, Option<Told>)>> {
     use rustix::fs::{open, Mode, OFlags};
     let bad = |e: std::io::Error| failed(format!("reading {}: {e}", log.display()));
     let fd = match open(log, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
@@ -229,9 +240,10 @@ pub fn told(log: &Path) -> Result<Option<Told>> {
         let mut raw = Vec::new();
         (&f).seek(SeekFrom::Start(meta.len().saturating_sub(most))).map_err(bad)?;
         (&f).take(most).read_to_end(&mut raw).map_err(bad)?;
-        let told = since_last_start(&String::from_utf8_lossy(&raw));
+        let text = String::from_utf8_lossy(&raw).into_owned() + after;
+        let told = since_last_start(&text);
         if told.is_some() || most >= meta.len() || most >= MAX_LOG {
-            return Ok(told);
+            return Ok(Some((text, told)));
         }
         most *= 4;
     }

@@ -30,7 +30,8 @@ Desks run in Docker Engine. `ekka-gateway` is the only user in the `docker` grou
 | `/var/lib/ekka-desk-host/` | the Enclave's home and vault, the gateway's state, the adapter's key, the installation's CA |
 | `/var/lib/ekka-agent-desks/backend/` | the records EKKA's desk commands read: the desk image, the policy, the limits |
 | `/etc/ekka-desk-host/backend.json` | what a person's `ekka` needs to reach this server's desks |
-| `/var/log/ekka-desk-host/` | `enclave.log`, `gateway.log` and `backend.log` |
+| `/var/log/ekka-desk-host/` | `enclave.log`, `gateway.log` and `backend.log`. From 0.2.14, each one starts a new file at 100 MB, checked once a day, and five old ones are kept (`gateway.log.1`, `gateway.log.2.gz`) |
+| `/etc/logrotate.d/ekka-desk-host` | the rule for that. Install writes it again, so do not edit it |
 
 ## Everyday checks
 
@@ -94,6 +95,11 @@ From host 0.2.12 (EKKA 0.6.40), the server's Enclave can trust EKKA's certificat
 certificate. A new server does this from its first install. **A server installed with an earlier host needs one more
 step after the upgrade.** `ready` does not say whether it was done. Without it, the Enclave cannot connect after EKKA
 replaces its certificate, and no job runs on the server's desks. Do it before February 2027.
+
+From host 0.2.14 (EKKA 0.6.43), an administrator can let a connection prove its calls to a service on another machine, with
+`ekka api connect <name> --call-proof`. It is off until you turn it on, and the service must check the proof. The services'
+own logs keep a fixed size. An upgrade from 0.2.12 or 0.2.13 needs no extra step. Start it when no job runs: the desks
+restart and keep their files.
 
 From host 0.2.13 (EKKA 0.6.41), a desk whose memory holds only old file cache takes new jobs again, and an organization
 owner or administrator can connect and remove an API on the server from their own login. An upgrade from 0.2.12 needs no

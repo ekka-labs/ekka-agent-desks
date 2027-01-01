@@ -26,6 +26,8 @@ mod identity;
 mod install;
 mod kit;
 mod local_build;
+#[cfg(target_os = "linux")]
+mod logs;
 mod meter;
 mod net;
 mod openshell;
