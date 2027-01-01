@@ -96,6 +96,11 @@ certificate. A new server does this from its first install. **A server installed
 step after the upgrade.** `ready` does not say whether it was done. Without it, the Enclave cannot connect after EKKA
 replaces its certificate, and no job runs on the server's desks. Do it before February 2027.
 
+From host 0.2.14 (EKKA 0.6.43), an administrator can let a connection prove its calls to a service on another machine, with
+`ekka api connect <name> --call-proof`. It is off until you turn it on, and the service must check the proof. The services'
+own logs keep a fixed size. An upgrade from 0.2.12 or 0.2.13 needs no extra step. Start it when no job runs: the desks
+restart and keep their files.
+
 From host 0.2.13 (EKKA 0.6.41), a desk whose memory holds only old file cache takes new jobs again, and an organization
 owner or administrator can connect and remove an API on the server from their own login. An upgrade from 0.2.12 needs no
 extra step. Start it when no job runs: the desks restart and keep their files. From 0.2.11 or earlier, do the two steps

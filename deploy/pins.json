@@ -99,8 +99,8 @@
     "x86_64": {
       "ekka": {
         "about": "EKKA's ekka for this server, from get.ekka.ai/runner: the archive must hash to archive_sha256, match the release manifest, and be signed by ekka-runner's release workflow for exactly v<version>.",
-        "version": "0.6.41",
-        "archive_sha256": "02d03a57ca9306a7d7daa791a835a568a819e7dc94871461c31778f6547a2cd5"
+        "version": "0.6.43",
+        "archive_sha256": "e97178d79145a3f6bf41de4a9442729679749a5c96dccbc6fcef8402e0c52d00"
       },
       "gateway": {
         "release_asset": "openshell-gateway-x86_64-unknown-linux-gnu.tar.gz",
@@ -128,8 +128,8 @@
     "aarch64": {
       "ekka": {
         "about": "EKKA's ekka for this server, from get.ekka.ai/runner: the archive must hash to archive_sha256, match the release manifest, and be signed by ekka-runner's release workflow for exactly v<version>.",
-        "version": "0.6.41",
-        "archive_sha256": "4e5bd62026219baa7ec5dee2c38f2de14359eeceaefa7c01f2db8d3b0c5d1531"
+        "version": "0.6.43",
+        "archive_sha256": "20b23ba6e1a6412635e5a6336229d605693d8e84a33a0cdb0fde14e20a16dee9"
       },
       "gateway": {
         "release_asset": "openshell-gateway-aarch64-unknown-linux-gnu.tar.gz",
